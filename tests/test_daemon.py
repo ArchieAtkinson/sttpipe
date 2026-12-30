@@ -7,6 +7,7 @@ from voice_bridge.wtype import Key, Text
 
 NOW = datetime(2026, 12, 30, 12, 34, 56)
 MARKER_TAIL = [Key("Escape"), Key("s", ("ctrl",)), Text("i")]
+INSERT_PREPARE = [Key("Escape"), Key("Escape"), Text("i")]
 
 
 class FakeHandy:
@@ -142,7 +143,7 @@ def test_session_stops_commits_resets_and_guards_insert(make):
     reply = daemon.commit("Hello.")
     assert reply == {"ok": True, "state": "idle", "tag": "prose", "text": "Hello.\n\n"}
     assert p["scheduler"].pending() == []
-    assert p["injector"].sent == []
+    assert p["injector"].sent == [INSERT_PREPARE]
 
 
 def test_end_paragraph_stops_commits_restarts(make):
@@ -178,7 +179,7 @@ def test_mixed_paragraph_across_tag_switches(make):
         "I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue.\n\n"
     )
     assert daemon.status()["tag"] == "prose"
-    assert p["injector"].sent == []
+    assert p["injector"].sent == [INSERT_PREPARE, INSERT_PREPARE, INSERT_PREPARE, INSERT_PREPARE]
 
 
 def test_tag_switch_commits_old_chunk_inline_and_restarts_under_new_tag(make):
@@ -261,7 +262,7 @@ def test_commit_while_recording_from_own_hotkey(make):
     assert reply == {"ok": True, "state": "idle", "tag": "prose", "text": "Stopped by itself.\n\n"}
     assert p["handy"].calls == ["start"]
     assert p["scheduler"].pending() == []
-    assert p["injector"].sent == []
+    assert p["injector"].sent == [INSERT_PREPARE]
 
 
 def test_empty_fallback_restarts_and_late_commit_is_formatted_while_recording(make):
@@ -277,7 +278,7 @@ def test_empty_fallback_restarts_and_late_commit_is_formatted_while_recording(ma
     reply = daemon.commit("Late text.")
     assert reply == {"ok": True, "state": "recording", "tag": "prose", "text": "Late text.\n\n"}
     assert p["handy"].calls == ["start", "stop", "start"]
-    assert p["injector"].sent == []
+    assert p["injector"].sent == [INSERT_PREPARE]
 
 
 def test_empty_fallback_on_session_stop_goes_idle_and_late_commit_formats(make):
@@ -289,7 +290,7 @@ def test_empty_fallback_on_session_stop_goes_idle_and_late_commit_formats(make):
     assert p["handy"].calls == ["start", "stop"]
     reply = daemon.commit("Late stop.")
     assert reply == {"ok": True, "state": "idle", "tag": "prose", "text": "Late stop.\n\n"}
-    assert p["injector"].sent == []
+    assert p["injector"].sent == [INSERT_PREPARE]
     assert daemon.commit("normal handy") == {"ok": True, "state": "idle", "tag": "prose", "text": "normal handy"}
 
 
@@ -311,7 +312,9 @@ def test_late_slot_keeps_old_tag_boundary_and_markers(make):
     assert lines[-1] == "- [M1] 2026-12-30 12:34:56 [thought] \u2014 Delayed thought."
     assert all("[M2]" not in line for line in lines)
     assert p["paster"].pasted == ["[M1]", "[M2]"]
-    assert p["injector"].sent == [MARKER_TAIL, MARKER_TAIL]
+    assert p["injector"].sent == [
+        INSERT_PREPARE, INSERT_PREPARE, MARKER_TAIL, INSERT_PREPARE, MARKER_TAIL, INSERT_PREPARE,
+    ]
 
 
 def test_late_slot_expiry_logs_markers_and_clears(make):
@@ -348,7 +351,7 @@ def test_marker_when_idle_guards_insert_and_logs(make):
     daemon, p = make()
     assert daemon.marker() == {"ok": True, "state": "idle", "tag": "prose", "marker": 1}
     assert p["paster"].pasted == ["[M1]"]
-    assert p["injector"].sent == [MARKER_TAIL]
+    assert p["injector"].sent == [INSERT_PREPARE, MARKER_TAIL]
     assert p["cues"].played == ["marker"]
     line = p["markers"].path.read_text(encoding="utf-8").splitlines()[-1]
     assert line == "- [M1] 2026-12-30 12:34:56 [prose] \u2014 (no utterance)"
@@ -435,7 +438,7 @@ def test_marker_paste_failure_reports(make):
     reply = daemon.marker()
     assert reply == {"ok": False, "state": "idle", "tag": "prose", "error": "clipboard missing"}
     assert p["cues"].played == ["error"]
-    assert p["injector"].sent == []
+    assert p["injector"].sent == [INSERT_PREPARE]
 
 
 def test_marker_injector_failure_reports(make):

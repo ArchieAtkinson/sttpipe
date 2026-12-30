@@ -38,7 +38,7 @@ State: `idle`, `recording`, `finishing`. State fields: current `tag`, the in-fli
 | new finish starts while a late slot exists | recording | flush the late slot (log its markers as `(no utterance)`) before starting the new chunk |
 | exception in any command | any | cancel timers, flush late slot, log pending markers, try `handy.cancel()`, state=idle, tag=prose, play error cue, reply `ok: false` |
 
-**Mode safety without Helix keybinds.** Nothing is typed character-by-character with `wtype`. Handy pastes formatted chunks with its `Shift+Insert` paste method, and markers are pasted by copying the token with `wl-copy`, sending `Shift+Insert`, then restoring the previous clipboard. In Ghostty this reaches Helix as a terminal bracketed paste, which Helix inserts literally in normal or insert mode (verified on 25.07.1). Handy's `Direct` typing mode and raw `wtype` text are not mode-safe; `Shift+Insert` is required.
+**Insert preparation without Helix keybinds.** Before every non-empty `commit` reply (i.e. just before Handy pastes) and before every `marker`, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode `Esc` returns to normal at the same caret and `i` re-enters insert there; from normal/select mode the `Esc` presses leave the caret alone and `i` enters insert at the caret. So Helix is always in insert mode when text arrives. Text is inserted via the clipboard + `Shift+Insert` (Handy's paste method for chunks; the marker paster for markers); in Ghostty that is a terminal bracketed paste, which in insert mode inserts literally with the caret after the pasted text (order preserved). Handy's Paste Method must be `Shift+Insert`; no Helix config is needed.
 
 **Fallback timing.** The finish timer uses `max(empty_restart_ms, 1.5 × last stop→hook latency)`. `serve` logs stop, hook-commit latency, restart and fallback events to stderr.
 
@@ -56,7 +56,7 @@ State: `idle`, `recording`, `finishing`. State fields: current `tag`, the in-fli
 ## Markers (`markers.py`)
 
 - Marker numbers persist in the markers file (`$XDG_STATE_HOME/voice-bridge/markers.md`), continuing from the highest `[Mn]` present.
-- Key action: copy `[Mn]` with `wl-copy`, send `Shift+Insert` (clipboard + bracketed paste), restore the previous clipboard after `clipboard_restore_delay_ms`, then `Escape`, `Ctrl-s` (save selection to Helix jumplist), `i` (re-enter insert). In insert mode the caret stays right after the marker; from normal mode the marker is still inserted literally but the caret ends up just before it. Pinned by PTY fixtures.
+- Key action: send the insert preparation (`Esc`, `Esc`, `i`), copy `[Mn]` with `wl-copy`, send `Shift+Insert` (clipboard + bracketed paste → caret right after the marker), restore the previous clipboard after `clipboard_restore_delay_ms`, then `Escape`, `Ctrl-s` (save selection to Helix jumplist), `i` (re-enter insert at the same caret after the marker). Works from normal, select or insert mode; pinned by PTY fixtures.
 - Entry: `- [M<n>] YYYY-MM-DD HH:MM:SS [<tag>] — <one-line text or (no utterance)>`. A marker pressed while recording/finishing is pending and logged when the chunk commits with that chunk's text and tag. Otherwise logged immediately with `(no utterance)`.
 
 ## Keys, cues, config

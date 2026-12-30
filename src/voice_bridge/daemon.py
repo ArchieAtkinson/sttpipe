@@ -17,6 +17,9 @@ RECORDING = "recording"
 FINISHING = "finishing"
 
 MARKER_TAIL = [Key("Escape"), Key("s", ("ctrl",)), Text("i")]
+# From insert mode Esc returns to the same caret; in normal/select mode Esc is a
+# no-op there and i enters insert at the caret (or before the selection).
+INSERT_PREPARE = [Key("Escape"), Key("Escape"), Text("i")]
 
 
 def _stderr_log(message: str) -> None:
@@ -231,6 +234,8 @@ class Daemon:
         formatted = format_chunk(text, late["chunk_tag"], late["paragraph_end"])
         self._log_markers(late["markers"], late["chunk_tag"], text)
         self._log(f"late hook commit chunk_tag={late['chunk_tag']} paragraph_end={late['paragraph_end']} state={self.state}")
+        if formatted:
+            self.injector.send(INSERT_PREPARE)
         return self._reply(True, text=formatted)
 
     # ---- commands ------------------------------------------------------
@@ -325,6 +330,8 @@ class Daemon:
                 if self.state == FINISHING and restart_with is not None:
                     self._restart_with = restart_with
                     self._schedule_restart()
+                if formatted:
+                    self.injector.send(INSERT_PREPARE)
                 return self._reply(True, text=formatted)
             except Exception as exc:
                 return self._fail(exc)
@@ -333,6 +340,7 @@ class Daemon:
         with self._lock:
             try:
                 number = self.markers.next_number()
+                self.injector.send(INSERT_PREPARE)
                 self.paster.paste(f"[M{number}]")
                 self.injector.send(MARKER_TAIL)
                 if self.state in (RECORDING, FINISHING):
