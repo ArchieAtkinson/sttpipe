@@ -85,3 +85,21 @@ def test_hook_failures_are_logged_and_ignored(tmp_path):
         assert len(logs) == 3
     finally:
         pass
+
+
+def test_hook_runner_ignores_fire_after_close(tmp_path):
+    script = tmp_path / "hook.py"
+    script.write_text(
+        "import json\nprint(json.dumps([{'op': 'append', 'text': 'x'}]))\n",
+        encoding="utf-8",
+    )
+    got = []
+    runner = HookRunner(
+        {"marker": (f"{sys.executable} {script}",)},
+        timeout_s=2,
+        on_actions=got.extend,
+    )
+    runner.close()
+    runner.fire("marker", {"event": "marker"})
+    time.sleep(0.2)
+    assert got == []

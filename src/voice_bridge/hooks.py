@@ -98,17 +98,20 @@ class HookRunner:
         self._log = log or _stderr_log
         self._threads: list[threading.Thread] = []
         self._threads_lock = threading.Lock()
+        self._closed = False
 
     def fire(self, event: str, payload: dict[str, Any]) -> None:
-        for command in self.hooks.get(event, ()):
-            thread = threading.Thread(
-                target=self._run,
-                args=(command, payload),
-                daemon=True,
-            )
-            with self._threads_lock:
+        with self._threads_lock:
+            if self._closed:
+                return
+            for command in self.hooks.get(event, ()):
+                thread = threading.Thread(
+                    target=self._run,
+                    args=(command, payload),
+                    daemon=True,
+                )
                 self._threads.append(thread)
-            thread.start()
+                thread.start()
 
     def _run(self, command: str, payload: dict[str, Any]) -> None:
         thread = threading.current_thread()
@@ -142,6 +145,7 @@ class HookRunner:
 
     def close(self) -> None:
         with self._threads_lock:
+            self._closed = True
             threads = list(self._threads)
         for thread in threads:
             thread.join(self.timeout_s + 0.5)

@@ -80,3 +80,51 @@ def test_unknown_editor_raises(config, tmp_path):
     cfg = replace(config, plugin_dir=tmp_path / "plugins", editor="nope")
     with pytest.raises(RuntimeError, match="editor plugin not found"):
         load_plugins(cfg, FakeInjector())
+
+
+def test_file_plugin_with_future_annotations_and_dataclass(config, tmp_path):
+    _write_plugin(
+        tmp_path / "plugins",
+        "annotated",
+        """
+from __future__ import annotations
+from dataclasses import dataclass
+
+from voice_bridge.plugin_api import TextResult, Token
+
+
+@dataclass
+class Options:
+    suffix: str = "!"
+
+
+class Suffix:
+    def __init__(self, options: Options) -> None:
+        self.options = options
+
+    def feed(self, token: Token) -> TextResult:
+        return TextResult(
+            [
+                Token(
+                    token.text.upper() + self.options.suffix,
+                    token.segment,
+                    token.tag,
+                    token.t0_sample,
+                    token.t1_sample,
+                )
+            ]
+        )
+
+    def flush(self) -> TextResult:
+        return TextResult()
+
+
+def register(registry) -> None:
+    registry.text(Suffix(Options()))
+""",
+    )
+    cfg = replace(config, plugin_dir=tmp_path / "plugins", plugins=("annotated",))
+    texts, _ = load_plugins(cfg, FakeInjector())
+    assert len(texts) == 1
+    out = texts[0].feed(Token("hi", 0, "prose"))
+    assert out.tokens[0].text == "HI!"

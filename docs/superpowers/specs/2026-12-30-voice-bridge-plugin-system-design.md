@@ -43,9 +43,9 @@ The daemon is split into focused modules: plugin interfaces and registry, token/
 
 ## Plugin model
 
-In-process Python plugins loaded from a configured plugin directory or importable module name, listed in config in order. Each plugin registers for one or more stages. A plugin instance is per process except audio/text processors, which are reset per session.
+In-process Python plugins loaded from a configured plugin directory or importable module name, listed in config in order. Each plugin registers for one or more stages. In v1 plugin instances are process-lifetime: text plugins and the editor plugin are created once at load time and are not reset per session, so state they keep persists across sessions.
 
-Failure isolation: an exception or invalid return from a plugin is logged, the plugin is disabled for the rest of the process/session as appropriate, and its input passes through unchanged. It must not stop capture, STT, or the daemon.
+Failure isolation: an exception or invalid return from a plugin is logged, the plugin is disabled until the daemon restarts, and its input passes through unchanged. It must not stop capture, STT, or the daemon.
 
 ### Audio plugins (v2)
 
@@ -53,7 +53,7 @@ Deferred. When added they will run on 80 ms 16 kHz mono f32le frames before the 
 
 ### Token stream and text plugins
 
-The daemon emits word tokens. A token has `text`, `t0_sample`/`t1_sample` (relative to session start, optional when STT timing is unavailable), `segment`, `tag`, and a committed marker. Tokens come from the STT committed deltas plus token timing rows; token text is whatever exact committed text is ready to type.
+The daemon emits word tokens. A token has `text`, `t0_sample`/`t1_sample` (relative to session start, optional when STT timing is unavailable), `segment`, `tag`, and a committed marker. Token text is whatever exact committed text delta is ready to type; the daemon aligns each word against the STT worker's snapshot token rows to attach sample times.
 
 A text plugin is a transducer over tokens:
 
@@ -118,7 +118,7 @@ marker = ["~/bin/marker-script"]
 
 ## STT worker token timings
 
-The native worker's NDJSON gains token rows with text and `t0_ms`/`t1_ms`, plus the committed boundary needed to know which rows are committed. `transcribe_cpp::Stream::snapshot()` exposes tokens; committed token counts exist in the C API and need a small Rust binding/worker addition. Parakeet populates token `t0_ms`/`t1_ms`. Whether the Nemotron cache-aware family fills real times is verified during implementation; the daemon falls back to audio-progress bounds when returned timestamps are `NONE`. The existing `committed`/`tentative`/`final` events stay for compatibility and formatting.
+The native worker's NDJSON keeps the existing `committed`/`tentative`/`final` events for compatibility and formatting and adds `tokens` as a full snapshot of the stream's token rows on each update and final event. `transcribe_cpp::Stream::snapshot()` exposes tokens; each snapshot row has `text` and `t0_ms`/`t1_ms` when `timestamp_kind` is `Token` or `Word`, and null timestamps otherwise. Parakeet populates token times; whether the Nemotron cache-aware family fills real times is verified during implementation. The daemon splits committed text deltas into word tokens and aligns each word against the snapshot rows with a search cursor, so repeated words and tentative rows in the snapshot do not disturb timing; when rows or timestamps are missing it falls back to audio-progress bounds at commit time.
 
 ## Testing
 

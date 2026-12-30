@@ -19,7 +19,6 @@ class TokenBuilder:
         self._segment = segment
         self._tag = tag
         self._start_sample = start_sample
-        self._raw = ""
         self._cursor = 0
         self._last_sample = start_sample
 
@@ -29,7 +28,6 @@ class TokenBuilder:
         stt_tokens: Sequence[SttToken],
         audio_end_sample: int,
     ) -> list[Token]:
-        self._raw += delta
         concat = "".join(token.text for token in stt_tokens)
         rows: list[tuple[int, int, SttToken]] = []
         offset = 0

@@ -148,8 +148,12 @@ class Daemon:
 
     def _on_hook_actions(self, actions: list[Action]) -> None:
         with self._lock:
-            if not self._closed:
+            if self._closed:
+                return
+            try:
                 self._apply_actions(actions)
+            except Exception as exc:
+                self._fail(exc)
 
     def _fire_hook(self, event: str, at_sample: int, **data: Any) -> None:
         payload = {
@@ -165,63 +169,65 @@ class Daemon:
 
     def _open_segment(self, kind: str) -> Segment | None:
         segment = self._segment
-        if segment is None or segment.ending or segment.output.closed:
+        if segment is None or segment.output.closed:
             self._log(f"plugin {kind} action ignored: no open segment")
             return None
         return segment
 
     def _apply_action(self, action: Action) -> None:
-        try:
-            with self._lock:
-                if action.kind == "append":
-                    if self.state == IDLE:
-                        if action.text:
-                            self.editor.insert(action.text, prepare=True)
-                    else:
-                        segment = self._segment
-                        if segment is None or segment.output.closed:
-                            self._log("plugin append action ignored: no open segment")
-                            return
-                        formatted = segment.output.feed(action.text)
-                        if formatted:
-                            self._type_for_segment(segment, formatted)
-                elif action.kind in ("remove", "replace"):
-                    segment = self._open_segment(action.kind)
-                    if segment is None:
-                        return
-                    try:
-                        if action.kind == "remove":
-                            delete, retype = segment.output.remove(action.count)
-                        else:
-                            delete, retype = segment.output.replace(
-                                action.count, action.text
-                            )
-                    except ValueError as exc:
-                        self._log(f"plugin {action.kind} action ignored: {exc}")
-                        return
-                    if delete > 0:
-                        self.editor.delete(delete)
-                    if retype:
-                        self.editor.insert(retype, prepare=False)
-                elif action.kind == "trigger":
-                    command = action.command
-                    if command == "tag":
-                        self.tag(str(action.args.get("name", "")))
-                    elif command == "marker":
-                        self.marker()
-                    elif command == "end-paragraph":
-                        self.end_paragraph()
-                    elif command == "session-toggle":
-                        self.session_toggle()
-                    else:
-                        self._log(f"unknown plugin trigger command: {command!r}")
-                elif action.kind == "command":
-                    if not self.editor.command(action.command, action.args):
-                        self._log(f"unsupported editor command: {action.command!r}")
+        with self._lock:
+            if action.kind == "append":
+                if self.state == IDLE:
+                    if action.text:
+                        self.editor.insert(action.text, prepare=True)
                 else:
-                    self._log(f"unknown plugin action kind: {action.kind!r}")
-        except Exception as exc:
-            self._log(f"plugin action {action.kind!r} failed: {exc}")
+                    segment = self._segment
+                    if segment is None or segment.output.closed:
+                        self._log("plugin append action ignored: no open segment")
+                        return
+                    formatted = segment.output.feed(action.text)
+                    if formatted:
+                        self._type_for_segment(segment, formatted)
+            elif action.kind in ("remove", "replace"):
+                segment = self._open_segment(action.kind)
+                if segment is None:
+                    return
+                try:
+                    if action.kind == "remove":
+                        delete, retype = segment.output.remove(action.count)
+                    else:
+                        delete, retype = segment.output.replace(
+                            action.count, action.text
+                        )
+                except ValueError as exc:
+                    self._log(f"plugin {action.kind} action ignored: {exc}")
+                    return
+                if delete > 0:
+                    self.editor.delete(delete)
+                if retype:
+                    self.editor.insert(retype, prepare=False)
+            elif action.kind == "trigger":
+                command = action.command
+                args = action.args if isinstance(action.args, dict) else {}
+                if command == "tag":
+                    name = args.get("name", "")
+                    if not isinstance(name, str) or name not in TAGS:
+                        self._log(f"plugin trigger tag ignored: unknown tag: {name!r}")
+                        return
+                    self.tag(name)
+                elif command == "marker":
+                    self.marker()
+                elif command == "end-paragraph":
+                    self.end_paragraph()
+                elif command == "session-toggle":
+                    self.session_toggle()
+                else:
+                    self._log(f"unknown plugin trigger command: {command!r}")
+            elif action.kind == "command":
+                if not self.editor.command(action.command, action.args):
+                    self._log(f"unsupported editor command: {action.command!r}")
+            else:
+                self._log(f"unknown plugin action kind: {action.kind!r}")
 
     def _write_marker(self, number: int, tag: str, text: str) -> None:
         self.editor.marker(number)

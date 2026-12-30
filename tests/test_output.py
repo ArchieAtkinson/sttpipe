@@ -52,3 +52,46 @@ def test_remove_out_of_range_and_closed_rejected():
         out.remove(1)
     with pytest.raises(ValueError):
         out.replace(1, "x")
+
+
+def test_comment_double_dash_remove_and_finish():
+    out = SegmentOutput("comment")
+    assert out.feed("a--b") == "<!-- a- -b"
+    assert out.remove(1) == (1, "")
+    assert out.emitted == "<!-- a- -"
+    assert out.finish() == " -->"
+    assert out.emitted == "<!-- a- - -->"
+
+
+def test_comment_double_dash_replace_and_finish():
+    out = SegmentOutput("comment")
+    assert out.feed("a--b") == "<!-- a- -b"
+    assert out.replace(1, "c") == (1, "c")
+    assert out.emitted == "<!-- a- -c"
+    assert out.finish() == " -->"
+    assert out.emitted == "<!-- a- -c -->"
+
+
+def test_discard_pending_whitespace_trims_raw_for_later_remove():
+    out = SegmentOutput("prose")
+    assert out.feed("Hello ") == "Hello"
+    out.discard_pending_whitespace()
+    assert out.raw == "Hello"
+    assert out.feed(".") == "."
+    assert out.emitted == "Hello."
+    assert out.raw == "Hello."
+    assert out.remove(1) == (1, "")
+    assert out.emitted == "Hello"
+    assert out.finish() == ""
+
+
+def test_discard_pending_whitespace_trims_raw_for_later_replace():
+    out = SegmentOutput("prose")
+    assert out.feed("Hello ") == "Hello"
+    out.discard_pending_whitespace()
+    assert out.feed(". ") == "."
+    assert out.emitted == "Hello."
+    assert out.replace(1, "!") == (1, "!")
+    assert out.emitted == "Hello!"
+    assert out.raw == "Hello!"
+    assert out.finish() == ""

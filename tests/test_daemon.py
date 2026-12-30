@@ -32,6 +32,24 @@ def typed(steps):
     return "".join(out)
 
 
+def buffer_text(sent):
+    buf = ""
+    for steps in sent:
+        steps = list(steps)
+        if steps[: len(INSERT_PREPARE)] == INSERT_PREPARE:
+            steps = steps[len(INSERT_PREPARE) :]
+        if len(steps) >= len(MARKER_TAIL) and steps[-len(MARKER_TAIL) :] == MARKER_TAIL:
+            steps = steps[: -len(MARKER_TAIL)]
+        for step in steps:
+            if isinstance(step, Text):
+                buf += step.text
+            elif isinstance(step, Key) and step.name == "Return":
+                buf += "\n"
+            elif isinstance(step, Key) and step.name == "BackSpace":
+                buf = buf[:-1]
+    return buf
+
+
 class FakeInjector:
     def __init__(self):
         self.sent = []
@@ -986,3 +1004,189 @@ def test_failed_hook_does_not_break_session(make, tmp_path):
     daemon.tag("thought")
     assert daemon.status()["state"] == "recording"
     assert daemon.status()["tag"] == "thought"
+
+
+@pytest.mark.parametrize("args", [{"name": "typo"}, {}])
+def test_invalid_trigger_tag_is_logged_and_ignored_while_recording(make, args):
+    plugin = _echo_then(Action(kind="trigger", command="tag", args=args))
+    daemon, capture, stt, injector, cues, _ = make(plugins=[plugin])
+    logs = []
+    daemon._log = logs.append
+    start(daemon, capture)
+    capture.emit(8000)
+    stt.update("Hi")
+    assert daemon.status() == {"ok": True, "state": "recording", "tag": "prose"}
+    assert cues.played == ["prose"]
+    assert injector.text == "Hi"
+    assert any(
+        "trigger tag" in message and "ignored" in message for message in logs
+    )
+
+
+@pytest.mark.parametrize("live_typing", [True, False])
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        (Action(kind="remove", count=1), "Hello las\n\n"),
+        (Action(kind="replace", count=1, text="X"), "Hello lasX\n\n"),
+    ],
+)
+def test_final_token_remove_and_replace_apply(make, live_typing, action, expected):
+    class Plugin:
+        def feed(self, token):
+            actions = [action] if token.text.strip() == "last" else []
+            return TextResult([token], actions)
+
+        def flush(self):
+            return TextResult()
+
+    daemon, capture, stt, injector, _, _ = make(
+        live_typing=live_typing, plugins=[Plugin()]
+    )
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hello" if live_typing else "Hello last")
+    daemon.session_toggle()
+    stt.final("Hello last")
+    assert buffer_text(injector.sent) == expected
+
+
+@pytest.mark.parametrize("live_typing", [True, False])
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        (Action(kind="remove", count=1), "H\n\n"),
+        (Action(kind="replace", count=1, text="X"), "HX\n\n"),
+    ],
+)
+def test_flush_remove_and_replace_apply(make, live_typing, action, expected):
+    class Plugin:
+        def feed(self, token):
+            return TextResult([token])
+
+        def flush(self):
+            return TextResult(actions=[action])
+
+    daemon, capture, stt, injector, _, _ = make(
+        live_typing=live_typing, plugins=[Plugin()]
+    )
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hi")
+    daemon.session_toggle()
+    stt.final("Hi")
+    assert buffer_text(injector.sent) == expected
+
+
+class RaisingEditor:
+    def __init__(self, *, fail_on):
+        self.fail_on = fail_on
+        self.done = []
+
+    def _maybe_fail(self, name):
+        if name == self.fail_on:
+            raise RuntimeError(f"editor {name} failed")
+
+    def insert(self, text, *, prepare):
+        self._maybe_fail("insert")
+        self.done.append(("insert", text))
+
+    def delete(self, count):
+        self._maybe_fail("delete")
+        self.done.append(("delete", count))
+
+    def marker(self, number):
+        self._maybe_fail("marker")
+        self.done.append(("marker", number))
+
+    def command(self, name, args):
+        self._maybe_fail("command")
+        self.done.append(("command", name))
+        return True
+
+
+def test_editor_error_from_plugin_action_fails_session(make):
+    plugin = _echo_then(Action(kind="remove", count=1))
+    daemon, capture, stt, injector, cues, _ = make(plugins=[plugin])
+    daemon.editor = RaisingEditor(fail_on="delete")
+    start(daemon, capture)
+    capture.emit(8000)
+    stt.update("Hi")
+    assert daemon.status()["state"] == "idle"
+    assert cues.played[-1] == "error"
+
+
+def test_hook_action_editor_error_fails_session(make):
+    daemon, capture, stt, injector, cues, _ = make()
+    daemon.editor = RaisingEditor(fail_on="insert")
+    start(daemon, capture)
+    capture.emit(8000)
+    daemon._on_hook_actions([Action(kind="append", text="x")])
+    assert daemon.status()["state"] == "idle"
+    assert cues.played[-1] == "error"
+
+
+def test_failed_text_plugin_stays_disabled_in_next_session(make):
+    class Broken:
+        def __init__(self):
+            self.calls = 0
+
+        def feed(self, token):
+            self.calls += 1
+            raise RuntimeError("boom")
+
+        def flush(self):
+            raise RuntimeError("boom")
+
+    plugin = Broken()
+    daemon, capture, stt, injector, _, _ = make(plugins=[plugin])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hello")
+    assert injector.text == "Hello"
+    assert plugin.calls == 1
+    daemon.session_toggle()
+    stt.final("Hello")
+    assert daemon.status()["state"] == "idle"
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Bye")
+    assert injector.text == "Hello\n\nBye"
+    assert plugin.calls == 1
+
+
+def test_text_plugin_instance_state_persists_across_sessions(make):
+    class Counter:
+        def __init__(self):
+            self.count = 0
+
+        def feed(self, token):
+            self.count += 1
+            return TextResult(
+                [
+                    Token(
+                        f"{token.text.strip()}{self.count}",
+                        token.segment,
+                        token.tag,
+                        token.t0_sample,
+                        token.t1_sample,
+                    )
+                ]
+            )
+
+        def flush(self):
+            return TextResult()
+
+    plugin = Counter()
+    daemon, capture, stt, injector, _, _ = make(plugins=[plugin])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("a")
+    daemon.session_toggle()
+    stt.final("a")
+    assert daemon.status()["state"] == "idle"
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("b")
+    assert buffer_text(injector.sent) == "a1\n\nb2"
+    assert plugin.count == 2

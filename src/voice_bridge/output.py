@@ -59,6 +59,7 @@ class SegmentOutput:
 
     def discard_pending_whitespace(self) -> None:
         self._formatter.discard_pending_whitespace()
+        self._raw = self._raw.rstrip()
 
     def remove(self, count: int) -> tuple[int, str]:
         if self._closed:
