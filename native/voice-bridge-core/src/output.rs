@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_through_escaped_thought_content() {
+    fn remove_through_escaped_thought() {
         let mut out = SegmentOutput::new(Tag::Thought);
         assert_eq!(out.feed("a*b"), "*a\\*b");
         assert_eq!(out.remove(1).unwrap(), (1, String::new()));
