@@ -102,19 +102,19 @@ Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, error 220. The 
 
 ## Floating overlay
 
-`voice-bridge overlay` opens a small, read-only panel in the bottom-right corner. It shows the session state and active tag, a live microphone-level meter, and the keybinds configured for display. The panel uses the Wayland layer shell, never takes keyboard focus, and passes pointer input through to the window below. It polls the daemon over the existing socket and shows `OFFLINE` when the daemon is not running.
+The overlay opens a small, read-only panel in the bottom-right corner. It shows the session state and active tag, a live microphone-level meter, and the keybinds configured for display. The panel uses the Wayland layer shell, never takes keyboard focus, and passes pointer input through to the window below. It polls the daemon over the existing socket and shows `OFFLINE` when the daemon is not running.
 
 The overlay needs GTK4 and gtk4-layer-shell. The Nix dev shell supplies their build and runtime inputs; install the Python bindings once inside it:
 
 ```sh
 uv sync --extra overlay
-uv run voice-bridge overlay
+uv run voice-bridge serve --overlay
 ```
 
-Start it separately from `serve`, for example with direnv from Niri so the GI typelibs are in the environment:
+`serve --overlay` launches the overlay as a child process with the same config and stops it when the daemon exits. If the overlay cannot start, dictation keeps running. You can still run `uv run voice-bridge overlay` separately. From Niri, start both with direnv so the GI typelibs are in the environment:
 
 ```kdl
-spawn-at-startup "sh" "-c" "cd /home/archie/empty && direnv exec . .venv/bin/voice-bridge overlay"
+spawn-at-startup "sh" "-c" "cd /home/archie/empty && direnv exec . .venv/bin/voice-bridge serve --overlay"
 ```
 
 The displayed binds default to the Niri binds above, but the overlay does not read Niri's configuration. If you use different binds, mirror them in `~/.config/voice-bridge/config.toml`:
@@ -135,8 +135,8 @@ overlay_binds = [
 ## CLI
 
 ```
-voice-bridge serve
-voice-bridge overlay               # always-on-top status panel; run separately from serve
+voice-bridge serve                 # add --overlay to launch the status panel alongside it
+voice-bridge overlay               # standalone always-on-top status panel
 voice-bridge session-toggle        # start capture / stop, finish the last segment, go idle
 voice-bridge end-paragraph         # finish the segment with a blank line; continue in prose
 voice-bridge tag {prose,comment,thought}
@@ -181,7 +181,7 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 
 ## Manual smoke checklist
 
-- `uv run voice-bridge serve` starts, preloads the worker, logs `stt worker ready`, and removes the socket on Ctrl-C.
+- `uv run voice-bridge serve` starts, preloads the worker, logs `stt worker ready`, and removes the socket on Ctrl-C. With `--overlay`, the panel opens with it and closes on exit.
 - Session: talk key starts capture, speak and watch committed text appear when `live_typing = true`, then talk key ends the paragraph and goes idle.
 - Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line with a blank line after, without stopping capture.
 - Marker: while recording, `Mod+Alt+M` finishes prior text, types `[M1] `, saves the spot in Helix's jumplist (`Space j`), logs the segment text and continues under the same tag; while idle it writes `[M1] ` immediately.

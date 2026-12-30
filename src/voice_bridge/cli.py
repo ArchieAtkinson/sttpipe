@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,7 +19,36 @@ from voice_bridge.wtype import AsyncInjector, WtypeInjector
 _SIMPLE_COMMANDS = ("session-toggle", "end-paragraph", "marker", "status")
 
 
-def _serve(config: Config) -> int:
+def _overlay_command(config_path: Path | None) -> list[str]:
+    command = [sys.executable, "-m", "voice_bridge"]
+    if config_path is not None:
+        command += ["--config", str(config_path)]
+    command.append("overlay")
+    return command
+
+
+def _start_overlay(config_path: Path | None) -> subprocess.Popen | None:
+    try:
+        return subprocess.Popen(_overlay_command(config_path))
+    except OSError as exc:
+        print(f"voice-bridge: overlay failed to start: {exc}", file=sys.stderr)
+        return None
+
+
+def _stop_overlay(process: subprocess.Popen | None) -> None:
+    if process is None or process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def _serve(
+    config: Config, *, overlay: bool = False, config_path: Path | None = None
+) -> int:
     typing = AsyncInjector(WtypeInjector(config.wtype_bin, config.key_delay_ms / 1000))
     worker_command = [
         resolve_worker_bin(config.stt_worker_bin),
@@ -44,11 +74,13 @@ def _serve(config: Config) -> int:
     typing.start()
     daemon.prepare()
     server = Server(config.socket_path, daemon)
+    overlay_process = _start_overlay(config_path) if overlay else None
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        _stop_overlay(overlay_process)
         server.server_close()
         daemon.close()
         typing.close()
@@ -62,7 +94,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--config", type=Path, default=None, help="path to config.toml")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("serve")
+    serve_parser = sub.add_parser("serve")
+    serve_parser.add_argument(
+        "--overlay", action="store_true", help="also launch the status overlay"
+    )
     sub.add_parser("overlay")
     for name in _SIMPLE_COMMANDS:
         sub.add_parser(name)
@@ -73,7 +108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = load_config(args.config)
 
     if args.command == "serve":
-        return _serve(config)
+        return _serve(config, overlay=args.overlay, config_path=args.config)
     if args.command == "overlay":
         from voice_bridge.overlay import OverlayUnavailable, run_overlay
 
