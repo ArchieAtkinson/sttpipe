@@ -47,7 +47,13 @@ Empty transcript → empty output (state transitions still happen).
 
 ## Setup
 
-Add the insert-guard mapping to `~/.config/helix/config.toml` (merge with your existing keys):
+Add the insert-guard keys to `~/.config/helix/config.toml` by merging in `helix/config.toml` from this repo (or copy it over if you have no Helix config yet):
+
+```sh
+cat helix/config.toml >> ~/.config/helix/config.toml   # only if you have no [keys.*] sections yet
+```
+
+The file contains:
 
 ```toml
 [keys.normal]
