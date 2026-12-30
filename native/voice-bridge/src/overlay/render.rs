@@ -575,7 +575,9 @@ pub fn run(config: &Config) -> Result<(), String> {
     );
     let width = panel_width(&binds);
     let height = panel_height();
-    layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+    // Anchoring to TOP alone makes the compositor center the surface
+    // horizontally at its requested size; adding LEFT|RIGHT would stretch it.
+    layer.set_anchor(Anchor::TOP);
     layer.set_size(width, height);
     layer.set_margin(12, 0, 0, 0);
     layer.set_exclusive_zone(0);
