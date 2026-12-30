@@ -209,8 +209,75 @@ fn punctuation_only_tokens_after_a_command_are_dropped() {
     assert!(period.tokens.is_empty());
     assert!(period.actions.is_empty());
 
-    let next = feed(&mut parser, "Hello ", 0);
+    let next = feed(&mut parser, "Hello ", 1);
     assert_eq!(texts(&next), vec!["Hello "]);
+}
+
+#[test]
+fn tokens_after_command_are_held_until_the_next_segment() {
+    let dir = temp_dir("hold-after-command");
+    let mut parser = transformer(&dir, json!({}));
+
+    assert!(feed(&mut parser, "Hello ", 0).tokens.len() == 1);
+    assert!(feed(&mut parser, "zulu ", 0).tokens.is_empty());
+    assert_eq!(feed(&mut parser, "marker.", 0).actions.len(), 1);
+    assert!(feed(&mut parser, "next ", 0).tokens.is_empty());
+    assert!(feed(&mut parser, "sentence.", 0).tokens.is_empty());
+
+    // The old segment flush must not release post-command words before the marker.
+    let old_flush = parser.flush().unwrap();
+    assert!(old_flush.tokens.is_empty());
+    assert!(old_flush.actions.is_empty());
+
+    let mut new_tag_token = tok("More ", 1);
+    new_tag_token.tag = Tag::new("thought");
+    let released = parser.feed(new_tag_token).unwrap();
+    assert!(released.actions.is_empty());
+    assert_eq!(texts(&released), vec!["next ", "sentence.", "More "]);
+    assert!(released.tokens.iter().all(|token| token.segment == 1));
+    assert!(released
+        .tokens
+        .iter()
+        .all(|token| token.tag == Tag::new("thought")));
+    assert_eq!(released.tokens[0].t0_sample, Some(10));
+    assert_eq!(released.tokens[2].text, "More ");
+}
+
+#[test]
+fn held_post_command_tokens_release_on_the_next_segment_flush() {
+    let dir = temp_dir("hold-release-flush");
+    let mut parser = transformer(&dir, json!({}));
+
+    assert!(feed(&mut parser, "zulu ", 0).tokens.is_empty());
+    assert_eq!(feed(&mut parser, "paragraph.", 0).actions.len(), 1);
+    assert!(feed(&mut parser, "after ", 0).tokens.is_empty());
+    assert!(feed(&mut parser, "text.", 0).tokens.is_empty());
+
+    let old_flush = parser.flush().unwrap();
+    assert!(old_flush.tokens.is_empty());
+    assert!(old_flush.actions.is_empty());
+
+    let new_flush = parser.flush().unwrap();
+    assert_eq!(texts(&new_flush), vec!["after ", "text."]);
+    assert!(new_flush.actions.is_empty());
+    assert!(parser.flush().unwrap().tokens.is_empty());
+}
+
+#[test]
+fn same_tag_command_does_not_hold_following_text() {
+    let dir = temp_dir("same-tag");
+    let mut parser = transformer(&dir, json!({}));
+    let mut thought = |text: &str| {
+        let mut token = tok(text, 0);
+        token.tag = Tag::new("thought");
+        token
+    };
+
+    assert!(parser.feed(thought("zulu ")).unwrap().tokens.is_empty());
+    let command = parser.feed(thought("thought.")).unwrap();
+    assert_eq!(command.actions.len(), 1);
+    let next = parser.feed(thought("next ")).unwrap();
+    assert_eq!(texts(&next), vec!["next "]);
 }
 
 #[test]
@@ -258,8 +325,8 @@ fn multiple_commands_in_one_session() {
 
     assert!(feed(&mut parser, "zulu ", 0).tokens.is_empty());
     assert_eq!(feed(&mut parser, "marker.", 0).actions.len(), 1);
-    assert!(feed(&mut parser, "zulu ", 0).tokens.is_empty());
-    let paragraph = feed(&mut parser, "paragraph.", 0);
+    assert!(feed(&mut parser, "zulu ", 1).tokens.is_empty());
+    let paragraph = feed(&mut parser, "paragraph.", 1);
     assert_eq!(
         paragraph.actions,
         vec![Action::Trigger {
@@ -267,8 +334,8 @@ fn multiple_commands_in_one_session() {
             args: empty_args(),
         }]
     );
-    assert!(feed(&mut parser, "zulu ", 0).tokens.is_empty());
-    let thought = feed(&mut parser, "thought.", 0);
+    assert!(feed(&mut parser, "zulu ", 2).tokens.is_empty());
+    let thought = feed(&mut parser, "thought.", 2);
     let mut args = empty_args();
     args.insert("name".to_string(), json!("thought"));
     assert_eq!(
@@ -311,9 +378,9 @@ fn configured_guard_and_multi_word_phrases_override_defaults() {
         }]
     );
 
-    assert!(feed(&mut parser, "tango ", 0).tokens.is_empty());
-    assert!(feed(&mut parser, "new ", 0).tokens.is_empty());
-    let paragraph = feed(&mut parser, "paragraph.", 0);
+    assert!(feed(&mut parser, "tango ", 1).tokens.is_empty());
+    assert!(feed(&mut parser, "new ", 1).tokens.is_empty());
+    let paragraph = feed(&mut parser, "paragraph.", 1);
     assert_eq!(
         paragraph.actions,
         vec![Action::Trigger {
@@ -323,8 +390,8 @@ fn configured_guard_and_multi_word_phrases_override_defaults() {
     );
 
     // Unspecified commands keep their defaults.
-    assert!(feed(&mut parser, "tango ", 0).tokens.is_empty());
-    let thought = feed(&mut parser, "thought.", 0);
+    assert!(feed(&mut parser, "tango ", 2).tokens.is_empty());
+    let thought = feed(&mut parser, "thought.", 2);
     let mut args = empty_args();
     args.insert("name".to_string(), json!("thought"));
     assert_eq!(

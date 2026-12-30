@@ -198,6 +198,7 @@ end
 
 local candidate = nil
 local drop_punctuation_segment = nil
+local after_command = nil
 
 local function command_action(command)
   if command == "marker" then
@@ -210,16 +211,18 @@ local function command_action(command)
   return { op = "trigger", command = "tag", args = { name = command } }
 end
 
-local function feed(token)
-  local normalized = normalize(token.text)
-  local segment = token.segment
+local function retag(token, segment, tag)
+  return {
+    text = token.text,
+    segment = segment,
+    tag = tag,
+    t0_sample = token.t0_sample,
+    t1_sample = token.t1_sample,
+  }
+end
 
-  if drop_punctuation_segment ~= nil then
-    if segment == drop_punctuation_segment and normalized == "" then
-      return {}
-    end
-    drop_punctuation_segment = nil
-  end
+local function handle_token(token, normalized)
+  local segment = token.segment
 
   if candidate ~= nil and candidate.segment ~= segment then
     local released = candidate.tokens
@@ -256,19 +259,77 @@ local function feed(token)
     local command = complete.action
     candidate = nil
     drop_punctuation_segment = segment
+    local creates_boundary = command == "marker"
+      or command == "paragraph"
+      or command ~= token.tag
+    if creates_boundary then
+      after_command = { segment = segment, flushes = 0, tokens = {} }
+    end
     vb.log("commands: " .. command)
     return { tokens = {}, actions = { command_action(command) } }
   end
   return {}
 end
 
+local function feed(token)
+  local normalized = normalize(token.text)
+  local segment = token.segment
+
+  if drop_punctuation_segment ~= nil then
+    if segment == drop_punctuation_segment and normalized == "" then
+      return {}
+    end
+    drop_punctuation_segment = nil
+  end
+
+  if after_command ~= nil then
+    if segment == after_command.segment then
+      after_command.tokens[#after_command.tokens + 1] = token
+      return {}
+    end
+    local carried = {}
+    for _, held in ipairs(after_command.tokens) do
+      carried[#carried + 1] = retag(held, segment, token.tag)
+    end
+    after_command = nil
+    local result = handle_token(token, normalized)
+    local merged = carried
+    local produced = result.tokens or {}
+    for _, produced_token in ipairs(produced) do
+      merged[#merged + 1] = produced_token
+    end
+    result.tokens = merged
+    return result
+  end
+
+  return handle_token(token, normalized)
+end
+
 local function flush()
   drop_punctuation_segment = nil
-  if candidate == nil then
+  local released = {}
+  if candidate ~= nil then
+    for _, held in ipairs(candidate.tokens) do
+      released[#released + 1] = held
+    end
+    candidate = nil
+  end
+  if after_command ~= nil then
+    if #after_command.tokens == 0 then
+      after_command = nil
+    else
+      after_command.flushes = after_command.flushes + 1
+      if after_command.flushes >= 2 then
+        for _, held in ipairs(after_command.tokens) do
+          released[#released + 1] = held
+        end
+        after_command = nil
+      end
+    end
+  end
+  if #released == 0 then
     return {}
   end
-  local released = candidate.tokens
-  candidate = nil
   return { tokens = released }
 end
 
