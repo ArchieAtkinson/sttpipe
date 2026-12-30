@@ -130,8 +130,75 @@ class Daemon:
         return emitted
 
     def _process_tokens(self, segment: Segment, tokens: list[Token], actions_sink: list[Action]) -> None:
-        for token in self._feed_pipeline(tokens, actions_sink):
-            self._emit_token_text(segment, token.text)
+        for token in tokens:
+            out, actions = self.pipeline.feed(token)
+            for emitted in out:
+                self._emit_token_text(segment, emitted.text)
+            self._apply_actions(actions)
+            actions_sink.extend(actions)
+
+    def _apply_actions(self, actions: Sequence[Action]) -> None:
+        with self._lock:
+            for action in actions:
+                self._apply_action(action)
+
+    def _open_segment(self, kind: str) -> Segment | None:
+        segment = self._segment
+        if segment is None or segment.ending or segment.output.closed:
+            self._log(f"plugin {kind} action ignored: no open segment")
+            return None
+        return segment
+
+    def _apply_action(self, action: Action) -> None:
+        try:
+            with self._lock:
+                if action.kind == "append":
+                    if self.state == IDLE:
+                        if action.text:
+                            self.editor.insert(action.text, prepare=True)
+                    else:
+                        segment = self._open_segment("append")
+                        if segment is not None:
+                            formatted = segment.output.feed(action.text)
+                            if formatted:
+                                self._type_for_segment(segment, formatted)
+                elif action.kind in ("remove", "replace"):
+                    segment = self._open_segment(action.kind)
+                    if segment is None:
+                        return
+                    try:
+                        if action.kind == "remove":
+                            delete, retype = segment.output.remove(action.count)
+                        else:
+                            delete, retype = segment.output.replace(
+                                action.count, action.text
+                            )
+                    except ValueError as exc:
+                        self._log(f"plugin {action.kind} action ignored: {exc}")
+                        return
+                    if delete > 0:
+                        self.editor.delete(delete)
+                    if retype:
+                        self.editor.insert(retype, prepare=False)
+                elif action.kind == "trigger":
+                    command = action.command
+                    if command == "tag":
+                        self.tag(str(action.args.get("name", "")))
+                    elif command == "marker":
+                        self.marker()
+                    elif command == "end-paragraph":
+                        self.end_paragraph()
+                    elif command == "session-toggle":
+                        self.session_toggle()
+                    else:
+                        self._log(f"unknown plugin trigger command: {command!r}")
+                elif action.kind == "command":
+                    if not self.editor.command(action.command, action.args):
+                        self._log(f"unsupported editor command: {action.command!r}")
+                else:
+                    self._log(f"unknown plugin action kind: {action.kind!r}")
+        except Exception as exc:
+            self._log(f"plugin action {action.kind!r} failed: {exc}")
 
     def _write_marker(self, number: int, tag: str, text: str) -> None:
         self.editor.marker(number)
@@ -350,7 +417,7 @@ class Daemon:
 
     def _complete_segment(
         self, segment: Segment, final_text: str, final_tokens: list[SttToken]
-    ) -> str:
+    ) -> tuple[str, list[Action]]:
         delta = ""
         stable = segment.raw_fed.strip()
         if not segment.raw_fed:
@@ -383,7 +450,7 @@ class Daemon:
         closing = segment.output.finish()
         if closing:
             parts.append(closing)
-        return "".join(parts)
+        return "".join(parts), actions
 
     def _on_final(self, segment_id: int, text: str, tokens: list[SttToken]) -> None:
         with self._lock:
@@ -397,10 +464,11 @@ class Daemon:
                     self._log(f"segment {segment_id} finalized without a boundary")
                     return
 
-                output = self._complete_segment(segment, text, tokens)
+                output, actions = self._complete_segment(segment, text, tokens)
                 if segment.output.content:
                     output += "\n\n" if boundary.paragraph_end else " "
                 self._type_for_segment(segment, output)
+                self._apply_actions(actions)
                 if boundary.marker is not None:
                     self._write_marker(boundary.marker, segment.tag, text)
                 self._segment = None

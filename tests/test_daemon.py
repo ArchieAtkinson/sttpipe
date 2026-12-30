@@ -6,6 +6,7 @@ from voice_bridge.capture import AudioFrame
 from voice_bridge.daemon import Daemon
 from voice_bridge.helix import INSERT_PREPARE, MARKER_TAIL, HelixEditor
 from voice_bridge.markers import MarkerStore
+from voice_bridge.plugin_api import Action, TextResult, Token
 from voice_bridge.wtype import Key, Text
 
 NOW = datetime(2026, 12, 30, 12, 34, 56)
@@ -24,6 +25,8 @@ def typed(steps):
             out.append(step.text)
         elif isinstance(step, Key) and step.name == "Return":
             out.append("\n")
+        elif isinstance(step, Key) and step.name == "BackSpace":
+            continue
         else:
             raise AssertionError(f"unexpected step: {step}")
     return "".join(out)
@@ -554,3 +557,84 @@ def test_failing_text_plugin_is_bypassed_in_daemon(make):
     start(daemon, capture); capture.emit(16000)
     stt.update("Hello")
     assert injector.text == "Hello"
+
+
+def _echo_then(action, text="hi"):
+    class Plugin:
+        def feed(self, token):
+            return TextResult([token], [action])
+        def flush(self):
+            return TextResult()
+    return Plugin()
+
+
+def test_plugin_append_action_types_after_token(make):
+    plugin = _echo_then(Action(kind="append", text="!"))
+    daemon, capture, stt, injector, _, _ = make(plugins=[plugin])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hi")
+    assert injector.text == "Hi!"
+
+
+def test_plugin_remove_action_backspaces_trailing_text(make):
+    plugin = _echo_then(Action(kind="remove", count=2))
+    daemon, capture, stt, injector, _, _ = make(plugins=[plugin])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hi")
+    assert injector.sent[-1] == [Key("BackSpace"), Key("BackSpace")]
+
+
+def test_plugin_replace_action_deletes_then_inserts(make):
+    plugin = _echo_then(Action(kind="replace", count=2, text="yo"))
+    daemon, capture, stt, injector, _, _ = make(plugins=[plugin])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hi")
+    assert injector.sent[-2] == [Key("BackSpace"), Key("BackSpace")]
+    assert injector.sent[-1] == [Text("yo")]
+
+
+def test_plugin_remove_beyond_open_segment_is_ignored(make):
+    plugin = _echo_then(Action(kind="remove", count=99))
+    daemon, capture, stt, injector, cues, _ = make(plugins=[plugin])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hi")
+    assert daemon.status()["state"] == "recording"
+    assert "error" not in cues.played
+    assert all(not s or not isinstance(s[0], Key) or s[0].name != "BackSpace" for s in injector.sent)
+
+
+def test_plugin_trigger_action_runs_daemon_command(make):
+    class Parser:
+        def feed(self, token):
+            if token.text.strip() == "marker":
+                return TextResult(actions=[Action(kind="trigger", command="marker")])
+            return TextResult([token])
+        def flush(self):
+            return TextResult()
+    daemon, capture, stt, injector, _, _ = make(plugins=[Parser()])
+    start(daemon, capture)
+    capture.emit(8000)
+    stt.update("marker ")
+    assert daemon.status()["state"] == "recording"
+    stt.final("marker ")
+    assert "[M1] " in injector.text
+
+
+def test_plugin_command_action_dispatches_to_editor(make):
+    plugin = _echo_then(Action(kind="command", command="jumplist"))
+    daemon, capture, stt, injector, _, _ = make(plugins=[plugin])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hi")
+    assert [Key("Escape"), Key("s", ("ctrl",)), Text("i")] == injector.sent[-1]
+
+
+def test_append_action_while_idle_types_text(make):
+    # call daemon._apply_action directly while idle
+    daemon, _, _, injector, _, _ = make()
+    daemon._apply_action(Action(kind="append", text="hello"))
+    assert injector.text == "hello"
