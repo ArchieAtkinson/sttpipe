@@ -415,8 +415,10 @@ fn hooks_validate_rejects_unknown_event() {
         Ok(_) => panic!("unknown hook event should abort startup"),
         Err(err) => err,
     };
-    assert!(err.starts_with("plugin hooks validate failed:"), "{err}");
-    assert!(err.contains("unknown hook event: 'nope'"), "{err}");
+    assert_eq!(
+        err,
+        "plugin hooks validate failed: unknown hook event: 'nope'"
+    );
 }
 
 #[test]
