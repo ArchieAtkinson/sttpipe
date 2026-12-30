@@ -1,4 +1,6 @@
 import os
+
+import pytest
 from voice_bridge.config import load_config
 
 
@@ -23,6 +25,14 @@ def test_defaults_without_config_file(config, tmp_path):
     assert config.stt_perf_log is False
     assert (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms) == (5600, 1040, 1040)
     assert config.live_typing is True
+    assert config.overlay_binds == (
+        ("Mod+Alt+V", "talk"),
+        ("Mod+Alt+1", "prose"),
+        ("Mod+Alt+2", "comment"),
+        ("Mod+Alt+3", "thought"),
+        ("Mod+Alt+Return", "paragraph"),
+        ("Mod+Alt+M", "marker"),
+    )
 
 
 def test_toml_overrides_and_tilde(config, tmp_path):
@@ -57,6 +67,36 @@ def test_toml_overrides_and_tilde(config, tmp_path):
     assert cfg.stt_perf_log is True
     assert (cfg.stt_left_ms, cfg.stt_chunk_ms, cfg.stt_right_ms) == (5600, 320, 320)
     assert cfg.stt_worker_bin.endswith("voice-bridge-stt-worker")
+
+
+def test_overlay_binds_override(config, tmp_path):
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        'overlay_binds = [\n'
+        '  { keys = "Ctrl+Space", label = "dictate" },\n'
+        '  { keys = "Ctrl+P", label = "prose" },\n'
+        ']\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    assert cfg.overlay_binds == (("Ctrl+Space", "dictate"), ("Ctrl+P", "prose"))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '"not a list"',
+        '[{ keys = "Ctrl+Space" }]',
+        '[{ keys = "Ctrl+Space", label = "" }]',
+        '[{ keys = "", label = "dictate" }]',
+        '[{ keys = 1, label = "dictate" }]',
+    ],
+)
+def test_invalid_overlay_binds_rejected(config, tmp_path, value):
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(f"overlay_binds = {value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="overlay_binds"):
+        load_config(cfg_file)
 
 
 def test_socket_fallback_without_xdg_runtime_dir(tmp_path, monkeypatch):

@@ -12,6 +12,29 @@ DEFAULT_PLAYER_CMD = ("pw-play",)
 DEFAULT_MODEL_NAME = "nemotron-speech-streaming-en-0.6b-Q8_0.gguf"
 STREAM_MODES = ("cache_aware", "buffered")
 WORKER_RELATIVE_PATH = Path("native/stt-worker/target/release/voice-bridge-stt-worker")
+DEFAULT_OVERLAY_BINDS = (
+    ("Mod+Alt+V", "talk"),
+    ("Mod+Alt+1", "prose"),
+    ("Mod+Alt+2", "comment"),
+    ("Mod+Alt+3", "thought"),
+    ("Mod+Alt+Return", "paragraph"),
+    ("Mod+Alt+M", "marker"),
+)
+
+
+def _parse_overlay_binds(value: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        raise ValueError("overlay_binds must be a list of { keys, label } tables")
+    binds: list[tuple[str, str]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise ValueError("overlay_binds entries must be { keys, label } tables")
+        keys = entry.get("keys")
+        label = entry.get("label")
+        if not isinstance(keys, str) or not keys.strip() or not isinstance(label, str) or not label.strip():
+            raise ValueError("overlay_binds entries need non-empty string keys and label")
+        binds.append((keys.strip(), label.strip()))
+    return tuple(binds)
 
 
 def resolve_worker_bin(binary: str = "voice-bridge-stt-worker") -> str:
@@ -45,6 +68,7 @@ class Config:
     stt_chunk_ms: int
     stt_right_ms: int
     live_typing: bool
+    overlay_binds: tuple[tuple[str, str], ...]
 
 
 def _default_config(env: Mapping[str, str]) -> Config:
@@ -78,6 +102,7 @@ def _default_config(env: Mapping[str, str]) -> Config:
         stt_chunk_ms=1040,
         stt_right_ms=1040,
         live_typing=True,
+        overlay_binds=DEFAULT_OVERLAY_BINDS,
     )
 
 
@@ -126,4 +151,6 @@ def load_config(path: Path | None = None, env: Mapping[str, str] | None = None) 
         overrides["live_typing"] = bool(data["live_typing"])
     if "stt_perf_log" in data:
         overrides["stt_perf_log"] = bool(data["stt_perf_log"])
+    if "overlay_binds" in data:
+        overrides["overlay_binds"] = _parse_overlay_binds(data["overlay_binds"])
     return replace(config, **overrides)
