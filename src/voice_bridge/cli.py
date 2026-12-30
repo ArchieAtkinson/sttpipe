@@ -13,12 +13,13 @@ from voice_bridge.formatting import TAGS
 from voice_bridge.markers import MarkerStore
 from voice_bridge.server import Server, send_command
 from voice_bridge.stt import SttProcess
-from voice_bridge.wtype import WtypeInjector
+from voice_bridge.wtype import AsyncInjector, WtypeInjector
 
 _SIMPLE_COMMANDS = ("session-toggle", "end-paragraph", "marker", "status")
 
 
 def _serve(config: Config) -> int:
+    typing = AsyncInjector(WtypeInjector(config.wtype_bin, config.key_delay_ms / 1000))
     daemon = Daemon(
         config,
         capture=PwRecordCapture(config.capture_bin, config.capture_target),
@@ -29,10 +30,11 @@ def _serve(config: Config) -> int:
                 str(config.model_path),
             ]
         ),
-        injector=WtypeInjector(config.wtype_bin, config.key_delay_ms / 1000),
+        injector=typing,
         cues=CuePlayer(config.player_cmd, config.cue_dir),
         markers=MarkerStore(config.markers_path),
     )
+    typing.start()
     daemon.prepare()
     server = Server(config.socket_path, daemon)
     try:
@@ -42,6 +44,7 @@ def _serve(config: Config) -> int:
     finally:
         server.server_close()
         daemon.close()
+        typing.close()
         config.socket_path.unlink(missing_ok=True)
     return 0
 

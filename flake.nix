@@ -38,7 +38,9 @@
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
             pkgs.vulkan-headers
             pkgs.vulkan-loader
+            pkgs.spirv-headers # SPIRV-HeadersConfig.cmake for ggml-vulkan
             pkgs.shaderc # glslc for ggml's Vulkan shaders
+            pkgs.glslang # glslangValidator checked by FindVulkan
           ];
           # Handy only exists in newer nixpkgs; the pinned 25.05 does not have it.
           handy = pkgs.lib.optional (pkgs.stdenv.isLinux && pkgs ? handy) pkgs.handy;

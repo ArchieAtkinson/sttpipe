@@ -53,11 +53,11 @@ At `final`, if the final text starts with the already-fed raw prefix, the remain
 - comment → `<!-- body -->` with `--` → `- -`
 - body is stripped; inline segments add one space, paragraph-ending segments add `\n\n`; empty body adds nothing.
 
-Markers persist in `$XDG_STATE_HOME/voice-bridge/markers.md`, numbering from the highest existing `[Mn]`; entry format `- [M<n>] YYYY-MM-DD HH:MM:SS [<tag>] — <one-line text or (no utterance)>`. Marker steps are insert preparation, `[Mn] `, `Esc`, `Ctrl-s`, `i`. Text steps are insert preparation then text with `Return` for newlines.
+Markers persist in `$XDG_STATE_HOME/voice-bridge/markers.md`, numbering from the highest existing `[Mn]`; entry format `- [M<n>] YYYY-MM-DD HH:MM:SS [<tag>] — <one-line text or (no utterance)>`. Marker steps are insert preparation, `[Mn] `, `Esc`, `Ctrl-s`, `i`. Insert preparation runs before the first typed text of a segment (and before every marker); later committed deltas in that segment are text-only steps with `Return` for newlines. An async typing worker keeps wtype off the capture/STT callback threads and coalesces queued text-only deltas while preserving order around markers and boundaries.
 
 ## Config and keys
 
-Config keys: `socket_path`, `wtype_bin`, `key_delay_ms` (25), `player_cmd` (`["pw-play"]`), `cue_dir`, `markers_path`, `capture_bin` (`pw-record`), `capture_target` (unset), `stt_worker_bin`, `model_path`, `stt_left_ms`/`stt_chunk_ms`/`stt_right_ms` (5600/560/560), `live_typing` (false). Niri binds and cue tones are unchanged: prose 660/90, comment 520/90, thought 440/120, marker 880/60, error 220/220.
+Config keys: `socket_path`, `wtype_bin`, `key_delay_ms` (25), `player_cmd` (`["pw-play"]`), `cue_dir`, `markers_path`, `capture_bin` (`pw-record`), `capture_target` (unset), `stt_worker_bin`, `model_path`, `stt_left_ms`/`stt_chunk_ms`/`stt_right_ms` (5600/160/160), `live_typing` (false). Niri binds and cue tones are unchanged: prose 660/90, comment 520/90, thought 440/120, marker 880/60, error 220/220.
 
 ## Removed from v2
 

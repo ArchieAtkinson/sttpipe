@@ -16,7 +16,7 @@ def test_defaults_without_config_file(config, tmp_path):
         tmp_path / "home" / ".local" / "share" / "com.pais.handy" / "models"
         / "parakeet-unified-en-0.6b-Q8_0.gguf"
     )
-    assert (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms) == (5600, 560, 560)
+    assert (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms) == (5600, 160, 160)
     assert config.live_typing is False
 
 

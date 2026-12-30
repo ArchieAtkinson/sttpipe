@@ -28,9 +28,9 @@ def _stderr_log(message: str) -> None:
     print(f"voice-bridge: {message}", file=sys.stderr, flush=True)
 
 
-def type_steps(text: str) -> list[Step]:
-    """Steps that enter insert mode and type text, using Return for newlines."""
-    steps: list[Step] = list(INSERT_PREPARE)
+def text_steps(text: str) -> list[Step]:
+    """Steps that type text, using Return for newlines (no insert preparation)."""
+    steps: list[Step] = []
     parts = text.split("\n")
     for index, part in enumerate(parts):
         if part:
@@ -38,6 +38,11 @@ def type_steps(text: str) -> list[Step]:
         if index < len(parts) - 1:
             steps.append(Key("Return"))
     return steps
+
+
+def type_steps(text: str) -> list[Step]:
+    """Steps that enter insert mode and type text, using Return for newlines."""
+    return [*INSERT_PREPARE, *text_steps(text)]
 
 
 def marker_steps(number: int) -> list[Step]:
@@ -60,6 +65,7 @@ class Segment:
     formatter: IncrementalFormatter = field(init=False)
     raw_fed: str = ""
     ending: bool = False
+    insert_ready: bool = False
 
     def __post_init__(self) -> None:
         self.formatter = IncrementalFormatter(self.tag)
@@ -101,6 +107,9 @@ class Daemon:
         self._captured_samples = 0
         self._accepting_audio = False
         self._stopping = False
+        set_error_callback = getattr(self.injector, "set_error_callback", None)
+        if set_error_callback is not None:
+            set_error_callback(self._on_typing_error)
 
     # ---- helpers -------------------------------------------------------
     def _reply(self, ok: bool = True, error: str | None = None, **extra: Any) -> dict[str, Any]:
@@ -115,9 +124,14 @@ class Daemon:
         self._next_segment_id += 1
         return segment
 
-    def _type(self, text: str) -> None:
-        if text:
+    def _type_for_segment(self, segment: Segment, text: str) -> None:
+        if not text:
+            return
+        if segment.insert_ready:
+            self.injector.send(text_steps(text))
+        else:
             self.injector.send(type_steps(text))
+            segment.insert_ready = True
 
     def _write_marker(self, number: int, tag: str, text: str) -> None:
         self.injector.send(marker_steps(number))
@@ -181,7 +195,7 @@ class Daemon:
                     except Exception:
                         pass
                 try:
-                    self._type(segment.formatter.finish())
+                    self._type_for_segment(segment, segment.formatter.finish())
                 except Exception:
                     pass
             self._stop_capture()
@@ -268,6 +282,13 @@ class Daemon:
             else:
                 self._log(f"stt worker error: {exc}")
 
+    def _on_typing_error(self, exc: Exception) -> None:
+        with self._lock:
+            if self.state == RECORDING:
+                self._fail(exc)
+            else:
+                self._log(f"typing error: {exc}")
+
     # ---- STT events ----------------------------------------------------
     def _on_update(self, segment_id: int, committed: str, tentative: str) -> None:
         with self._lock:
@@ -283,7 +304,7 @@ class Daemon:
                 delta = committed[len(segment.raw_fed) :]
                 segment.raw_fed = committed
                 if delta:
-                    self._type(segment.formatter.feed(delta))
+                    self._type_for_segment(segment, segment.formatter.feed(delta))
             except Exception as exc:
                 self._fail(exc)
 
@@ -324,7 +345,7 @@ class Daemon:
                 output = self._complete_segment(segment, text)
                 if segment.formatter.content:
                     output += "\n\n" if boundary.paragraph_end else " "
-                self._type(output)
+                self._type_for_segment(segment, output)
                 if boundary.marker is not None:
                     self._write_marker(boundary.marker, segment.tag, text)
                 self._segment = None

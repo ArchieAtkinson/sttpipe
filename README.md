@@ -9,7 +9,8 @@ No cloud service, no LLM, no spoken command mode.
 - **Continuous capture.** A session starts `pw-record` (16 kHz mono f32le) and a worker process that keeps Parakeet loaded. Tag changes, paragraph ends and markers do not stop the microphone or reload the model.
 - **Segments and barriers.** A tag change, `end-paragraph`, marker or session stop records a barrier at the current capture sample. Audio before it belongs to the old tag; audio after it belongs to the next segment. Capture continues while the old segment is finalised, so there is no gap.
 - **Live typing.** The worker streams append-only `committed` text and volatile `tentative` text. With `live_typing = true`, the daemon types only committed extensions; tentative text is never typed. At the barrier it types the remaining final suffix, closes the wrapper and adds the separator. With `live_typing = false` (the safe default), text is typed only as each segment ends.
-- **Insert preparation (no Helix keybinds).** Before every non-empty typed chunk and every marker, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode that returns to the same caret; from normal/select mode it enters insert at the caret.
+- **Insert preparation (no Helix keybinds).** Before the first typed text of each segment and every marker, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode that returns to the same caret; from normal/select mode it enters insert at the caret. Later committed deltas in the same segment are typed directly, without re-preparing.
+- **Typing worker.** wtype calls run on a separate queue, so capture and STT callbacks never wait for text to be typed. Queued plain-text deltas are coalesced into one wtype call while preserving order around markers and segment boundaries.
 - **Markers** are segment boundaries. The text spoken before the marker is finished and typed first, then `[M<n>] ` is typed and the spot is saved to Helix's jumplist; the marker is logged with that segment's text and tag. Recording continues under the same tag.
 - **Handy is not involved in a session.** There is no transcription hook, no stop/restart timer and no empty-transcript fallback. If you previously installed `voice-bridge install-hook`, remove the file `~/.local/share/com.pais.handy/hooks/transcription` so idle Handy dictation stays untouched.
 - **Tags** are sticky. Default `prose`; use `comment` or `thought` for later speech. A paragraph can mix tags.
@@ -56,12 +57,12 @@ live_typing = true
 # capture_target = "alsa_input.usb-your-mic"
 ```
 
-The model streaming geometry is configurable. The default is the 1.12 s lookahead preset; the same model also supports 320 ms, 480 ms and 2.08 s:
+The model streaming geometry is configurable. The default is the 320 ms lookahead preset; the same model also supports 160 ms, 480 ms, 1.12 s and 2.08 s:
 
 ```toml
 stt_left_ms = 5600
-stt_chunk_ms = 560   # 320 for preset 70-2-2, 1040 for 70-13-13
-stt_right_ms = 560   # equal to chunk for the symmetric presets
+stt_chunk_ms = 160   # 80 for 160 ms, 560 for 1.12 s, 1040 for 2.08 s
+stt_right_ms = 160   # equal to chunk for the symmetric presets
 ```
 
 Then:
@@ -112,7 +113,7 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 | `capture_target` | unset (PipeWire default source) |
 | `stt_worker_bin` | `voice-bridge-stt-worker` |
 | `model_path` | `$XDG_DATA_HOME/com.pais.handy/models/parakeet-unified-en-0.6b-Q8_0.gguf` |
-| `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `560` / `560` |
+| `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `160` / `160` |
 | `live_typing` | `false` |
 
 ## Operating rules and caveats

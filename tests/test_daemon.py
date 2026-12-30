@@ -12,10 +12,9 @@ NOW = datetime(2026, 12, 30, 12, 34, 56)
 
 def typed(steps):
     steps = list(steps)
-    if steps[: len(INSERT_PREPARE)] != INSERT_PREPARE:
-        raise AssertionError(f"missing insert prepare: {steps}")
-    rest = steps[len(INSERT_PREPARE) :]
-    if rest and rest[-len(MARKER_TAIL) :] == MARKER_TAIL:
+    prepared = steps[: len(INSERT_PREPARE)] == INSERT_PREPARE
+    rest = steps[len(INSERT_PREPARE) :] if prepared else steps
+    if prepared and rest and rest[-len(MARKER_TAIL) :] == MARKER_TAIL:
         assert isinstance(rest[0], Text)
         return rest[0].text
     out = []
@@ -170,7 +169,7 @@ def test_session_start_opens_stream_and_capture(make):
     daemon, capture, stt, _, cues, _ = make()
     start(daemon, capture)
     assert daemon.status()["state"] == "recording"
-    assert stt.calls[0] == ("begin", 0, 5600, 560, 560)
+    assert stt.calls[0] == ("begin", 0, 5600, 160, 160)
     assert cues.played == ["prose"]
 
 
@@ -187,6 +186,20 @@ def test_committed_text_is_typed_once_and_final_only_adds_suffix(make):
     assert injector.text == "Hello world.\n\n"
     assert daemon.status()["state"] == "idle"
     assert daemon.status()["tag"] == "prose"
+
+
+def test_insert_prepare_runs_once_per_segment(make):
+    daemon, capture, stt, injector, _, _ = make()
+    start(daemon, capture)
+    capture.emit(8000)
+    stt.update("Hel")
+    stt.update("Hello")
+    assert injector.sent[0][: len(INSERT_PREPARE)] == INSERT_PREPARE
+    assert injector.sent[1] == [Text("lo")]
+    daemon.session_toggle()
+    stt.final("Hello.")
+    assert injector.sent[2] == [Text("."), Key("Return"), Key("Return")]
+    assert injector.text == "Hello.\n\n"
 
 
 def test_tentative_changes_are_never_typed(make):

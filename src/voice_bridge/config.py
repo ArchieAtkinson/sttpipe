@@ -52,8 +52,8 @@ def _default_config(env: Mapping[str, str]) -> Config:
         stt_worker_bin="voice-bridge-stt-worker",
         model_path=data_home / "com.pais.handy" / "models" / DEFAULT_MODEL_NAME,
         stt_left_ms=5600,
-        stt_chunk_ms=560,
-        stt_right_ms=560,
+        stt_chunk_ms=160,
+        stt_right_ms=160,
         live_typing=False,
     )
 
