@@ -27,6 +27,7 @@
             pkgs.pulseaudio # paplay, parec fallbacks (via pipewire-pulse)
             pkgs.alsa-utils # arecord, aplay fallbacks
             pkgs.libnotify # notify-send for mode/error cues
+            pkgs.wl-clipboard # wl-copy / wl-paste for marker injection
           ];
           # Handy only exists in newer nixpkgs; the pinned 25.05 does not have it.
           handy = pkgs.lib.optional (pkgs.stdenv.isLinux && pkgs ? handy) pkgs.handy;

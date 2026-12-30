@@ -7,6 +7,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol
 
+from voice_bridge.clipboard import ClipboardPaster
 from voice_bridge.config import Config
 from voice_bridge.formatting import TAGS, format_chunk
 from voice_bridge.wtype import Key, Text
@@ -15,7 +16,7 @@ IDLE = "idle"
 RECORDING = "recording"
 FINISHING = "finishing"
 
-INSERT_GUARD = [Key("q", ("ctrl",))]
+MARKER_TAIL = [Key("Escape"), Key("s", ("ctrl",)), Text("i")]
 
 
 def _stderr_log(message: str) -> None:
@@ -46,6 +47,7 @@ class Daemon:
         now: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] | None = None,
         log: Callable[[str], None] | None = None,
+        paster: Any | None = None,
     ) -> None:
         self.config = config
         self.handy = handy
@@ -56,6 +58,9 @@ class Daemon:
         self._now = now or datetime.now
         self._monotonic = monotonic or time.monotonic
         self._log = log or _stderr_log
+        self.paster = paster or ClipboardPaster(
+            injector, config.copy_cmd, config.paste_cmd, config.clipboard_restore_delay_ms / 1000
+        )
         self._lock = threading.RLock()
         self.state = IDLE
         self._tag = "prose"
@@ -94,9 +99,6 @@ class Daemon:
     def _log_pending(self, tag: str, text: str) -> None:
         self._log_markers(self._pending_markers, tag, text)
         self._pending_markers.clear()
-
-    def _guard(self) -> None:
-        self.injector.send(INSERT_GUARD)
 
     def _flush_late(self) -> None:
         self._cancel("_late_cancel")
@@ -229,8 +231,6 @@ class Daemon:
         formatted = format_chunk(text, late["chunk_tag"], late["paragraph_end"])
         self._log_markers(late["markers"], late["chunk_tag"], text)
         self._log(f"late hook commit chunk_tag={late['chunk_tag']} paragraph_end={late['paragraph_end']} state={self.state}")
-        if formatted:
-            self._guard()
         return self._reply(True, text=formatted)
 
     # ---- commands ------------------------------------------------------
@@ -325,8 +325,6 @@ class Daemon:
                 if self.state == FINISHING and restart_with is not None:
                     self._restart_with = restart_with
                     self._schedule_restart()
-                if formatted:
-                    self._guard()
                 return self._reply(True, text=formatted)
             except Exception as exc:
                 return self._fail(exc)
@@ -335,9 +333,8 @@ class Daemon:
         with self._lock:
             try:
                 number = self.markers.next_number()
-                self.injector.send(
-                    [*INSERT_GUARD, Text(f"[M{number}]"), Key("Escape"), Key("s", ("ctrl",)), Text("i")]
-                )
+                self.paster.paste(f"[M{number}]")
+                self.injector.send(MARKER_TAIL)
                 if self.state in (RECORDING, FINISHING):
                     self._pending_markers.append(number)
                 elif self._late is not None:
