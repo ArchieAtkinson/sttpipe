@@ -9,13 +9,15 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
+from voice_bridge.plugin_api import SttToken
+
 
 class SttWorker(Protocol):
     def start(
         self,
         *,
-        on_update: Callable[[int, str, str], None],
-        on_final: Callable[[int, str], None],
+        on_update: Callable[[int, str, str, list[SttToken]], None],
+        on_final: Callable[[int, str, list[SttToken]], None],
         on_error: Callable[[Exception], None],
         on_ready: Callable[[], None] | None = None,
     ) -> None: ...
@@ -33,6 +35,21 @@ class SttWorker(Protocol):
 
 def _stderr(message: str) -> None:
     print(f"voice-bridge: stt: {message}", file=sys.stderr, flush=True)
+
+
+def _parse_tokens(event: dict[str, Any]) -> list[SttToken]:
+    tokens: list[SttToken] = []
+    for row in event.get("tokens") or []:
+        t0_ms = row.get("t0_ms")
+        t1_ms = row.get("t1_ms")
+        tokens.append(
+            SttToken(
+                text=str(row.get("text", "")),
+                t0_ms=None if t0_ms is None else int(t0_ms),
+                t1_ms=None if t1_ms is None else int(t1_ms),
+            )
+        )
+    return tokens
 
 
 class SttProcess:
@@ -53,8 +70,8 @@ class SttProcess:
         self._reader: threading.Thread | None = None
         self._stderr: threading.Thread | None = None
         self._closing = False
-        self._on_update: Callable[[int, str, str], None] | None = None
-        self._on_final: Callable[[int, str], None] | None = None
+        self._on_update: Callable[[int, str, str, list[SttToken]], None] | None = None
+        self._on_final: Callable[[int, str, list[SttToken]], None] | None = None
         self._on_error: Callable[[Exception], None] | None = None
         self._on_ready: Callable[[], None] | None = None
 
@@ -65,8 +82,8 @@ class SttProcess:
     def start(
         self,
         *,
-        on_update: Callable[[int, str, str], None],
-        on_final: Callable[[int, str], None],
+        on_update: Callable[[int, str, str, list[SttToken]], None],
+        on_final: Callable[[int, str, list[SttToken]], None],
         on_error: Callable[[Exception], None],
         on_ready: Callable[[], None] | None = None,
     ) -> None:
@@ -156,10 +173,15 @@ class SttProcess:
                                 int(event["segment"]),
                                 str(event.get("committed", "")),
                                 str(event.get("tentative", "")),
+                                _parse_tokens(event),
                             )
                     elif kind == "final":
                         if self._on_final is not None:
-                            self._on_final(int(event["segment"]), str(event.get("text", "")))
+                            self._on_final(
+                                int(event["segment"]),
+                                str(event.get("text", "")),
+                                _parse_tokens(event),
+                            )
                     elif kind == "error":
                         self._fail(RuntimeError(str(event.get("message", "stt worker error"))))
                         return

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use transcribe_cpp::{
     Backend, Model, ModelOptions, ParakeetBufferedStreamOptions, ParakeetStreamOptions, RunOptions,
-    Stream, StreamExtension, StreamOptions,
+    Stream, StreamExtension, StreamOptions, TimestampKind,
 };
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +45,13 @@ enum Command {
 }
 
 #[derive(Debug, Serialize)]
+struct TokenRow {
+    text: String,
+    t0_ms: Option<i64>,
+    t1_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Event {
     Ready,
@@ -52,14 +59,33 @@ enum Event {
         segment: u64,
         committed: String,
         tentative: String,
+        tokens: Vec<TokenRow>,
     },
     Final {
         segment: u64,
         text: String,
+        tokens: Vec<TokenRow>,
     },
     Error {
         message: String,
     },
+}
+
+fn stream_tokens(stream: &Stream<'_>) -> Vec<TokenRow> {
+    let snapshot = stream.snapshot();
+    let timed = matches!(
+        snapshot.timestamp_kind,
+        TimestampKind::Token | TimestampKind::Word
+    );
+    snapshot
+        .tokens
+        .into_iter()
+        .map(|token| TokenRow {
+            text: token.text,
+            t0_ms: timed.then_some(token.t0_ms),
+            t1_ms: timed.then_some(token.t1_ms),
+        })
+        .collect()
 }
 
 fn emit(out: &mut impl Write, event: &Event) -> Result<(), String> {
@@ -178,6 +204,7 @@ fn serve_stream(
                 buffered_ms = update.buffered_ms;
                 if update.committed_changed || update.tentative_changed {
                     let text = stream.text();
+                    let tokens = stream_tokens(stream);
                     updates += 1;
                     emit(
                         out,
@@ -185,6 +212,7 @@ fn serve_stream(
                             segment: segment_id,
                             committed: text.committed,
                             tentative: text.tentative,
+                            tokens,
                         },
                     )?;
                 }
@@ -215,11 +243,13 @@ fn serve_stream(
                 }
                 stream.finalize().map_err(|e| e.to_string())?;
                 let text = stream.text();
+                let tokens = stream_tokens(stream);
                 emit(
                     out,
                     &Event::Final {
                         segment: segment_id,
                         text: text.full,
+                        tokens,
                     },
                 )?;
                 return Ok(true);

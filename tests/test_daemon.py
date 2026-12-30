@@ -115,11 +115,13 @@ class FakeStt:
     def cancel(self, segment):
         self.calls.append(("cancel", segment))
 
-    def update(self, committed, tentative="", segment=None):
-        self.on_update(self.current if segment is None else segment, committed, tentative)
+    def update(self, committed, tentative="", segment=None, tokens=()):
+        self.on_update(
+            self.current if segment is None else segment, committed, tentative, list(tokens)
+        )
 
-    def final(self, text, segment=None):
-        self.on_final(self.current if segment is None else segment, text)
+    def final(self, text, segment=None, tokens=()):
+        self.on_final(self.current if segment is None else segment, text, list(tokens))
 
     def error(self, exc):
         self.on_error(exc)

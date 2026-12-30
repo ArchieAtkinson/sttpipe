@@ -12,7 +12,7 @@ from voice_bridge.capture import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioFrame, fram
 from voice_bridge.config import Config
 from voice_bridge.formatting import TAGS
 from voice_bridge.output import SegmentOutput
-from voice_bridge.plugin_api import EditorPlugin
+from voice_bridge.plugin_api import EditorPlugin, SttToken
 
 IDLE = "idle"
 RECORDING = "recording"
@@ -295,7 +295,14 @@ class Daemon:
                 self._log(f"typing error: {exc}")
 
     # ---- STT events ----------------------------------------------------
-    def _on_update(self, segment_id: int, committed: str, tentative: str) -> None:
+    def _on_update(
+        self,
+        segment_id: int,
+        committed: str,
+        tentative: str,
+        tokens: list[SttToken],
+    ) -> None:
+        del tokens
         with self._lock:
             try:
                 segment = self._segment
@@ -335,7 +342,8 @@ class Daemon:
         out = segment.output.feed(delta) if delta else ""
         return out + segment.output.finish()
 
-    def _on_final(self, segment_id: int, text: str) -> None:
+    def _on_final(self, segment_id: int, text: str, tokens: list[SttToken]) -> None:
+        del tokens
         with self._lock:
             try:
                 segment = self._segment
