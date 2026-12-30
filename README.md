@@ -35,7 +35,7 @@ Empty segments produce no text; their marker still logs `(no utterance)`. Number
 
 - Linux with Niri on Wayland, Helix in a terminal, PipeWire (`pw-record`, `pw-play`), `wtype`.
 - The Nix dev shell (or direnv) for Python, Rust/Cargo, CMake, libclang and Vulkan headers, plus `uv`.
-- The Nemotron Speech Streaming English 0.6B GGUF, normally at `~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf`. Select it once in Handy's Models tab to download it, or fetch it from `handy-computer/nemotron-speech-streaming-en-0.6b-gguf`. The Parakeet Unified English 0.6B GGUF is still supported for buffered mode.
+- The **transcribe.cpp** Nemotron Speech Streaming English 0.6B GGUF, normally at `~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf`. Select it once in Handy's Models tab, or download `nemotron-speech-streaming-en-0.6b-Q8_0.gguf` (730 MB) from `handy-computer/nemotron-speech-streaming-en-0.6b-gguf`. Do **not** use NVIDIA's `nemotron-speech-streaming-en-0.6b.q8_0.gguf` (700 MB): that is a NeMo-Speech.cpp conversion with a different architecture and transcribe.cpp will report `unsupported architecture`. The Parakeet Unified English 0.6B GGUF is still supported for buffered mode.
 - No Helix config changes.
 
 ## Setup
