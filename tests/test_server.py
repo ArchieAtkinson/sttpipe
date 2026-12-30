@@ -1,8 +1,9 @@
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
-from voice_bridge.server import Server, send_command
+from voice_bridge.server import Server, _Handler, send_command
 
 
 class FakeDaemon:
@@ -56,6 +57,22 @@ def test_roundtrip(running):
     assert send_command(sock, "marker") == {"ok": True, "state": "recording", "tag": "thought", "marker": 1}
     assert send_command(sock, "end-paragraph") == {"ok": True, "state": "recording", "tag": "thought"}
     assert daemon.calls == ["toggle", "tag:thought", "marker", "end-paragraph"]
+
+
+def test_client_disconnect_before_reply_is_ignored():
+    class Reader:
+        def readline(self):
+            return b'{"cmd": "status"}\n'
+
+    class Writer:
+        def write(self, _data):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    handler = object.__new__(_Handler)
+    handler.rfile = Reader()
+    handler.wfile = Writer()
+    handler.server = SimpleNamespace(daemon_obj=FakeDaemon())
+    handler.handle()
 
 
 def test_unknown_command(running):

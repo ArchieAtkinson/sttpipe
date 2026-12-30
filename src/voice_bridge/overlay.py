@@ -13,7 +13,7 @@ from voice_bridge.formatting import TAGS
 from voice_bridge.server import send_command
 
 POLL_INTERVAL_S = 0.1
-POLL_TIMEOUT_S = 0.25
+POLL_TIMEOUT_S = 1.0
 PANEL_WIDTH = 300
 PANEL_HEIGHT = 210
 
