@@ -119,6 +119,7 @@ git commit -m "feat: add plugin, editor and hook config keys"
 - Create: `src/voice_bridge/plugin_api.py`
 - Create: `src/voice_bridge/helix.py`
 - Modify: `src/voice_bridge/daemon.py`
+- Modify: `src/voice_bridge/cli.py`
 - Modify: `tests/test_daemon.py`
 - Modify: `tests/integration/test_helix_markers.py`
 - Test: `tests/test_helix.py`
@@ -200,13 +201,19 @@ Expected: FAIL `ModuleNotFoundError: voice_bridge.helix`.
 - Create `plugin_api.py` with `from __future__ import annotations`, imports, and the `EditorPlugin` Protocol above.
 - Move `INSERT_PREPARE`, `MARKER_TAIL`, `_stderr_log`? (keep `_stderr_log` in daemon), `text_steps`, `type_steps`, `marker_steps` from `daemon.py` into `helix.py` unchanged. Add `delete_steps(count)` returning `[Key("BackSpace") for _ in range(count)]` when count > 0 else `[]`.
 - Implement `HelixEditor` methods using those step builders and `self.injector.send(...)`; `insert` uses `type_steps` when `prepare` else `text_steps`; `delete` sends only if count > 0; `marker` sends `marker_steps(number)`; `command` supports `"jumplist"` sending `[Key("Escape"), Key("s", ("ctrl",)), Text("i")]` and returns True, otherwise False.
-- In `daemon.py`: remove the moved constants/functions; import `INSERT_PREPARE`? no longer needed; replace `self.injector` with `self.editor`; `_type_for_segment` calls `self.editor.insert(text, prepare=not segment.insert_ready)` then sets `insert_ready = True`; `_write_marker` calls `self.editor.marker(number)`; error callback setup uses `getattr(self.editor, "set_error_callback", None)`.
+- In `daemon.py`: remove the moved constants/functions; replace `self.injector` with `self.editor`; `_type_for_segment` calls `self.editor.insert(text, prepare=not segment.insert_ready)` then sets `insert_ready = True`; `_write_marker` calls `self.editor.marker(number)`; error callback setup uses `getattr(self.editor, "set_error_callback", None)`.
+- In `cli.py` `_serve`: construct `Daemon(..., editor=HelixEditor(typing), ...)` instead of `injector=typing` (import `HelixEditor` from `voice_bridge.helix`). Task 7 replaces this with plugin loading.
 - Update `tests/test_daemon.py` `make` helper to build `HelixEditor(injector)` and pass `editor=editor`; update imports `INSERT_PREPARE`, `MARKER_TAIL` to come from `voice_bridge.helix`.
-- Update `tests/integration/test_helix_markers.py` imports of `marker_steps`, `type_steps` to `voice_bridge.helix`; in `_send` add `elif step.name == "BackSpace": child.send("\x7f")`. Add test:
+- Update `tests/integration/test_helix_markers.py` imports of `marker_steps`, `type_steps` to `voice_bridge.helix`; in `_send` add `elif step.name == "BackSpace": child.send("\x7f")`. Add tests:
 
 ```python
 def test_backspace_deletes_typed_character(tmp_path):
     steps = [*type_steps("ab"), Key("BackSpace"), *text_steps("c")]
+    assert run_helix(tmp_path, "Hello\n", steps=steps) == "acHello\n"
+
+
+def test_backspace_deletes_multibyte_character(tmp_path):
+    steps = [*type_steps("aé"), Key("BackSpace"), *text_steps("c")]
     assert run_helix(tmp_path, "Hello\n", steps=steps) == "acHello\n"
 ```
 
@@ -218,7 +225,7 @@ Expected: PASS. (Integration test runs with `uv run pytest -m integration tests/
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/voice_bridge/plugin_api.py src/voice_bridge/helix.py src/voice_bridge/daemon.py tests/test_helix.py tests/test_daemon.py tests/integration/test_helix_markers.py
+git add src/voice_bridge/plugin_api.py src/voice_bridge/helix.py src/voice_bridge/daemon.py src/voice_bridge/cli.py tests/test_helix.py tests/test_daemon.py tests/integration/test_helix_markers.py
 git commit -m "refactor: extract Helix typing into editor plugin"
 ```
 
@@ -815,7 +822,7 @@ git commit -m "feat: execute plugin actions for append, edit, trigger and comman
   - Plugin module convention: module exports `register(registry: PluginRegistry) -> None`.
   - Resolution order per name in `config.plugins`: file `config.plugin_dir / f"{name}.py"` loaded via `importlib.util.spec_from_file_location`, else `importlib.import_module(name)`. Import or `register` failure logs and skips that module.
   - Built-in editor `"helix"` registers `HelixEditor(injector)`. If `config.editor` is not among registered editors after loading plugins, raise `RuntimeError(f"editor plugin not found: {config.editor}")`.
-- Changes in `cli.py` `_serve`: after creating `typing = AsyncInjector(...)`, call `plugins, editor = load_plugins(config, typing)` and construct `Daemon(..., editor=editor, plugins=plugins, ...)`; remove `injector=typing` argument.
+- Changes in `cli.py` `_serve`: after creating `typing = AsyncInjector(...)`, call `plugins, editor = load_plugins(config, typing)` and construct `Daemon(..., editor=editor, plugins=plugins, ...)`, replacing the direct `editor=HelixEditor(typing)` construction from Task 2 and removing the `HelixEditor` import if unused.
 
 - [ ] **Step 1: Write failing plugin loader tests**
 
@@ -1061,7 +1068,7 @@ git commit -m "feat: record sample-indexed timeline events and tokens"
   - `Daemon.__init__(..., hooks: HookRunner | None = None)`: if `hooks is None`, create `HookRunner(self.config.hooks, self.config.hook_timeout_ms / 1000, on_actions=self._on_hook_actions, log=self._log)`; store `self.hooks`; `self._closed = False`.
   - `_on_hook_actions(actions)`: under lock, if not `self._closed`: `_apply_actions(actions)`.
   - `close()`: set `_closed = True`, stop capture, close stt, `self.hooks.close()`.
-  - `_fire_hook(event, at_sample, **data)`: under lock record? The event was already recorded on `self.timeline` by the call site; build payload `{"event": event, "at_sample": at_sample, "at_ms": at_sample / 16.0, "state": self.state, "tag": self._tag, "data": data, "timeline": self.timeline.payload()}` and call `self.hooks.fire(event, payload)`. Call after `timeline.event(...)` for every event in Task 8.
+  - `_fire_hook(event, at_sample, **data)`: The event was already recorded on `self.timeline` by the call site; build payload `{"event": event, "at_sample": at_sample, "at_ms": at_sample / 16.0, "state": self.state, "tag": self._tag, "data": data, "timeline": self.timeline.payload()}` and call `self.hooks.fire(event, payload)`. Call after `timeline.event(...)` for every event in Task 8. In `session_toggle` starting a session, record/fire `session_start` only after `self.state = RECORDING` and `self._segment` has been created (so an immediate hook action sees an open segment).
 - Hook action application is asynchronous; applies at the time the action is handled (current `_captured_samples` for triggers).
 
 - [ ] **Step 1: Write failing hook tests**
