@@ -32,6 +32,7 @@ class SherpaTranscriber:
             sample_rate=16000,
             feature_dim=80,
             decoding_method="greedy_search",
+            model_type="nemo_transducer",
         )
         return self._recognizer
 
