@@ -865,8 +865,6 @@ impl Inner {
         }
         self.segment = None;
         if boundary.next_tag.is_none() {
-            let data = value_map(vec![("tag", json!(seg_tag.as_str()))]);
-            self.emit_event("session_stop", boundary.at_sample, data);
             self.state = IDLE.to_string();
             self.tag = Tag::Prose;
             self.input_level = 0.0;
@@ -876,6 +874,8 @@ impl Inner {
             self.queued_audio.clear();
             self.stopping = false;
             self.accepting_audio = false;
+            let data = value_map(vec![("tag", json!(seg_tag.as_str()))]);
+            self.emit_event("session_stop", boundary.at_sample, data);
             (self.log)(&format!(
                 "segment {seg_id} committed; session stopped"
             ));
@@ -1797,13 +1797,14 @@ mod tests {
         let h = make();
         h.start();
         h.capture.emit(16000);
-        h.stt.update("Hello");
-        assert_eq!(h.rendered(), "Hello");
-        h.stt.update("Hello world");
-        assert_eq!(h.rendered(), "Hello world");
+        // SegmentOutput holds trailing whitespace, so committed "hello "
+        // types "hello"; the final suffix supplies the held internal space
+        // and the stop boundary appends the paragraph separator.
+        h.stt.update("hello ");
+        assert_eq!(h.rendered(), "hello");
         h.daemon.session_toggle();
-        h.stt.final_text("Hello world.");
-        assert_eq!(h.rendered(), "Hello world.\n\n");
+        h.stt.final_text("hello world");
+        assert_eq!(h.rendered(), "hello world\n\n");
         assert_eq!(h.daemon.status()["state"], json!("idle"));
         assert_eq!(h.daemon.status()["tag"], json!("prose"));
         assert_eq!(
@@ -1811,15 +1812,11 @@ mod tests {
             vec![
                 OutputOp::Append {
                     segment: Some(0),
-                    text: "Hello".to_string()
+                    text: "hello".to_string()
                 },
                 OutputOp::Append {
                     segment: Some(0),
-                    text: " world".to_string()
-                },
-                OutputOp::Append {
-                    segment: Some(0),
-                    text: ".\n\n".to_string()
+                    text: " world\n\n".to_string()
                 },
             ]
         );
@@ -1876,6 +1873,9 @@ mod tests {
             .collect();
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0].at_sample, 9280);
+        assert_eq!(stops[0].state, "idle");
+        assert_eq!(stops[0].tag, crate::formatting::Tag::Prose);
+        assert_eq!(stops[0].data["tag"], json!("comment"));
     }
 
     #[test]
