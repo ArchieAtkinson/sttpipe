@@ -5,7 +5,7 @@ import time
 import pexpect
 import pytest
 
-from voice_bridge.daemon import marker_steps, type_steps
+from voice_bridge.helix import marker_steps, text_steps, type_steps
 from voice_bridge.wtype import Key, Text
 
 pytestmark = [
@@ -38,6 +38,8 @@ def _send(child, step):
             child.send("\x1b")
         elif step.name == "Return":
             child.send("\r")
+        elif step.name == "BackSpace":
+            child.send("\x7f")
         elif step.mods == ("ctrl",) and len(step.name) == 1:
             child.send(chr(ord(step.name.lower()) - ord("a") + 1))
         else:
@@ -125,3 +127,13 @@ def test_typed_paragraphs_use_return_steps_from_normal_mode(tmp_path):
 def test_streamed_chunks_and_marker_keep_order(tmp_path):
     steps = [*type_steps("Hello"), *type_steps(" world."), *type_steps(" "), *marker_steps(1), *type_steps("Next")]
     assert run_helix(tmp_path, "Z\n", steps=steps) == "Hello world. [M1] NextZ\n"
+
+
+def test_backspace_deletes_typed_character(tmp_path):
+    steps = [*type_steps("ab"), Key("BackSpace"), *text_steps("c")]
+    assert run_helix(tmp_path, "Hello\n", steps=steps) == "acHello\n"
+
+
+def test_backspace_deletes_multibyte_character(tmp_path):
+    steps = [*type_steps("aé"), Key("BackSpace"), *text_steps("c")]
+    assert run_helix(tmp_path, "Hello\n", steps=steps) == "acHello\n"

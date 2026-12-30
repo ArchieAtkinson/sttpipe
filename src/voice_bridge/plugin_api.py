@@ -1,0 +1,13 @@
+from __future__ import annotations
+
+from typing import Any, Protocol
+
+
+class EditorPlugin(Protocol):
+    def insert(self, text: str, *, prepare: bool) -> None: ...
+
+    def delete(self, count: int) -> None: ...
+
+    def marker(self, number: int) -> None: ...
+
+    def command(self, name: str, args: dict[str, Any]) -> bool: ...

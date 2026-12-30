@@ -3,7 +3,8 @@ from datetime import datetime
 
 import pytest
 from voice_bridge.capture import AudioFrame
-from voice_bridge.daemon import INSERT_PREPARE, MARKER_TAIL, Daemon
+from voice_bridge.daemon import Daemon
+from voice_bridge.helix import INSERT_PREPARE, MARKER_TAIL, HelixEditor
 from voice_bridge.markers import MarkerStore
 from voice_bridge.wtype import Key, Text
 
@@ -142,11 +143,12 @@ def make(config, tmp_path):
         injector = FakeInjector()
         cues = FakeCues()
         markers = MarkerStore(cfg.markers_path)
+        editor = HelixEditor(injector)
         daemon = Daemon(
             cfg,
             capture=capture,
             stt=stt,
-            injector=injector,
+            editor=editor,
             cues=cues,
             markers=markers,
             now=lambda: NOW,

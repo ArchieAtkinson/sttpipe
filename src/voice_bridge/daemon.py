@@ -11,42 +11,16 @@ from typing import Any
 from voice_bridge.capture import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioFrame, frame_samples
 from voice_bridge.config import Config
 from voice_bridge.formatting import TAGS, IncrementalFormatter
-from voice_bridge.wtype import Key, Step, Text
+from voice_bridge.plugin_api import EditorPlugin
 
 IDLE = "idle"
 RECORDING = "recording"
 # Stop rather than hold more than ~30 s of audio while waiting for segment finals.
 MAX_UNSENT_FRAMES = 375
 
-# Esc from insert mode returns to the same caret; in normal/select mode Esc is a
-# no-op there and i enters insert at the caret (or before the selection).
-INSERT_PREPARE = [Key("Escape"), Key("Escape"), Text("i")]
-MARKER_TAIL = [Key("Escape"), Key("s", ("ctrl",)), Text("i")]
-
 
 def _stderr_log(message: str) -> None:
     print(f"voice-bridge: {message}", file=sys.stderr, flush=True)
-
-
-def text_steps(text: str) -> list[Step]:
-    """Steps that type text, using Return for newlines (no insert preparation)."""
-    steps: list[Step] = []
-    parts = text.split("\n")
-    for index, part in enumerate(parts):
-        if part:
-            steps.append(Text(part))
-        if index < len(parts) - 1:
-            steps.append(Key("Return"))
-    return steps
-
-
-def type_steps(text: str) -> list[Step]:
-    """Steps that enter insert mode and type text, using Return for newlines."""
-    return [*INSERT_PREPARE, *text_steps(text)]
-
-
-def marker_steps(number: int) -> list[Step]:
-    return [*INSERT_PREPARE, Text(f"[M{number}] "), *MARKER_TAIL]
 
 
 @dataclass
@@ -79,7 +53,7 @@ class Daemon:
         config: Config,
         capture: Any,
         stt: Any,
-        injector: Any,
+        editor: EditorPlugin,
         cues: Any,
         markers: Any,
         now: Callable[[], datetime] | None = None,
@@ -90,7 +64,7 @@ class Daemon:
         self.capture = capture
         self.stt = stt
         self._stt_factory = stt_factory
-        self.injector = injector
+        self.editor = editor
         self.cues = cues
         self.markers = markers
         self._now = now or datetime.now
@@ -110,7 +84,7 @@ class Daemon:
         self._captured_samples = 0
         self._accepting_audio = False
         self._stopping = False
-        set_error_callback = getattr(self.injector, "set_error_callback", None)
+        set_error_callback = getattr(self.editor, "set_error_callback", None)
         if set_error_callback is not None:
             set_error_callback(self._on_typing_error)
 
@@ -130,14 +104,11 @@ class Daemon:
     def _type_for_segment(self, segment: Segment, text: str) -> None:
         if not text:
             return
-        if segment.insert_ready:
-            self.injector.send(text_steps(text))
-        else:
-            self.injector.send(type_steps(text))
-            segment.insert_ready = True
+        self.editor.insert(text, prepare=not segment.insert_ready)
+        segment.insert_ready = True
 
     def _write_marker(self, number: int, tag: str, text: str) -> None:
-        self.injector.send(marker_steps(number))
+        self.editor.marker(number)
         self.markers.log(number, tag, text, now=self._now())
 
     def _stream_spec(self) -> dict[str, Any]:

@@ -10,6 +10,7 @@ from voice_bridge.config import Config, load_config, resolve_worker_bin
 from voice_bridge.cues import CuePlayer
 from voice_bridge.daemon import Daemon
 from voice_bridge.formatting import TAGS
+from voice_bridge.helix import HelixEditor
 from voice_bridge.markers import MarkerStore
 from voice_bridge.server import Server, send_command
 from voice_bridge.stt import SttProcess
@@ -37,7 +38,7 @@ def _serve(config: Config) -> int:
         capture=PwRecordCapture(config.capture_bin, config.capture_target),
         stt=make_stt(),
         stt_factory=make_stt,
-        injector=typing,
+        editor=HelixEditor(typing),
         cues=CuePlayer(config.player_cmd, config.cue_dir),
         markers=MarkerStore(config.markers_path),
     )
