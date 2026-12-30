@@ -27,13 +27,15 @@ use tiny_skia::{
     Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-const MIN_PANEL_WIDTH: u32 = 240;
-const HEADER_HEIGHT: u32 = 58;
-const BINDS_HEIGHT: u32 = 38;
+const MIN_PANEL_WIDTH: u32 = 320;
+const HEADER_HEIGHT: u32 = 34;
+const BINDS_HEIGHT: u32 = 34;
 const BOTTOM_PADDING: u32 = 10;
 const SIDE_PADDING: f32 = 12.0;
 const CELL_GAP: f32 = 14.0;
 const CELL_PADDING: f32 = 10.0;
+const HEADLINE_FONT_PX: f32 = 15.0;
+const CAPTION_FONT_PX: f32 = 10.0;
 const KEY_FONT_PX: f32 = 12.0;
 const LABEL_FONT_PX: f32 = 12.0;
 const MAX_BUFFER_SCALE: u32 = 4;
@@ -373,7 +375,7 @@ fn render_panel(
 
     let padding = SIDE_PADDING;
     let dot_x = padding + 4.0;
-    let dot_y = padding + 8.0;
+    let dot_y = HEADER_HEIGHT as f32 / 2.0;
     if let Some(circle) = PathBuilder::from_circle(dot_x, dot_y, 4.0) {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(colors.dot.0, colors.dot.1, colors.dot.2, 255));
@@ -385,32 +387,33 @@ fn render_panel(
             None,
         );
     }
+    let headline_x = padding + 16.0;
     draw_text(
         pixmap,
         font,
         &view.headline,
-        padding + 16.0,
-        padding + 13.0,
-        15.0,
+        headline_x,
+        dot_y + 5.0,
+        HEADLINE_FONT_PX,
         colors.headline,
         1.0,
         scale,
     );
 
-    let caption_baseline = 44.0;
+    let caption_x = headline_x + mono_width(&view.headline, HEADLINE_FONT_PX) + 12.0;
     draw_text(
         pixmap,
         font,
         "INPUT",
-        padding,
-        caption_baseline,
-        10.0,
+        caption_x,
+        dot_y + 4.0,
+        CAPTION_FONT_PX,
         (143, 150, 163),
         1.0,
         scale,
     );
-    let bar_x = padding + 40.0;
-    let bar_y = 35.0;
+    let bar_x = caption_x + mono_width("INPUT", CAPTION_FONT_PX) + 8.0;
+    let bar_y = dot_y - 3.5;
     let logical_width = width as f32 / scale;
     let bar_width = (logical_width - bar_x - padding).max(0.0);
     let bar_height = 7.0_f32;
@@ -455,7 +458,7 @@ fn render_panel(
             font,
             keys,
             x + (cell_width - key_width) / 2.0,
-            rows_top + 14.0,
+            rows_top + 13.0,
             KEY_FONT_PX,
             (196, 181, 253),
             1.0,
@@ -467,7 +470,7 @@ fn render_panel(
             font,
             label,
             x + (cell_width - label_width) / 2.0,
-            rows_top + 30.0,
+            rows_top + 29.0,
             LABEL_FONT_PX,
             (215, 218, 224),
             1.0,
@@ -579,7 +582,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     // horizontally at its requested size; adding LEFT|RIGHT would stretch it.
     layer.set_anchor(Anchor::TOP);
     layer.set_size(width, height);
-    layer.set_margin(12, 0, 0, 0);
+    layer.set_margin(22, 0, 0, 0);
     layer.set_exclusive_zone(0);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     let region = compositor.create_region(&qh, ());
