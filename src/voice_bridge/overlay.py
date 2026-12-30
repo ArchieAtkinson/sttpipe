@@ -11,6 +11,8 @@ from voice_bridge.server import send_command
 
 POLL_INTERVAL_S = 0.1
 POLL_TIMEOUT_S = 0.25
+PANEL_WIDTH = 300
+PANEL_HEIGHT = 210
 
 CSS = """
 window.overlay {
@@ -154,11 +156,13 @@ def run_overlay(config: Config) -> int:
             self.set_decorated(False)
             self.set_resizable(False)
             self.set_can_focus(False)
+            self.set_default_size(PANEL_WIDTH, PANEL_HEIGHT)
             self.add_css_class("overlay")
 
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             root.add_css_class("panel")
-            root.set_size_request(300, -1)
+            # A corner-anchored layer surface gets no compositor-constrained size.
+            root.set_size_request(PANEL_WIDTH, PANEL_HEIGHT)
 
             header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             dot = Gtk.Label(label="●")
