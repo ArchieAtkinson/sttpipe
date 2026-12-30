@@ -6,7 +6,7 @@ from pathlib import Path
 from voice_bridge.config import Config
 from voice_bridge.parser import Action
 
-_REGEX_SPECIAL = frozenset("\\.+*?()|[]{}^$/")
+_REGEX_SPECIAL = frozenset("\\.+*?()|[]{}^$")
 
 
 @dataclass(frozen=True)
@@ -25,10 +25,6 @@ Step = Key | Text
 
 def escape_regex(value: str) -> str:
     return "".join("\\" + ch if ch in _REGEX_SPECIAL else ch for ch in value)
-
-
-def escape_replacement(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("/", "\\/").replace("$", "$$")
 
 
 def _quote_path(path: Path) -> str:
@@ -53,13 +49,13 @@ def _search(target: str) -> Text:
 def render_action(action: Action, config: Config) -> list[Step]:
     name = action.name
     if name == "delete_paragraph":
-        return [Key("Escape"), Text("mip"), Text("d"), Text("i")]
+        return [Key("Escape"), Text("map"), Text("d"), Text("i")]
     if name == "move_selection":
         where = action.args.get("where", "").lower()
         if where == "top":
-            return [Key("Escape"), Text("d"), Text("gg"), Text("P"), Text("o")]
+            return [Key("Escape"), Text("d"), Text("gg"), Text("P"), Text("k"), Text("o")]
         if where == "bottom":
-            return [Key("Escape"), Text("d"), Text("ge"), Text("p"), Text("o")]
+            return [Key("Escape"), Text("d"), Text("ge"), Text("o"), Key("Escape"), Text("p"), Text("k"), Text("o")]
         raise ValueError(f"unknown move target: {where!r}")
     if name == "goto_heading":
         return [Key("Escape"), _search(_arg(action, "target")), Key("Return"), Text("gl"), Text("a")]
@@ -72,8 +68,19 @@ def render_action(action: Action, config: Config) -> list[Step]:
     if name == "replace":
         old = _arg(action, "old")
         new = _arg(action, "new")
-        command = f":s/{escape_regex(old)}/{escape_replacement(new)}/g"
-        return [Key("Escape"), Key("s", ("ctrl",)), Text("%"), Text(command), Key("Return"), Key("o", ("ctrl",)), Text("i")]
+        return [
+            Key("Escape"),
+            Key("s", ("ctrl",)),
+            Text("%"),
+            Text(f"s{escape_regex(old)}"),
+            Key("Return"),
+            Text("c"),
+            Text(new),
+            Key("Escape"),
+            Key("o", ("ctrl",)),
+            Key("o", ("ctrl",)),
+            Text("i"),
+        ]
     if name == "new_paragraph":
         return [Key("Escape"), Text("o"), Key("Return")]
     if name == "undo":

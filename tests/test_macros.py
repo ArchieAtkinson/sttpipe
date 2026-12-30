@@ -1,26 +1,31 @@
 import pytest
-from voice_bridge.macros import Key, Text, escape_regex, escape_replacement, render_action
+from voice_bridge.macros import Key, Text, escape_regex, render_action
 from voice_bridge.parser import Action
 
 
 def test_delete_paragraph(config):
-    assert render_action(Action("delete_paragraph"), config) == [Key("Escape"), Text("mip"), Text("d"), Text("i")]
+    assert render_action(Action("delete_paragraph"), config) == [Key("Escape"), Text("map"), Text("d"), Text("i")]
 
 
 def test_move_selection(config):
-    assert render_action(Action("move_selection", {"where": "top"}), config) == [Key("Escape"), Text("d"), Text("gg"), Text("P"), Text("o")]
-    assert render_action(Action("move_selection", {"where": "bottom"}), config) == [Key("Escape"), Text("d"), Text("ge"), Text("p"), Text("o")]
+    assert render_action(Action("move_selection", {"where": "top"}), config) == [
+        Key("Escape"), Text("d"), Text("gg"), Text("P"), Text("k"), Text("o"),
+    ]
+    assert render_action(Action("move_selection", {"where": "bottom"}), config) == [
+        Key("Escape"), Text("d"), Text("ge"), Text("o"), Key("Escape"), Text("p"), Text("k"), Text("o"),
+    ]
 
 
 def test_goto_heading_escapes_regex(config):
     assert render_action(Action("goto_heading", {"target": "C++ (beta)/2"}), config) == [
-        Key("Escape"), Text(r"/(?i)C\+\+ \(beta\)\/2"), Key("Return"), Text("gl"), Text("a"),
+        Key("Escape"), Text(r"/(?i)C\+\+ \(beta\)/2"), Key("Return"), Text("gl"), Text("a"),
     ]
 
 
-def test_replace_escapes_delimiter_and_replacement(config):
+def test_replace_selects_then_changes_with_literal_text(config):
     assert render_action(Action("replace", {"old": "a/b.c", "new": "$5 / 2"}), config) == [
-        Key("Escape"), Key("s", ("ctrl",)), Text("%"), Text(r":s/a\/b\.c/$$5 \/ 2/g"), Key("Return"), Key("o", ("ctrl",)), Text("i"),
+        Key("Escape"), Key("s", ("ctrl",)), Text("%"), Text(r"sa/b\.c"), Key("Return"),
+        Text("c"), Text("$5 / 2"), Key("Escape"), Key("o", ("ctrl",)), Key("o", ("ctrl",)), Text("i"),
     ]
 
 
@@ -50,9 +55,8 @@ def test_unknown_action_raises(config):
         render_action(Action("nope"), config)
 
 
-def test_escaping_helpers():
-    assert escape_regex("C++ (beta)/2") == r"C\+\+ \(beta\)\/2"
-    assert escape_replacement("$5 / 2 \\") == r"$$5 \/ 2 \\"
+def test_escaping_helper():
+    assert escape_regex("C++ (beta)/2") == r"C\+\+ \(beta\)/2"
 
 
 def test_missing_or_bad_args_raise(config):
