@@ -219,6 +219,42 @@ fn delete_sends_backspaces() {
 }
 
 #[test]
+fn helix_replace_with_text_deletes_then_types() {
+    let dir = temp_dir("replace-text");
+    let harness = Harness::new(&dir, 0, None);
+
+    // Queue the append and replace in one drained batch while the worker is
+    // busy so the pending append text must flush before the replacement.
+    harness.dispatcher.output(append("BLOCK"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while read_calls(&harness.log_path).is_empty() {
+        assert!(Instant::now() < deadline, "fake wtype BLOCK call never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for op in vec![
+        append("ab"),
+        OutputOp::Replace {
+            segment: 0,
+            count: 2,
+            text: "xy".to_string(),
+        },
+    ] {
+        harness.dispatcher.output(op);
+    }
+    assert!(harness.dispatcher.drain(Duration::from_secs(5)));
+    assert_eq!(
+        argv(&harness.calls()),
+        strs(&[
+            &["--", "BLOCK"],
+            &["--", "ab"],
+            &["-k", "BackSpace"],
+            &["-k", "BackSpace"],
+            &["--", "xy"],
+        ])
+    );
+}
+
+#[test]
 fn marker_steps_order() {
     let dir = temp_dir("marker");
     let harness = Harness::new(&dir, 0, None);
