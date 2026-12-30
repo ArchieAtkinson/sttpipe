@@ -10,8 +10,8 @@ No cloud service, no plugin sandbox, no hot reload, no Helix keybind changes.
 
 ## Goals
 
-- Audio plugins can denoise or gate audio before STT without changing host code.
 - Text plugins can process the word-token stream, including holding one token to recognise a deterministic command word before it is typed.
+- Audio plugins (denoise, VAD) are deferred to v2; the capture/segment seam stays clean enough to add them later.
 - One unified token model replaces the "live vs not live" split as the centre of the design: the daemon always produces word tokens with timing; `live_typing` is only an output policy (emit as committed, or hold until segment final).
 - Plugins and hook scripts can append text, remove/replace trailing typed text, trigger session commands, and send editor-specific commands.
 - Every input event, segment boundary, and token shares one sample clock, so scripts can correlate a key press with the audio position and the words spoken around it.
@@ -28,14 +28,16 @@ No cloud service, no plugin sandbox, no hot reload, no Helix keybind changes.
 ## Architecture
 
 ```
-capture frames ──→ audio plugins ──→ segment buffer ──→ STT worker ──→ token stream
-                                                                           │
-                              timeline (samples) ←── input events    text plugins
-                                                                           │
-                                                                     formatter
-                                                                           │
-                                         hooks/scripts/plugins ──→ output ledger ──→ editor plugin
+capture frames ──→ segment buffer ──→ STT worker ──→ token stream
+                                                         │
+                        timeline (samples) ←── input events    text plugins
+                                                                 │
+                                                           formatter
+                                                                 │
+                               hooks/scripts/plugins ──→ output ledger ──→ editor plugin
 ```
+
+Audio plugins are a v2 stage inserted between capture frames and the segment buffer.
 
 The daemon is split into focused modules: plugin interfaces and registry, token/text pipeline, output ledger and actions, hook runner, timeline, and the built-in Helix editor plugin. Existing behaviour (segment barriers, wrappers, marker log, cues, error handling) is preserved.
 
@@ -45,9 +47,9 @@ In-process Python plugins loaded from a configured plugin directory or importabl
 
 Failure isolation: an exception or invalid return from a plugin is logged, the plugin is disabled for the rest of the process/session as appropriate, and its input passes through unchanged. It must not stop capture, STT, or the daemon.
 
-### Audio plugins
+### Audio plugins (v2)
 
-Run on 80 ms 16 kHz mono f32le frames before the segment buffer. Contract is sample-preserving: `process(frame) -> frame` must return the same number of samples. They may replace or gate samples and may attach a speech flag (for VAD). They may not insert or delete samples; barriers and token times are sample-indexed. One instance per session so filters can keep state.
+Deferred. When added they will run on 80 ms 16 kHz mono f32le frames before the segment buffer, sample-preserving: `process(frame) -> frame` must return the same number of samples. They may replace or gate samples and may attach a speech flag (for VAD). They may not insert or delete samples; barriers and token times are sample-indexed.
 
 ### Token stream and text plugins
 
@@ -120,7 +122,6 @@ The native worker's NDJSON gains token rows with text and `t0_ms`/`t1_ms`, plus 
 
 ## Testing
 
-- Unit tests for audio plugin in-place contract, ordering, per-session state, and failure bypass.
 - Token/text pipeline: token derivation, hold/release command parser, rewrite/drop, flush ordering, live_typing as output policy.
 - Output ledger: append, remove, replace that rewinds formatter snapshots and emits delete+insert; edit-barrier rejection; action ordering against typing.
 - Hooks: stdin payload contents and timeline correlation, stdout action parsing, timeout/non-zero/invalid JSON continuing the session, triggers at current sample.
