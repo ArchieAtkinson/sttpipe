@@ -9,7 +9,7 @@ No cloud service, no LLM, no spoken command mode.
 - **Continuous capture.** A session starts `pw-record` (16 kHz mono f32le) and a worker process that keeps the model loaded. Tag changes, paragraph ends and markers do not stop the microphone or reload the model.
 - **Segments and barriers.** A tag change, `end-paragraph`, marker or session stop records a barrier at the current capture sample. Audio before it belongs to the old tag; audio after it belongs to the next segment. Capture continues while the old segment is finalised, so there is no gap.
 - **Live typing.** The worker streams append-only `committed` text and volatile `tentative` text. With `live_typing = true` (default), the daemon types only committed extensions; tentative text is never typed. At the barrier it types the remaining final suffix, closes the wrapper and adds the separator. With `live_typing = false`, text is typed only as each segment ends.
-- **Insert preparation (no Helix keybinds).** Before the first typed text of each segment and every marker, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode that returns to the same caret; from normal/select mode it enters insert at the caret. Later committed deltas in the same segment are typed directly, without re-preparing.
+- **Typing in insert mode.** The daemon types text and markers directly via `wtype` and does not send `Esc`, `Esc`, `i` first. Leave Helix in insert mode at the caret where dictation should go. Markers type `[Mn] `, then use `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode.
 - **Typing worker.** wtype calls run on a separate queue, so capture and STT callbacks never wait for text to be typed. Queued plain-text deltas are coalesced into one wtype call while preserving order around markers and segment boundaries.
 - **Markers** are segment boundaries. The text spoken before the marker is finished and typed first, then `[M<n>] ` is typed and the spot is saved to Helix's jumplist; the marker is logged with that segment's text and tag. Recording continues under the same tag.
 - **Handy is not involved in a session.** There is no transcription hook, no stop/restart timer and no empty-transcript fallback. If you previously installed `voice-bridge install-hook`, remove the file `~/.local/share/com.pais.handy/hooks/transcription` so idle Handy dictation stays untouched.
@@ -100,10 +100,41 @@ binds {
 
 Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, error 220. The current tag's tone also plays when a session starts.
 
+## Floating overlay
+
+The overlay opens a small, read-only panel in the bottom-right corner. It shows the session state and active tag, a live microphone-level meter, and the keybinds configured for display. The panel uses the Wayland layer shell, never takes keyboard focus, and passes pointer input through to the window below. It polls the daemon over the existing socket and shows `OFFLINE` when the daemon is not running.
+
+The overlay needs GTK4 and gtk4-layer-shell. The Nix dev shell supplies their build and runtime inputs; install the Python bindings once inside it:
+
+```sh
+uv sync --extra overlay
+uv run voice-bridge serve --overlay
+```
+
+`serve --overlay` launches the overlay as a child process with the same config and stops it when the daemon exits. If the overlay cannot start, dictation keeps running. You can still run `uv run voice-bridge overlay` separately. From Niri, start both with direnv so the GI typelibs are in the environment:
+
+```kdl
+spawn-at-startup "sh" "-c" "cd /home/archie/empty && direnv exec . .venv/bin/voice-bridge serve --overlay"
+```
+
+The overlay reads its keybinds from the Niri config (`$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl`, following top-level `include` files). It picks out `spawn` / `spawn-sh` binds that run `voice-bridge` with `session-toggle`, `tag`, `end-paragraph` or `marker`, and labels them `talk`, the tag name, `paragraph` and `marker`. If no matching binds are found, it falls back to the six binds above.
+
+To override what the overlay displays, set `overlay_binds` explicitly in `~/.config/voice-bridge/config.toml`; an explicit list, including an empty one, replaces the Niri lookup:
+
+```toml
+overlay_binds = [
+  { keys = "Mod+Alt+V", label = "talk" },
+  { keys = "Mod+Alt+1", label = "prose" },
+]
+```
+
+`status` includes `input_level` (0–1), the smoothed RMS level of the microphone signal. It measures amplitude, not detected speech, and is zero while idle.
+
 ## CLI
 
 ```
-voice-bridge serve
+voice-bridge serve                 # add --overlay to launch the status panel alongside it
+voice-bridge overlay               # standalone always-on-top status panel
 voice-bridge session-toggle        # start capture / stop, finish the last segment, go idle
 voice-bridge end-paragraph         # finish the segment with a blank line; continue in prose
 voice-bridge tag {prose,comment,thought}
@@ -139,6 +170,8 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 | `editor` | `helix` |
 | `hook_timeout_ms` | `2000` |
 | `hooks` | `{}` (table of event name to command list) |
+| `niri_config_path` | `$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl` |
+| `overlay_binds` | unset: read matching binds from Niri; explicit `{ keys, label }` tables override |
 
 ## Plugins and hooks
 
@@ -171,9 +204,9 @@ def register(registry) -> None:
     registry.text(Upper())
 ```
 
-Editor plugins implement the `EditorPlugin` protocol: `insert(text, *, prepare)`, `delete(count)`, `marker(number)` and `command(name, args) -> bool`. The editor plugin owns output mechanics. The built-in `helix` plugin does insert preparation (`Esc Esc i`) and `wtype` typing with Return for newlines, Backspace deletion, marker insertion (returns to normal, saves the spot to Helix's jumplist, re-enters insert), and the custom `jumplist` editor command.
+Editor plugins implement the `EditorPlugin` protocol: `insert(text, *, prepare)`, `delete(count)`, `marker(number)` and `command(name, args) -> bool`. The editor plugin owns output mechanics. The built-in `helix` plugin does `wtype` typing with Return for newlines, Backspace deletion, marker insertion (returns to normal, saves the spot to Helix's jumplist, re-enters insert), and the custom `jumplist` editor command.
 
-Both text plugins and hooks return actions in the same vocabulary: `append` (while recording, format through the open segment's tag formatter and type; while idle, insert the raw unformatted text with insert preparation), `remove` (delete trailing typed output of the open segment), `replace` (remove then append), `trigger` (run a session command: `tag` with `args.name`; an unknown tag name is logged and ignored, `marker`, `end-paragraph`, `session-toggle`) and `command` (call the active editor plugin's `command`). Plugin actions apply in order with pending typing. In v1, editing is limited to trailing output of the open segment: closed segments, segment separators, closed tag wrappers and markers are edit barriers. Remove/replace that would cross them, or that is out of range or has no open segment, is logged and ignored; idle `append` is the exception and types immediately.
+Both text plugins and hooks return actions in the same vocabulary: `append` (while recording, format through the open segment's tag formatter and type; while idle, insert the raw unformatted text), `remove` (delete trailing typed output of the open segment), `replace` (remove then append), `trigger` (run a session command: `tag` with `args.name`; an unknown tag name is logged and ignored, `marker`, `end-paragraph`, `session-toggle`) and `command` (call the active editor plugin's `command`). Plugin actions apply in order with pending typing. In v1, editing is limited to trailing output of the open segment: closed segments, segment separators, closed tag wrappers and markers are edit barriers. Remove/replace that would cross them, or that is out of range or has no open segment, is logged and ignored; idle `append` is the exception and types immediately.
 
 Hooks are one-shot subprocesses configured under `[hooks]`, with commands parsed by shell-style splitting and always run off the capture/STT threads. Events are `session_start`, `session_stop`, `segment_final`, `tag`, `marker`, `end_paragraph` and `session_toggle`; unknown event names are rejected when loading config. For example:
 
@@ -234,16 +267,17 @@ Audio plugins (denoise, VAD) are deferred to v2.
 
 ## Manual smoke checklist
 
-- `uv run voice-bridge serve` starts, preloads the worker, logs `stt worker ready`, and removes the socket on Ctrl-C.
+- `uv run voice-bridge serve` starts, preloads the worker, logs `stt worker ready`, and removes the socket on Ctrl-C. With `--overlay`, the panel opens with it and closes on exit.
 - Session: talk key starts capture, speak and watch committed text appear when `live_typing = true`, then talk key ends the paragraph and goes idle.
 - Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line with a blank line after, without stopping capture.
 - Marker: while recording, `Mod+Alt+M` finishes prior text, types `[M1] `, saves the spot in Helix's jumplist (`Space j`), logs the segment text and continues under the same tag; while idle it writes `[M1] ` immediately.
 - Cues for prose/comment/thought/marker/error are distinct. A worker/capture failure shows the error tone and returns to idle.
+- Overlay: starts offline without the daemon, reconnects when it appears, follows recording/idle and tag changes, shows a moving input meter only while recording, and leaves keyboard focus and clicks with Helix.
 
 ## Development
 
 ```sh
-uv run pytest                # unit tests; integration tests skip without helix on PATH
+uv run pytest                # unit tests; integration tests skip without hx on PATH
 uv run pytest -m integration # real-Helix PTY fixtures for typography and markers
 ```
 

@@ -5,9 +5,6 @@ from typing import Any
 
 from voice_bridge.wtype import Key, Step, Text
 
-# Esc from insert mode returns to the same caret; in normal/select mode Esc is a
-# no-op there and i enters insert at the caret (or before the selection).
-INSERT_PREPARE = [Key("Escape"), Key("Escape"), Text("i")]
 MARKER_TAIL = [Key("Escape"), Key("s", ("ctrl",)), Text("i")]
 
 
@@ -24,12 +21,12 @@ def text_steps(text: str) -> list[Step]:
 
 
 def type_steps(text: str) -> list[Step]:
-    """Steps that enter insert mode and type text, using Return for newlines."""
-    return [*INSERT_PREPARE, *text_steps(text)]
+    """Steps that type text, using Return for newlines."""
+    return text_steps(text)
 
 
 def marker_steps(number: int) -> list[Step]:
-    return [*INSERT_PREPARE, Text(f"[M{number}] "), *MARKER_TAIL]
+    return [Text(f"[M{number}] "), *MARKER_TAIL]
 
 
 def delete_steps(count: int) -> list[Step]:
@@ -45,8 +42,10 @@ class HelixEditor:
         if forward is not None:
             forward(callback)
 
-    def insert(self, text: str, *, prepare: bool) -> None:
-        self.injector.send(type_steps(text) if prepare else text_steps(text))
+    def insert(self, text: str, *, prepare: bool = False) -> None:
+        # `prepare` is kept for protocol compatibility; Helix is already in
+        # insert mode when text is streamed.
+        self.injector.send(text_steps(text))
 
     def delete(self, count: int) -> None:
         if count > 0:

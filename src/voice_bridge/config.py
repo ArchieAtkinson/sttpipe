@@ -21,6 +21,29 @@ HOOK_EVENTS: tuple[str, ...] = (
     "session_toggle",
 )
 WORKER_RELATIVE_PATH = Path("native/stt-worker/target/release/voice-bridge-stt-worker")
+DEFAULT_OVERLAY_BINDS = (
+    ("Mod+Alt+V", "talk"),
+    ("Mod+Alt+1", "prose"),
+    ("Mod+Alt+2", "comment"),
+    ("Mod+Alt+3", "thought"),
+    ("Mod+Alt+Return", "paragraph"),
+    ("Mod+Alt+M", "marker"),
+)
+
+
+def _parse_overlay_binds(value: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        raise ValueError("overlay_binds must be a list of { keys, label } tables")
+    binds: list[tuple[str, str]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise ValueError("overlay_binds entries must be { keys, label } tables")
+        keys = entry.get("keys")
+        label = entry.get("label")
+        if not isinstance(keys, str) or not keys.strip() or not isinstance(label, str) or not label.strip():
+            raise ValueError("overlay_binds entries need non-empty string keys and label")
+        binds.append((keys.strip(), label.strip()))
+    return tuple(binds)
 
 
 def resolve_worker_bin(binary: str = "voice-bridge-stt-worker") -> str:
@@ -54,6 +77,8 @@ class Config:
     stt_chunk_ms: int
     stt_right_ms: int
     live_typing: bool
+    niri_config_path: Path
+    overlay_binds: tuple[tuple[str, str], ...] | None
     plugin_dir: Path
     plugins: tuple[str, ...]
     editor: str
@@ -73,6 +98,9 @@ def _default_config(env: Mapping[str, str]) -> Config:
     cache_home = Path(env.get("XDG_CACHE_HOME", str(home / ".cache")))
     data_home = Path(env.get("XDG_DATA_HOME", str(home / ".local" / "share")))
     config_home = Path(env.get("XDG_CONFIG_HOME", str(home / ".config")))
+    niri_config_path = Path(
+        env.get("NIRI_CONFIG") or str(config_home / "niri" / "config.kdl")
+    ).expanduser()
     return Config(
         socket_path=socket_path,
         wtype_bin="wtype",
@@ -93,6 +121,8 @@ def _default_config(env: Mapping[str, str]) -> Config:
         stt_chunk_ms=1040,
         stt_right_ms=1040,
         live_typing=True,
+        niri_config_path=niri_config_path,
+        overlay_binds=None,
         plugin_dir=config_home / "voice-bridge" / "plugins",
         plugins=(),
         editor="helix",
@@ -117,7 +147,14 @@ def load_config(path: Path | None = None, env: Mapping[str, str] | None = None) 
         data = tomllib.load(fh)
 
     overrides: dict[str, object] = {}
-    for key in ("socket_path", "cue_dir", "markers_path", "model_path", "plugin_dir"):
+    for key in (
+        "socket_path",
+        "cue_dir",
+        "markers_path",
+        "model_path",
+        "niri_config_path",
+        "plugin_dir",
+    ):
         if key in data:
             overrides[key] = Path(str(data[key])).expanduser()
     for key in (
@@ -163,4 +200,6 @@ def load_config(path: Path | None = None, env: Mapping[str, str] | None = None) 
         overrides["live_typing"] = bool(data["live_typing"])
     if "stt_perf_log" in data:
         overrides["stt_perf_log"] = bool(data["stt_perf_log"])
+    if "overlay_binds" in data:
+        overrides["overlay_binds"] = _parse_overlay_binds(data["overlay_binds"])
     return replace(config, **overrides)

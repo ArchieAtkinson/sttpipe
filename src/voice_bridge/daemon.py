@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import math
 import sys
 import threading
+from array import array
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -20,12 +22,30 @@ from voice_bridge.tokens import TokenBuilder
 
 IDLE = "idle"
 RECORDING = "recording"
+LEVEL_FLOOR_DBFS = -60.0
+LEVEL_CEILING_DBFS = -6.0
+LEVEL_ATTACK = 0.5
+LEVEL_RELEASE = 0.15
 # Stop rather than hold more than ~30 s of audio while waiting for segment finals.
 MAX_UNSENT_FRAMES = 375
 
-
 def _stderr_log(message: str) -> None:
     print(f"voice-bridge: {message}", file=sys.stderr, flush=True)
+
+
+def frame_level(samples: bytes) -> float:
+    """Map the RMS level of an f32le frame to a 0..1 meter value."""
+    values = array("f")
+    values.frombytes(samples[: len(samples) - len(samples) % BYTES_PER_SAMPLE])
+    if sys.byteorder != "little":
+        values.byteswap()
+    if not values:
+        return 0.0
+    rms = math.sqrt(sum(value * value for value in values) / len(values))
+    if rms <= 1e-5:
+        return 0.0
+    dbfs = 20.0 * math.log10(rms)
+    return max(0.0, min(1.0, (dbfs - LEVEL_FLOOR_DBFS) / (LEVEL_CEILING_DBFS - LEVEL_FLOOR_DBFS)))
 
 
 @dataclass
@@ -106,13 +126,19 @@ class Daemon:
         self._captured_samples = 0
         self._accepting_audio = False
         self._stopping = False
+        self._input_level = 0.0
         set_error_callback = getattr(self.editor, "set_error_callback", None)
         if set_error_callback is not None:
             set_error_callback(self._on_typing_error)
 
     # ---- helpers -------------------------------------------------------
     def _reply(self, ok: bool = True, error: str | None = None, **extra: Any) -> dict[str, Any]:
-        reply: dict[str, Any] = {"ok": ok, "state": self.state, "tag": self._tag}
+        reply: dict[str, Any] = {
+            "ok": ok,
+            "state": self.state,
+            "tag": self._tag,
+            "input_level": round(self._input_level, 3),
+        }
         if error is not None:
             reply["error"] = error
         reply.update(extra)
@@ -333,6 +359,7 @@ class Daemon:
             self._accepting_audio = False
             self.state = IDLE
             self._tag = "prose"
+            self._input_level = 0.0
             try:
                 self.cues.play("error")
             except Exception:
@@ -385,6 +412,11 @@ class Daemon:
                     return
                 if self._segment is None:
                     return
+                target = frame_level(frame.samples)
+                alpha = LEVEL_ATTACK if target > self._input_level else LEVEL_RELEASE
+                self._input_level += alpha * (target - self._input_level)
+                if target == 0.0 and self._input_level < 0.02:
+                    self._input_level = 0.0
                 self._captured_samples = max(self._captured_samples, frame.end_sample)
                 self._queued_audio.append(frame)
                 if len(self._queued_audio) > MAX_UNSENT_FRAMES:
@@ -541,6 +573,7 @@ class Daemon:
                     )
                     self.state = IDLE
                     self._tag = "prose"
+                    self._input_level = 0.0
                     self._next_boundary = None
                     self._pending_boundaries.clear()
                     self._feed_buffer.clear()
@@ -588,6 +621,7 @@ class Daemon:
                     self._tag = self._tag if self._tag in TAGS else "prose"
                     self._segment = self._new_segment(self._tag, 0)
                     self.state = RECORDING
+                    self._input_level = 0.0
                     self.stt.begin(self._segment.id, self._stream_spec())
                     self._start_capture()
                     self.timeline.event("session_start", 0, tag=self._tag)
@@ -599,6 +633,7 @@ class Daemon:
                     return self._reply(True)
                 if self.state == RECORDING and not self._stopping:
                     self._stopping = True
+                    self._input_level = 0.0
                     self.timeline.event(
                         "session_toggle", self._captured_samples, action="stop"
                     )

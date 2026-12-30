@@ -1,8 +1,12 @@
+import io
+import socket
 import threading
 import time
+from contextlib import redirect_stderr
+from types import SimpleNamespace
 
 import pytest
-from voice_bridge.server import Server, send_command
+from voice_bridge.server import Server, _Handler, send_command
 
 
 class FakeDaemon:
@@ -56,6 +60,58 @@ def test_roundtrip(running):
     assert send_command(sock, "marker") == {"ok": True, "state": "recording", "tag": "thought", "marker": 1}
     assert send_command(sock, "end-paragraph") == {"ok": True, "state": "recording", "tag": "thought"}
     assert daemon.calls == ["toggle", "tag:thought", "marker", "end-paragraph"]
+
+
+def test_client_disconnect_before_reply_is_ignored():
+    class Reader:
+        def readline(self):
+            return b'{"cmd": "status"}\n'
+
+    class Writer:
+        def write(self, _data):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    handler = object.__new__(_Handler)
+    handler.rfile = Reader()
+    handler.wfile = Writer()
+    handler.server = SimpleNamespace(daemon_obj=FakeDaemon())
+    handler.handle()
+
+
+def test_disconnect_during_slow_status_does_not_log_traceback(tmp_path):
+    gate = threading.Event()
+    entered = threading.Event()
+
+    class SlowStatusDaemon(FakeDaemon):
+        def status(self):
+            entered.set()
+            gate.wait(5)
+            return self._reply()
+
+    sock = tmp_path / "vb.sock"
+    server = Server(sock, SlowStatusDaemon())
+    stderr = io.StringIO()
+    with redirect_stderr(stderr):
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.connect(str(sock))
+            client.sendall(b'{"cmd": "status"}\n')
+            assert entered.wait(2)
+            client.close()
+            gate.set()
+            assert send_command(sock, "status") == {
+                "ok": True,
+                "state": "idle",
+                "tag": "prose",
+            }
+        finally:
+            gate.set()
+            server.shutdown()
+            server.server_close()
+            t.join(timeout=2)
+    assert "Broken pipe" not in stderr.getvalue()
 
 
 def test_unknown_command(running):

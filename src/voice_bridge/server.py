@@ -27,7 +27,10 @@ def dispatch(daemon: Any, request: Any) -> dict[str, Any]:
 
 class _Handler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
-        line = self.rfile.readline()
+        try:
+            line = self.rfile.readline()
+        except (BrokenPipeError, ConnectionResetError):
+            return
         if not line:
             return
         try:
@@ -35,7 +38,10 @@ class _Handler(socketserver.StreamRequestHandler):
             reply = dispatch(self.server.daemon_obj, request)  # type: ignore[attr-defined]
         except Exception as exc:
             reply = {"ok": False, "error": str(exc)}
-        self.wfile.write((json.dumps(reply) + "\n").encode("utf-8"))
+        try:
+            self.wfile.write((json.dumps(reply) + "\n").encode("utf-8"))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 class Server(socketserver.UnixStreamServer):

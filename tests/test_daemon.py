@@ -1,10 +1,11 @@
+from array import array
 from dataclasses import replace
 from datetime import datetime
 
 import pytest
 from voice_bridge.capture import AudioFrame
 from voice_bridge.daemon import Daemon
-from voice_bridge.helix import INSERT_PREPARE, MARKER_TAIL, HelixEditor
+from voice_bridge.helix import MARKER_TAIL, HelixEditor
 from voice_bridge.markers import MarkerStore
 from voice_bridge.plugin_api import Action, TextResult, Token
 from voice_bridge.wtype import Key, Text
@@ -14,13 +15,11 @@ NOW = datetime(2026, 12, 30, 12, 34, 56)
 
 def typed(steps):
     steps = list(steps)
-    prepared = steps[: len(INSERT_PREPARE)] == INSERT_PREPARE
-    rest = steps[len(INSERT_PREPARE) :] if prepared else steps
-    if prepared and rest and rest[-len(MARKER_TAIL) :] == MARKER_TAIL:
-        assert isinstance(rest[0], Text)
-        return rest[0].text
+    if steps and steps[-len(MARKER_TAIL) :] == MARKER_TAIL:
+        assert isinstance(steps[0], Text)
+        return steps[0].text
     out = []
-    for step in rest:
+    for step in steps:
         if isinstance(step, Text):
             out.append(step.text)
         elif isinstance(step, Key) and step.name == "Return":
@@ -36,8 +35,6 @@ def buffer_text(sent):
     buf = ""
     for steps in sent:
         steps = list(steps)
-        if steps[: len(INSERT_PREPARE)] == INSERT_PREPARE:
-            steps = steps[len(INSERT_PREPARE) :]
         if len(steps) >= len(MARKER_TAIL) and steps[-len(MARKER_TAIL) :] == MARKER_TAIL:
             steps = steps[: -len(MARKER_TAIL)]
         for step in steps:
@@ -190,7 +187,49 @@ def start(daemon, capture):
 
 def test_initial_status(make):
     daemon, _, _, _, _, _ = make()
-    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose"}
+    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose", "input_level": 0.0}
+
+
+def emit_audio(capture, value, samples=1280):
+    data = array("f", [value] * samples).tobytes()
+    capture.on_frame(AudioFrame(capture.cursor, data))
+    capture.cursor += samples
+
+
+def test_input_level_rises_with_audio_and_resets_on_stop(make):
+    daemon, capture, _, _, _, _ = make()
+    start(daemon, capture)
+    assert daemon.status()["input_level"] == 0.0
+    emit_audio(capture, 0.1)
+    loud = daemon.status()["input_level"]
+    assert 0.3 < loud < 0.4
+    assert daemon.session_toggle()["ok"]
+    assert daemon.status()["input_level"] == 0.0
+
+
+def test_input_level_decays_after_silence(make):
+    daemon, capture, stt, _, _, _ = make()
+    start(daemon, capture)
+    emit_audio(capture, 0.1)
+    loud = daemon.status()["input_level"]
+    emit_audio(capture, 0.0)
+    quieter = daemon.status()["input_level"]
+    assert 0.0 < quieter < loud
+    for _ in range(20):
+        emit_audio(capture, 0.0)
+    assert daemon.status()["input_level"] == 0.0
+    stt.error(RuntimeError("worker died"))
+    assert daemon.status()["input_level"] == 0.0
+
+
+def test_input_level_resets_when_capture_fails(make):
+    daemon, capture, _, _, _, _ = make()
+    start(daemon, capture)
+    emit_audio(capture, 0.1)
+    assert daemon.status()["input_level"] > 0
+    capture.on_error(RuntimeError("capture died"))
+    assert daemon.status()["state"] == "idle"
+    assert daemon.status()["input_level"] == 0.0
 
 
 def test_session_start_opens_stream_and_capture(make):
@@ -238,18 +277,30 @@ def test_committed_text_is_typed_once_and_final_only_adds_suffix(make):
     assert daemon.status()["tag"] == "prose"
 
 
-def test_insert_prepare_runs_once_per_segment(make):
+def test_text_is_typed_without_insert_preparation(make):
     daemon, capture, stt, injector, _, _ = make()
     start(daemon, capture)
     capture.emit(8000)
     stt.update("Hel")
     stt.update("Hello")
-    assert injector.sent[0][: len(INSERT_PREPARE)] == INSERT_PREPARE
+    assert injector.sent[0] == [Text("Hel")]
     assert injector.sent[1] == [Text("lo")]
     daemon.session_toggle()
     stt.final("Hello.")
     assert injector.sent[2] == [Text("."), Key("Return"), Key("Return")]
     assert injector.text == "Hello.\n\n"
+
+
+def test_marker_steps_start_with_marker_text(make):
+    daemon, capture, stt, injector, _, _ = make()
+    start(daemon, capture)
+    capture.emit(8000)
+    daemon.marker()
+    stt.final("Hello")
+    marker_index = next(
+        index for index, steps in enumerate(injector.sent) if steps and steps[0] == Text("[M1] ")
+    )
+    assert injector.sent[marker_index] == [Text("[M1] "), *MARKER_TAIL]
 
 
 def test_tentative_changes_are_never_typed(make):
@@ -387,7 +438,7 @@ def test_commands_ignored_while_stopping(make):
     daemon.marker()
     stt.final("bye")
     assert injector.text == "bye\n\n"
-    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose"}
+    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose", "input_level": 0.0}
     assert stt.calls[-1] == ("end", 0)
 
 
@@ -1015,7 +1066,12 @@ def test_invalid_trigger_tag_is_logged_and_ignored_while_recording(make, args):
     start(daemon, capture)
     capture.emit(8000)
     stt.update("Hi")
-    assert daemon.status() == {"ok": True, "state": "recording", "tag": "prose"}
+    assert daemon.status() == {
+        "ok": True,
+        "state": "recording",
+        "tag": "prose",
+        "input_level": 0.0,
+    }
     assert cues.played == ["prose"]
     assert injector.text == "Hi"
     assert any(

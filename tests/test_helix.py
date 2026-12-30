@@ -1,5 +1,4 @@
 from voice_bridge.helix import (
-    INSERT_PREPARE,
     MARKER_TAIL,
     HelixEditor,
     delete_steps,
@@ -18,13 +17,13 @@ class FakeInjector:
         self.sent.append(list(steps))
 
 
-def test_insert_prepares_only_when_asked():
+def test_insert_types_text_without_preparation():
     injector = FakeInjector()
     editor = HelixEditor(injector)
     editor.insert("Hi", prepare=True)
     editor.insert("!", prepare=False)
     assert injector.sent == [type_steps("Hi"), text_steps("!")]
-    assert injector.sent[0][: len(INSERT_PREPARE)] == INSERT_PREPARE
+    assert injector.sent[0] == [Text("Hi")]
     assert injector.sent[1] == [Text("!")]
 
 
@@ -40,7 +39,7 @@ def test_marker_steps_are_preserved():
     HelixEditor(injector).marker(4)
     assert injector.sent == [marker_steps(4)]
     assert injector.sent[0][-len(MARKER_TAIL) :] == MARKER_TAIL
-    assert injector.sent[0][len(INSERT_PREPARE)] == Text("[M4] ")
+    assert injector.sent[0][0] == Text("[M4] ")
 
 
 def test_command_jumplist_and_unknown():
