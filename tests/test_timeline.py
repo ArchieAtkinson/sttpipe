@@ -21,3 +21,6 @@ def test_timeline_payload_converts_samples_to_ms():
         "t1_ms": 1000.0,
     }
     assert payload["tokens"][1]["t0_ms"] is None
+    assert payload["tokens"][1]["t1_ms"] is None
+    payload["events"][0]["data"]["name"] = "changed"
+    assert timeline.payload()["events"][0]["data"] == {"name": "thought"}

@@ -736,3 +736,177 @@ def test_daemon_records_tokens_and_input_events(make):
     token = next(t for t in payload["tokens"] if t["text"].strip() == "hello")
     assert token["t0_sample"] == 0
     assert token["t1_sample"] == 8000
+
+
+def test_daemon_records_session_events_and_segment_final(make):
+    daemon, capture, stt, _, _, _ = make()
+    start(daemon, capture)
+    capture.emit(8000)
+    daemon.session_toggle()
+    stt.final("bye")
+    events = daemon.timeline.payload()["events"]
+    assert events[0] == {
+        "name": "session_start",
+        "at_sample": 0,
+        "at_ms": 0.0,
+        "data": {"tag": "prose"},
+    }
+    toggles = [e for e in events if e["name"] == "session_toggle"]
+    assert [(e["at_sample"], e["data"]) for e in toggles] == [
+        (0, {"action": "start"}),
+        (8000, {"action": "stop"}),
+    ]
+    finals = [e for e in events if e["name"] == "segment_final"]
+    assert finals == [
+        {
+            "name": "segment_final",
+            "at_sample": 8000,
+            "at_ms": 500.0,
+            "data": {
+                "segment": 0,
+                "tag": "prose",
+                "text": "bye",
+                "marker": None,
+                "next_tag": None,
+            },
+        }
+    ]
+    stops = [e for e in events if e["name"] == "session_stop"]
+    assert stops == [
+        {"name": "session_stop", "at_sample": 8000, "at_ms": 500.0, "data": {"tag": "prose"}}
+    ]
+
+
+def test_daemon_records_segment_final_at_boundary_and_no_stop_on_tag_switch(make):
+    daemon, capture, stt, _, _, _ = make()
+    start(daemon, capture)
+    capture.emit(8000)
+    daemon.tag("comment")
+    capture.emit(1280)
+    stt.final("one")
+    events = daemon.timeline.payload()["events"]
+    finals = [e for e in events if e["name"] == "segment_final"]
+    assert finals == [
+        {
+            "name": "segment_final",
+            "at_sample": 8000,
+            "at_ms": 500.0,
+            "data": {
+                "segment": 0,
+                "tag": "prose",
+                "text": "one",
+                "marker": None,
+                "next_tag": "comment",
+            },
+        }
+    ]
+    assert not any(e["name"] == "session_stop" for e in events)
+
+
+def test_daemon_records_segment_final_for_empty_segment(make):
+    daemon, capture, stt, _, _, _ = make()
+    start(daemon, capture)
+    daemon.marker()
+    stt.final("")
+    finals = [
+        e for e in daemon.timeline.payload()["events"] if e["name"] == "segment_final"
+    ]
+    assert finals == [
+        {
+            "name": "segment_final",
+            "at_sample": 0,
+            "at_ms": 0.0,
+            "data": {
+                "segment": 0,
+                "tag": "prose",
+                "text": "",
+                "marker": 1,
+                "next_tag": "prose",
+            },
+        }
+    ]
+
+
+def test_daemon_records_idle_tag_at_sample_zero(make):
+    daemon, _, _, _, _, _ = make()
+    daemon.tag("thought")
+    events = daemon.timeline.payload()["events"]
+    assert events == [
+        {"name": "tag", "at_sample": 0, "at_ms": 0.0, "data": {"name": "thought"}}
+    ]
+    daemon.tag("thought")
+    assert len(daemon.timeline.payload()["events"]) == 1
+
+
+def test_daemon_records_marker_while_idle(make):
+    daemon, _, _, _, _, _ = make()
+    daemon.marker()
+    assert daemon.timeline.payload()["events"] == [
+        {"name": "marker", "at_sample": 0, "at_ms": 0.0, "data": {"number": 1}}
+    ]
+
+
+def test_daemon_records_marker_while_recording(make):
+    daemon, capture, _, _, _, _ = make()
+    start(daemon, capture)
+    capture.emit(8000)
+    daemon.marker()
+    markers = [e for e in daemon.timeline.payload()["events"] if e["name"] == "marker"]
+    assert markers == [
+        {"name": "marker", "at_sample": 8000, "at_ms": 500.0, "data": {"number": 1}}
+    ]
+
+
+def test_daemon_records_end_paragraph_event(make):
+    daemon, capture, _, _, _, _ = make()
+    start(daemon, capture)
+    capture.emit(8000)
+    daemon.end_paragraph()
+    paragraphs = [
+        e for e in daemon.timeline.payload()["events"] if e["name"] == "end_paragraph"
+    ]
+    assert paragraphs == [
+        {"name": "end_paragraph", "at_sample": 8000, "at_ms": 500.0, "data": {}}
+    ]
+
+
+def test_daemon_records_final_tokens_when_live_typing_off(make):
+    daemon, capture, stt, _, _, _ = make(live_typing=False)
+    start(daemon, capture)
+    capture.emit(8000)
+    stt.update("hello")
+    assert daemon.timeline.payload()["tokens"] == []
+    daemon.session_toggle()
+    stt.final("hello")
+    tokens = daemon.timeline.payload()["tokens"]
+    assert len(tokens) == 1
+    assert tokens[0]["text"].strip() == "hello"
+    assert tokens[0]["t0_sample"] == 0
+    assert tokens[0]["t1_sample"] == 8000
+
+
+def test_daemon_records_original_tokens_before_plugins(make):
+    class Upper:
+        def feed(self, token):
+            return TextResult(
+                [
+                    Token(
+                        token.text.upper(),
+                        token.segment,
+                        token.tag,
+                        token.t0_sample,
+                        token.t1_sample,
+                    )
+                ]
+            )
+
+        def flush(self):
+            return TextResult()
+
+    daemon, capture, stt, injector, _, _ = make(plugins=[Upper()])
+    start(daemon, capture)
+    capture.emit(8000)
+    stt.update("Hello world")
+    assert injector.text == "HELLO WORLD"
+    tokens = daemon.timeline.payload()["tokens"]
+    assert [t["text"] for t in tokens] == ["Hello ", "world"]
