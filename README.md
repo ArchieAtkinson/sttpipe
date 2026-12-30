@@ -144,7 +144,7 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 
 Plugins are in-process Python, loaded in the order listed by `plugins`. Each entry is resolved as `<plugin_dir>/<name>.py` if that file exists, otherwise as an importable module name; its `register(registry)` function is called with a `PluginRegistry` that has `registry.text(plugin)` and `registry.editor(name, plugin)`. A plugin that fails to import or register is logged and skipped. Built-in `helix` is registered as an editor plugin; `editor` selects the active one and an unknown name is an error at startup.
 
-Text plugins implement the `TextPlugin` protocol: `feed(token) -> TextResult` and `flush() -> TextResult`, called on each word token and at segment final. `TextResult`, `Token`, `Action` and `SttToken` come from `voice_bridge.plugin_api`. `Token` has `text`, `segment`, `tag`, optional `t0_sample`/`t1_sample`; `Action` has `kind`, `text`, `count`, `command`, `args`. Return tokens with new `TextResult(tokens, actions)` to rewrite, split, drop, hold and later release, or add tokens. If a plugin raises, it is logged, disabled for the rest of the session, and tokens pass through unchanged to later plugins. `live_typing = false` changes only when tokens are emitted: text plugins still run at segment final.
+Text plugins implement the `TextPlugin` protocol: `feed(token) -> TextResult` and `flush() -> TextResult`, called on each word token and at segment final. `TextResult`, `Token`, `Action` and `SttToken` come from `voice_bridge.plugin_api`. `Token` has `text`, `segment`, `tag`, optional `t0_sample`/`t1_sample`; `Action` has `kind`, `text`, `count`, `command`, `args`. Return tokens with new `TextResult(tokens, actions)` to rewrite, split, drop, hold and later release, or add tokens. If a plugin raises, it is logged, disabled until the daemon restarts, and tokens pass through unchanged to later plugins. `live_typing = false` changes only when tokens are emitted: text plugins still run at segment final.
 
 Example plugin in `~/.config/voice-bridge/plugins/upper.py` (with `plugins = ["upper"]`):
 
@@ -173,7 +173,7 @@ def register(registry) -> None:
 
 Editor plugins implement the `EditorPlugin` protocol: `insert(text, *, prepare)`, `delete(count)`, `marker(number)` and `command(name, args) -> bool`. The editor plugin owns output mechanics. The built-in `helix` plugin does insert preparation (`Esc Esc i`) and `wtype` typing with Return for newlines, Backspace deletion, marker insertion (returns to normal, saves the spot to Helix's jumplist, re-enters insert), and the custom `jumplist` editor command.
 
-Both text plugins and hooks return actions in the same vocabulary: `append` (format through the open segment's tag formatter and type), `remove` (delete trailing typed output of the open segment), `replace` (remove then append), `trigger` (run a session command: `tag` with `args.name`, `marker`, `end-paragraph`, `session-toggle`) and `command` (call the active editor plugin's `command`). Actions apply in order with pending typing. In v1, editing is limited to trailing output of the open segment: closed segments, segment separators, closed tag wrappers and markers are edit barriers. Remove/replace that would cross them, or that is out of range or has no open segment, is logged and ignored.
+Both text plugins and hooks return actions in the same vocabulary: `append` (while recording, format through the open segment's tag formatter and type; while idle, insert the raw unformatted text with insert preparation), `remove` (delete trailing typed output of the open segment), `replace` (remove then append), `trigger` (run a session command: `tag` with `args.name`, `marker`, `end-paragraph`, `session-toggle`) and `command` (call the active editor plugin's `command`). Plugin actions apply in order with pending typing. In v1, editing is limited to trailing output of the open segment: closed segments, segment separators, closed tag wrappers and markers are edit barriers. Remove/replace that would cross them, or that is out of range or has no open segment, is logged and ignored; idle `append` is the exception and types immediately.
 
 Hooks are one-shot subprocesses configured under `[hooks]`, with commands parsed by shell-style splitting and always run off the capture/STT threads. Events are `session_start`, `session_stop`, `segment_final`, `tag`, `marker`, `end_paragraph` and `session_toggle`; unknown event names are rejected when loading config. For example:
 
@@ -204,13 +204,21 @@ Each hook receives one JSON object on stdin with `event`, `at_sample`, `at_ms` (
 }
 ```
 
-`data` carries `{"tag": ...}` for `session_start`/`session_stop`, `{"segment", "tag", "text", "marker", "next_tag"}` for `segment_final`, `{"name": ...}` for `tag`, `{"number": ...}` for `marker`, `{}` for `end_paragraph`, and `{"action": "start"|"stop"}` for `session_toggle`. The timeline lists events and tokens recorded so far, including the triggering event. A hook writes a JSON list of actions to stdout, for example:
+`data` carries `{"tag": ...}` for `session_start`/`session_stop`, `{"segment", "tag", "text", "marker", "next_tag"}` for `segment_final`, `{"name": ...}` for `tag`, `{"number": ...}` for `marker`, `{}` for `end_paragraph`, and `{"action": "start"|"stop"}` for `session_toggle`. The timeline lists events and tokens recorded so far, including the triggering event. A hook writes a JSON list of actions to stdout:
+
+- `{"op": "append", "text": "..."}`
+- `{"op": "remove", "count": 2}`
+- `{"op": "replace", "count": 1, "text": "..."}`
+- `{"op": "trigger", "command": "tag", "args": {"name": "thought"}}` (also `marker`, `end-paragraph`, `session-toggle`)
+- `{"op": "command", "name": "jumplist", "args": {}}`
+
+For example:
 
 ```json
 [{"op": "append", "text": " [hooked]"}, {"op": "trigger", "command": "tag", "args": {"name": "comment"}}]
 ```
 
-Non-zero exit, invalid JSON, or a run exceeding `hook_timeout_ms` is logged and ignored; the session continues. Stdout must be a JSON list, so print `[]` when there are no actions.
+Each hook command runs in its own background thread. Hook actions are applied asynchronously when that thread finishes, so actions from concurrent hooks can apply out of event order, and triggers and edits run against the state and capture position at handling time rather than the event's `at_sample`. Non-zero exit, invalid JSON, or a run exceeding `hook_timeout_ms` is logged and ignored; the session continues. Stdout must be a JSON list, so print `[]` when there are no actions.
 
 Audio plugins (denoise, VAD) are deferred to v2.
 
