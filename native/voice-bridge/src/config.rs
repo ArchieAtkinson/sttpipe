@@ -16,7 +16,7 @@ pub const HOOK_EVENTS: &[&str] = &[
     "session_toggle",
 ];
 pub const WORKER_RELATIVE_PATH: &str =
-    "native/stt-worker/target/release/voice-bridge-stt-worker";
+    "native/target/release/voice-bridge-stt-worker";
 pub const DEFAULT_OVERLAY_BINDS: &[(&str, &str)] = &[
     ("Mod+Alt+V", "talk"),
     ("Mod+Alt+1", "prose"),
@@ -582,6 +582,10 @@ mod tests {
         );
         assert_eq!(config.capture_bin, "pw-record");
         assert_eq!(config.capture_target, None);
+        assert_eq!(
+            WORKER_RELATIVE_PATH,
+            "native/target/release/voice-bridge-stt-worker"
+        );
         assert!(config
             .stt_worker_bin
             .ends_with("voice-bridge-stt-worker"));

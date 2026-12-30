@@ -69,7 +69,7 @@ model_path = "~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-
 
 The worker prints `worker model ready: ... (backend=..., arch=...)` to stderr. Set `stt_perf_log = true` to also log `stream perf:` lines once per second while tuning. Check that it reports `vulkan` when built with the Vulkan feature.
 
-Parakeet Unified uses the buffered stream instead. Its geometry is a throughput trade-off: a small chunk re-encodes the 5.6 s left window many times per second. The default is Handy's safe 1040/1040 ms geometry; 560/560 is the mild step-up if the GPU has headroom:
+Parakeet Unified uses the buffered stream instead. Its geometry is a throughput trade-off: a small chunk re-encodes the 5.6 s left window many times per second. The default is the conservative 1040/1040 ms geometry; 560/560 is the mild step-up if the GPU has headroom:
 
 ```toml
 stt_stream_mode = "buffered"
@@ -158,7 +158,7 @@ All commands accept `--config PATH` before the subcommand. There is no `hook` or
 | `markers_path` | `$XDG_STATE_HOME/voice-bridge/markers.md` |
 | `capture_bin` | `pw-record` |
 | `capture_target` | unset (PipeWire default source) |
-| `stt_worker_bin` | `native/stt-worker/target/release/voice-bridge-stt-worker` if built there, else `voice-bridge-stt-worker` on `PATH` |
+| `stt_worker_bin` | `native/target/release/voice-bridge-stt-worker` if built there, else `voice-bridge-stt-worker` on `PATH` |
 | `model_path` | `$XDG_DATA_HOME/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf` |
 | `stt_stream_mode` | `cache_aware` (`buffered` for Parakeet Unified) |
 | `stt_att_right` | `6` (480 ms lookahead for cache-aware) |
@@ -183,7 +183,7 @@ Plugins are Lua 5.4 files loaded in the order listed by `plugins`. Each entry re
 Each plugin is a Lua module returning a table with one or both roles:
 
 - **Transformer**: `feed(token)` and `flush()` return `{ tokens = {...}, actions = {...} }`. Tokens have `text`, `segment`, `tag`, and optional `t0_sample`/`t1_sample`; returning a new table can rewrite, split, drop, hold, release or add tokens. `feed` runs per word token and `flush` at segment final (`live_typing = false` still runs transformers, only emission timing changes).
-- **Consumer**: `on_ops(ops)` receives an ordered batch of output ops; `on_event(event)` receives lifecycle/input events; `on_command(name, args)` returns whether it handled a command; `on_job(job, result)` receives async `spawn` completions. These may return an action list. Each consumer has its own serial worker and pending queue, so a slow plugin blocks only itself.
+- **Consumer**: `on_ops(ops)` receives an ordered batch of output ops; `on_event(event)` receives lifecycle/input events; `on_command(name, args)` receives session command ops; `on_job(job, result)` receives async `spawn` completions. `on_ops`, `on_event` and `on_job` may return an action list. Commands are broadcast to every consumer and the return value of `on_command` is ignored; each consumer reports unsupported command names itself. Each consumer has its own serial worker and pending queue, so a slow plugin blocks only itself.
 
 `on_ops` op tables are `{ op = "append", segment = n|nil, text = "..." }`, `{ op = "replace", segment = n, count = n, text = "..." }`, `{ op = "marker", number = n }` and `{ op = "command", name = "...", args = { ... } }`. `on_event` receives `{ event = "...", at_sample = n, at_ms = ..., state = "...", tag = "...", data = { ... }, timeline = { events = {...}, tokens = {...} } }`, with the same fields as the hook JSON payload below.
 
@@ -282,6 +282,6 @@ cargo build --release -p voice-bridge --manifest-path native/Cargo.toml
 pytest tests/integration -m integration                 # real-Helix PTY test; skips without hx
 ```
 
-The integration test drives the built `native/target/release/voice-bridge` binary with the bundled `helix.lua` plugin and a recording fake `wtype`; set `VOICE_BRIDGE_BIN` to test another build.
+The integration test drives the built `native/target/release/voice-bridge` binary with the bundled `helix.lua` plugin and a recording fake `wtype`; set `VOICE_BRIDGE_BIN` to test another build. Since the repository no longer ships a Python project file, install the test-only Python dependencies separately, for example `python -m venv .venv && .venv/bin/pip install pytest pexpect`, then run `.venv/bin/pytest tests/integration -m integration`.
 
 The native worker lives in `native/stt-worker/`. Its protocol is newline-delimited JSON: commands `begin`, `audio` (base64 f32le), `end`, `cancel`, `shutdown`; events `ready`, `update(committed, tentative)`, `final`, `error`.

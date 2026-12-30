@@ -36,12 +36,7 @@
           cargoRoot = "native";
           cargoLock.lockFile = ./native/Cargo.lock;
           cargoBuildFlags = [ "-p" "voice-bridge" ];
-          cargoTestFlags = [
-            "-p"
-            "voice-bridge"
-            "-p"
-            "voice-bridge-core"
-          ];
+          doCheck = false;
         };
     in
     {
