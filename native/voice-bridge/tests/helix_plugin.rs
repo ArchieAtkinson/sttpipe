@@ -258,7 +258,10 @@ fn helix_replace_with_text_deletes_then_types() {
 fn marker_steps_order() {
     let dir = temp_dir("marker");
     let harness = Harness::new(&dir, 0, None);
-    harness.send(vec![OutputOp::Marker { number: 1 }]);
+    harness.send(vec![OutputOp::Command {
+        name: "type_marker".to_string(),
+        args: json!({"number": 1}),
+    }]);
     assert_eq!(
         argv(&harness.calls()),
         strs(&[
@@ -321,7 +324,10 @@ fn helix_on_ops_coalesces_text_only_batches() {
     for op in vec![
         append("a "),
         append("b"),
-        OutputOp::Marker { number: 1 },
+        OutputOp::Command {
+            name: "type_marker".to_string(),
+            args: json!({"number": 1}),
+        },
         append("c"),
         OutputOp::Replace {
             segment: 0,

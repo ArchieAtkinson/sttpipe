@@ -9,11 +9,11 @@ No cloud service, no LLM, no spoken command mode.
 - **Continuous capture.** A session starts `pw-record` (16 kHz mono f32le) and a worker process that keeps the model loaded. Tag changes, paragraph ends and markers do not stop the microphone or reload the model.
 - **Segments and barriers.** A tag change, `end-paragraph`, marker or session stop records a barrier at the current capture sample. Audio before it belongs to the old tag; audio after it belongs to the next segment. Capture continues while the old segment is finalised, so there is no gap.
 - **Live typing.** The worker streams append-only `committed` text and volatile `tentative` text. With `live_typing = true` (default), the daemon types only committed extensions; tentative text is never typed. At the barrier it types the remaining final suffix, closes the wrapper and adds the separator. With `live_typing = false`, text is typed only as each segment ends.
-- **Neutral core, Lua plugins.** The core owns capture, STT, segments, barriers, token timing, formatting, the output ledger and the socket server; it knows nothing about editors, `wtype`, hooks or cue tones. The bundled `helix`, `hooks` and `cues` plugins implement those adapters in Lua 5.4.
+- **Neutral core, Lua plugins.** The core owns capture, STT, segments, opaque tag names, barriers, token timing, plain whitespace handling, the output ledger and the socket server; it knows nothing about markdown wrappers, markers, editors, `wtype`, hooks or cue tones. The bundled `markdown`, `helix`, `hooks` and `cues` plugins implement those adapters in Lua 5.4. With `plugins = []` dictation is plain text.
 - **Typing in insert mode.** The `helix` plugin types text and markers directly via `wtype` and does not send `Esc`, `Esc`, `i` first. Leave Helix in insert mode at the caret where dictation should go. Markers type `[Mn] `, then use `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode.
 - **Typing worker.** Each consumer plugin has its own serial worker, so capture and STT callbacks never wait for typing. Queued plain-text deltas are coalesced into one `wtype` call while preserving order around markers and segment boundaries.
 - **Markers** are segment boundaries. The text spoken before the marker is finished and typed first, then `[M<n>] ` is typed and the spot is saved to Helix's jumplist; the marker is logged with that segment's text and tag. Recording continues under the same tag.
-- **Tags** are sticky. Default `prose`; use `comment` or `thought` for later speech. A paragraph can mix tags.
+- **Tags** are sticky opaque names. Default `prose`; `voice-bridge tag <name>` accepts any non-empty name. The bundled `markdown` plugin adds `comment` and `thought` wrappers; other tags are typed as plain text. A paragraph can mix tags.
 
 ### Output formats
 
@@ -94,7 +94,7 @@ binds {
     Mod+Alt+3 { spawn "/home/archie/empty/native/target/release/voice-bridge" "tag" "thought"; }
     Mod+Alt+V { spawn "/home/archie/empty/native/target/release/voice-bridge" "session-toggle"; }
     Mod+Alt+Return { spawn "/home/archie/empty/native/target/release/voice-bridge" "end-paragraph"; }
-    Mod+Alt+M { spawn "/home/archie/empty/native/target/release/voice-bridge" "marker"; }
+    Mod+Alt+M { spawn "/home/archie/empty/native/target/release/voice-bridge" "command" "marker"; }
 }
 ```
 
@@ -115,7 +115,7 @@ native/target/release/voice-bridge overlay
 spawn-at-startup "sh" "-c" "cd /home/archie/empty && native/target/release/voice-bridge serve --overlay"
 ```
 
-The overlay reads its keybinds from the Niri config (`$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl`, following top-level `include` files). It picks out `spawn` / `spawn-sh` binds that run `voice-bridge` with `session-toggle`, `tag`, `end-paragraph` or `marker`, and labels them `talk`, the tag name, `paragraph` and `marker`. If no matching binds are found, it falls back to the six binds above.
+The overlay reads its keybinds from the Niri config (`$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl`, following top-level `include` files). It picks out `spawn` / `spawn-sh` binds that run `voice-bridge` with `session-toggle`, `tag`, `end-paragraph`, `marker` or `command <name>`, and labels them `talk`, the tag name, `paragraph`, `marker` and the command name. If no matching binds are found, it falls back to the six binds above.
 
 To override what the overlay displays, set `overlay_binds` explicitly in `~/.config/voice-bridge/config.toml`; an explicit list, including an empty one, replaces the Niri lookup:
 
@@ -135,12 +135,13 @@ voice-bridge serve                 # add --overlay to launch the status panel al
 voice-bridge overlay               # standalone always-on-top status panel
 voice-bridge session-toggle        # start capture / stop, finish the last segment, go idle
 voice-bridge end-paragraph         # finish the segment with a blank line; continue in prose
-voice-bridge tag {prose,comment,thought}
-voice-bridge marker
+voice-bridge tag <name>            # any non-empty tag; default prose
+voice-bridge command <name> [key=value ...]
+voice-bridge marker                # alias for: voice-bridge command marker
 voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 ```
 
-All commands accept `--config PATH` before the subcommand. There is no `hook` or `install-hook` subcommand.
+Custom commands are defined by plugin `on_command` handlers; the bundled `markdown` plugin defines `marker`. Key bindings are manual Niri binds to `voice-bridge command <name>`. All commands accept `--config PATH` before the subcommand. There is no `hook` or `install-hook` subcommand.
 
 ## Configuration
 
@@ -166,7 +167,7 @@ All commands accept `--config PATH` before the subcommand. There is no `hook` or
 | `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` (buffered mode) |
 | `live_typing` | `true` |
 | `plugin_dir` | `$XDG_CONFIG_HOME/voice-bridge/plugins` |
-| `plugins` | `["helix", "hooks", "cues"]` (ordered list; `plugins = []` disables all) |
+| `plugins` | `["markdown", "helix", "hooks", "cues"]` (ordered list; `plugins = []` disables all) |
 | `hook_timeout_ms` | `2000` |
 | `hooks` | `{}` (table of event name to command list) |
 | `niri_config_path` | `$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl` |
@@ -176,14 +177,15 @@ The old `editor` key is ignored; `plugins` selects the active plugins, which is 
 
 ## Plugins and hooks
 
-Plugins are Lua 5.4 files loaded in the order listed by `plugins`. Each entry resolves as `<plugin_dir>/<name>.lua` if that file exists, otherwise as a bundled plugin embedded in the binary from `plugins/<name>.lua` (`helix`, `hooks`, `cues`). A missing or broken plugin is logged and skipped; a plugin implementing `validate(config)` runs it at startup and a raised error aborts startup. Ordinary Lua errors during callbacks log and disable only that plugin. Plugin instances are process-lifetime and keep their state across sessions.
+Plugins are Lua 5.4 files loaded in the order listed by `plugins`. Each entry resolves as `<plugin_dir>/<name>.lua` if that file exists, otherwise as a bundled plugin embedded in the binary from `plugins/<name>.lua` (`markdown`, `helix`, `hooks`, `cues`). A missing or broken plugin is logged and skipped; a plugin implementing `validate(config)` runs it at startup and a raised error aborts startup. Ordinary Lua errors during callbacks log and disable only that plugin. Plugin instances are process-lifetime and keep their state across sessions. A plugin with several roles is loaded once per role in separate Lua VMs.
 
-Each plugin is a Lua module returning a table with one or both roles:
+Each plugin is a Lua module returning a table with one or more roles:
 
+- **Formatter**: `format(tag, raw, final_)` returns the formatted segment prefix, or `nil` to fall through to the next formatter and finally core's plain formatter (trim leading/trailing whitespace). It is a pure function of the segment's raw text; `final_` is true at the segment boundary. The bundled `markdown` plugin formats `comment` (`<!-- body -->`, `--` -> `- -`) and `thought` (`*body*`, `*` escaped) and returns `nil` for everything else.
 - **Transformer**: `feed(token)` and `flush()` return `{ tokens = {...}, actions = {...} }`. Tokens have `text`, `segment`, `tag`, and optional `t0_sample`/`t1_sample`; returning a new table can rewrite, split, drop, hold, release or add tokens. `feed` runs per word token and `flush` at segment final (`live_typing = false` still runs transformers, only emission timing changes).
-- **Consumer**: `on_ops(ops)` receives an ordered batch of output ops; `on_event(event)` receives lifecycle/input events; `on_command(name, args)` receives session command ops; `on_job(job, result)` receives async `spawn` completions. `on_ops`, `on_event` and `on_job` may return an action list. Commands are broadcast to every consumer and the return value of `on_command` is ignored; each consumer reports unsupported command names itself. Each consumer has its own serial worker and pending queue, so a slow plugin blocks only itself.
+- **Consumer**: `on_ops(ops)` receives an ordered batch of output ops; `on_event(event)` receives lifecycle/input events; `on_command(name, args)` receives custom command ops; `on_job(job, result)` receives async `spawn` completions. `on_ops`, `on_event`, `on_job` and `on_command` may return an action list. Commands are broadcast to every consumer; each consumer reports unsupported command names itself. Each consumer has its own serial worker and pending queue, so a slow plugin blocks only itself.
 
-`on_ops` op tables are `{ op = "append", segment = n|nil, text = "..." }`, `{ op = "replace", segment = n, count = n, text = "..." }`, `{ op = "marker", number = n }` and `{ op = "command", name = "...", args = { ... } }`. `on_event` receives `{ event = "...", at_sample = n, at_ms = ..., state = "...", tag = "...", data = { ... }, timeline = { events = {...}, tokens = {...} } }`, with the same fields as the hook JSON payload below.
+`on_ops` op tables are `{ op = "append", segment = n|nil, text = "..." }`, `{ op = "replace", segment = n, count = n, text = "..." }` and `{ op = "command", name = "...", args = { ... } }`. `on_event` receives `{ event = "...", at_sample = n, at_ms = ..., state = "...", tag = "...", data = { ... }, timeline = { events = {...}, tokens = {...} } }`, with the same fields as the hook JSON payload below.
 
 The host module `require("voice_bridge")` provides read-only `config`, `json.encode` / `json.decode`, `log`, `paths.state_dir` / `paths.plugin_dir`, `sleep(seconds)`, `time()`, `command_argv(string)` (shell-style split plus `~` expansion), `run(argv, opts)` (blocking), `spawn(argv, opts)` (async, delivering `on_job` with `stdout`, `stderr`, `code`, `timed_out`, `error`) and `fail(message)` (fatal plugin failure: stop capture/STT, go idle, emit an error event, keep serving commands). `run`/`spawn` options are `stdin`, `timeout_ms` and `env`.
 
@@ -205,9 +207,9 @@ return {
 }
 ```
 
-The bundled `helix.lua` is a consumer: it turns `append` ops into `wtype` text/Return steps, `replace` ops into BackSpace deletion plus retyped text, marker ops into `[Mn] ` plus `Escape`, `Ctrl-s`, `i`, and answers the `jumplist` command. The other action vocabulary is shared by transformers, consumers and hooks: `append` (while recording, format through the open segment's tag formatter and type; while idle, insert raw unformatted text), `remove` (delete trailing typed output of the open segment), `replace` (remove then append), `trigger` (run a session command: `tag` with `args.name`; an unknown tag name is logged and ignored, `marker`, `end-paragraph`, `session-toggle`) and `command` (forwarded to consumers; `helix` handles `jumplist`). Plugin actions apply in order with pending typing. Editing is limited to trailing output of the open segment: closed segments, segment separators, closed tag wrappers and markers are edit barriers. Remove/replace that would cross them, or that is out of range or has no open segment, is logged and ignored; idle `append` is the exception and types immediately.
+The bundled `helix.lua` is a consumer: it turns `append` ops into `wtype` text/Return steps, `replace` ops into BackSpace deletion plus retyped text, and answers `jumplist` and `type_marker` (`[Mn] ` plus `Escape`, `Ctrl-s`, `i`). The bundled `markdown.lua` is a formatter and consumer: it formats `comment`/`thought` and implements the `marker` command (numbering, `markers.md` log, and a non-paragraph `boundary` whose `after` action asks Helix to type the marker). The other action vocabulary is shared by transformers, consumers and hooks: `append` (while recording, format through the open segment's tag formatter and type; while idle, insert raw unformatted text), `remove` (delete trailing typed output of the open segment), `replace` (remove then append), `trigger` (run a session command: `tag` with `args.name`; an empty tag name is logged and ignored, `end-paragraph`, `session-toggle`), `command` (forwarded to consumers; `helix` handles `jumplist` and `type_marker`) and `boundary` (`paragraph_end = bool`, optional `next_tag`, optional `after` action list applied after the segment closes; `marker` uses this to end the segment and insert the marker). Plugin actions apply in order with pending typing. Editing is limited to trailing output of the open segment: closed segments, segment separators, closed tag wrappers and boundaries are edit barriers. Remove/replace that would cross them, or that is out of range or has no open segment, is logged and ignored; idle `append` is the exception and types immediately.
 
-The bundled `cues.lua` consumes events and plays the cue tones with `player_cmd`; the bundled `hooks.lua` consumes events and runs hook commands. Hooks are one-shot subprocesses configured under `[hooks]`, with commands parsed by shell-style splitting and always run off the capture/STT threads. Events are `session_start`, `session_stop`, `segment_final`, `tag`, `marker`, `end_paragraph` and `session_toggle`; unknown event names are rejected at startup. For example:
+The bundled `cues.lua` consumes events and plays the cue tones with `player_cmd`; tag cues can be overridden with `tag_cues = { note = { freq = 600, duration_ms = 80 } }`. It plays the marker tone on a `command` event named `marker` (and still accepts a legacy `marker` event). The bundled `hooks.lua` consumes events and runs hook commands. Hooks are one-shot subprocesses configured under `[hooks]`, with commands parsed by shell-style splitting and always run off the capture/STT threads. Events are `session_start`, `session_stop`, `segment_final`, `tag`, `marker`, `command`, `end_paragraph` and `session_toggle`; unknown event names are rejected at startup. For example:
 
 ```toml
 [hooks]
@@ -236,13 +238,14 @@ Each hook receives one JSON object on stdin with `event`, `at_sample`, `at_ms` (
 }
 ```
 
-`data` carries `{"tag": ...}` for `session_start`/`session_stop`, `{"segment", "tag", "text", "marker", "next_tag"}` for `segment_final`, `{"name": ...}` for `tag`, `{"number": ...}` for `marker`, `{}` for `end_paragraph`, and `{"action": "start"|"stop"}` for `session_toggle`. The timeline lists events and tokens recorded so far, including the triggering event. A hook writes a JSON list of actions to stdout:
+`data` carries `{"tag": ...}` for `session_start`/`session_stop`, `{"segment", "tag", "text", "next_tag"}` for `segment_final`, `{"name": ...}` for `tag`, `{"name": ..., "args": {...}}` for `command`, `{}` for `end_paragraph`, and `{"action": "start"|"stop"}` for `session_toggle`. The timeline lists events and tokens recorded so far, including the triggering event. A hook writes a JSON list of actions to stdout:
 
 - `{"op": "append", "text": "..."}`
 - `{"op": "remove", "count": 2}`
 - `{"op": "replace", "count": 1, "text": "..."}`
-- `{"op": "trigger", "command": "tag", "args": {"name": "thought"}}` (also `marker`, `end-paragraph`, `session-toggle`)
+- `{"op": "trigger", "command": "tag", "args": {"name": "thought"}}` (also `end-paragraph`, `session-toggle`)
 - `{"op": "command", "name": "jumplist", "args": {}}`
+- `{"op": "boundary", "paragraph_end": false, "after": [{"op": "command", "name": "type_marker", "args": {"number": 1}}]}`
 
 For example:
 

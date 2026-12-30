@@ -1,7 +1,6 @@
 pub mod capture;
 pub mod daemon;
 pub mod formatting;
-pub mod markers;
 pub mod output;
 pub mod pipeline;
 pub mod server;

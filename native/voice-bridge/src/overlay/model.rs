@@ -4,7 +4,6 @@ use serde_json::Value;
 
 pub const METER_TIME_CONSTANT_S: f32 = 0.08;
 pub const METER_SNAP: f32 = 0.001;
-const TAGS: &[&str] = &["prose", "comment", "thought"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlaySnapshot {
@@ -79,7 +78,7 @@ pub fn snapshot_from_reply(reply: &Value) -> OverlaySnapshot {
     let (Some(state), Some(tag)) = (state, tag) else {
         return OverlaySnapshot::offline();
     };
-    if !matches!(state, "idle" | "recording") || !TAGS.contains(&tag) {
+    if !matches!(state, "idle" | "recording") || tag.is_empty() {
         return OverlaySnapshot::offline();
     }
     OverlaySnapshot {
@@ -204,6 +203,15 @@ mod tests {
         assert_eq!(view.headline, "IDLE · comment");
         assert_eq!(view.meter, 0.0);
         assert_eq!(view.style, "idle");
+
+        let custom = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "note",
+            "input_level": 0.0
+        }));
+        assert!(custom.connected);
+        assert_eq!(custom.tag, "note");
     }
 
     #[test]

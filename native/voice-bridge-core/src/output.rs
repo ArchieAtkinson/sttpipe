@@ -1,5 +1,6 @@
-use crate::formatting::{IncrementalFormatter, Tag};
+use crate::formatting::{Formatter, PlainFormatter, Tag};
 use std::fmt;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputError(pub String);
@@ -20,25 +21,25 @@ fn skip_chars(s: &str, n: usize) -> String {
     s.chars().skip(n).collect()
 }
 
+fn common_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
 pub struct SegmentOutput {
     tag: Tag,
-    formatter: IncrementalFormatter,
+    formatter: Arc<dyn Formatter>,
     raw: String,
-    raw_len_chars: usize,
     emitted: String,
-    origin: Vec<usize>,
     closed: bool,
 }
 
 impl SegmentOutput {
-    pub fn new(tag: Tag) -> Self {
+    pub fn new(tag: Tag, formatter: Arc<dyn Formatter>) -> Self {
         Self {
             tag,
-            formatter: IncrementalFormatter::new(tag),
+            formatter,
             raw: String::new(),
-            raw_len_chars: 0,
             emitted: String::new(),
-            origin: Vec::new(),
             closed: false,
         }
     }
@@ -52,53 +53,61 @@ impl SegmentOutput {
     }
 
     pub fn content(&self) -> bool {
-        self.formatter.content()
+        !self.raw.trim().is_empty()
     }
 
     pub fn closed(&self) -> bool {
         self.closed
     }
 
+    fn format_text(&self, raw: &str, final_: bool) -> String {
+        self.formatter
+            .format(self.tag.as_str(), raw, final_)
+            .unwrap_or_else(|| {
+                PlainFormatter
+                    .format(self.tag.as_str(), raw, final_)
+                    .unwrap_or_default()
+            })
+    }
+
+    fn format_raw(&self, final_: bool) -> String {
+        self.format_text(&self.raw, final_)
+    }
+
+    /// Diff a newly formatted string against the old emitted text. Returns the
+    /// number of chars to delete from the tail and the text to append.
+    fn apply_formatted(&mut self, formatted: String) -> (usize, String) {
+        let old_len = self.emitted.chars().count();
+        let common = common_prefix_chars(&self.emitted, &formatted);
+        let delete_count = old_len.saturating_sub(common);
+        let appended = skip_chars(&formatted, common);
+        self.emitted = formatted;
+        (delete_count, appended)
+    }
+
     pub fn feed(&mut self, raw_delta: &str) -> String {
         if self.closed {
             panic!("incremental formatter already finished");
         }
-        let mut out = String::new();
-        for ch in raw_delta.chars() {
-            let raw_index = self.raw_len_chars;
-            self.raw.push(ch);
-            self.raw_len_chars += 1;
-            let produced = self.formatter.feed(&ch.to_string());
-            let produced_chars = produced.chars().count();
-            self.origin
-                .extend(std::iter::repeat(raw_index).take(produced_chars));
-            self.emitted.push_str(&produced);
-            out.push_str(&produced);
-        }
-        out
+        self.raw.push_str(raw_delta);
+        let formatted = self.format_raw(false);
+        let (delete, appended) = self.apply_formatted(formatted);
+        debug_assert_eq!(delete, 0, "formatter is not prefix-stable");
+        appended
     }
 
     pub fn finish(&mut self) -> String {
-        let produced = self.formatter.finish();
         self.closed = true;
-        if !produced.is_empty() {
-            let last_index = if self.raw_len_chars == 0 {
-                0
-            } else {
-                self.raw_len_chars - 1
-            };
-            let produced_chars = produced.chars().count();
-            self.origin
-                .extend(std::iter::repeat(last_index).take(produced_chars));
-            self.emitted.push_str(&produced);
-        }
-        produced
+        let formatted = self.format_raw(true);
+        let (delete, appended) = self.apply_formatted(formatted);
+        debug_assert_eq!(delete, 0, "formatter is not prefix-stable");
+        appended
     }
 
     pub fn discard_pending_whitespace(&mut self) {
-        self.formatter.discard_pending_whitespace();
         self.raw = self.raw.trim_end().to_string();
-        self.raw_len_chars = self.raw.chars().count();
+        let formatted = self.format_raw(false);
+        self.apply_formatted(formatted);
     }
 
     pub fn remove(&mut self, count: usize) -> Result<(usize, String), OutputError> {
@@ -112,35 +121,23 @@ impl SegmentOutput {
         if count == 0 {
             return Ok((0, String::new()));
         }
-        let cut = emitted_len - count;
-        let keep_raw = if cut == 0 {
-            String::new()
-        } else {
-            take_chars(&self.raw, self.origin[cut])
-        };
-        let mut new_formatter = IncrementalFormatter::new(self.tag);
-        let mut new_emitted = String::new();
-        let mut new_origin = Vec::new();
-        for (raw_index, ch) in keep_raw.chars().enumerate() {
-            let produced = new_formatter.feed(&ch.to_string());
-            let produced_chars = produced.chars().count();
-            new_origin.extend(std::iter::repeat(raw_index).take(produced_chars));
-            new_emitted.push_str(&produced);
+        let target = take_chars(&self.emitted, emitted_len - count);
+        let raw_chars: Vec<char> = self.raw.chars().collect();
+        let mut chosen: Option<String> = None;
+        for k in (0..=raw_chars.len()).rev() {
+            let prefix: String = raw_chars[..k].iter().collect();
+            let formatted = self.format_text(&prefix, false);
+            if formatted == target {
+                chosen = Some(prefix);
+                break;
+            }
+            if chosen.is_none() && target.starts_with(&formatted) {
+                chosen = Some(prefix);
+            }
         }
-        let old_emitted = self.emitted.clone();
-        let common = old_emitted
-            .chars()
-            .zip(new_emitted.chars())
-            .take_while(|(old_char, new_char)| old_char == new_char)
-            .count();
-        let delete_count = old_emitted.chars().count() - common;
-        let retype = skip_chars(&new_emitted, common);
-        self.formatter = new_formatter;
-        self.raw = keep_raw.clone();
-        self.raw_len_chars = keep_raw.chars().count();
-        self.emitted = new_emitted;
-        self.origin = new_origin;
-        Ok((delete_count, retype))
+        self.raw = chosen.unwrap_or_default();
+        let formatted = self.format_raw(false);
+        Ok(self.apply_formatted(formatted))
     }
 
     pub fn replace(
@@ -160,15 +157,58 @@ impl SegmentOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formatting::Tag;
+    use crate::formatting::{Formatter, PlainFormatter, Tag};
 
-    fn common_prefix(a: &str, b: &str) -> usize {
-        a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+    struct TestMarkdown;
+    impl Formatter for TestMarkdown {
+        fn format(&self, tag: &str, raw: &str, final_: bool) -> Option<String> {
+            let body = raw.trim();
+            match tag {
+                "thought" => {
+                    if body.is_empty() {
+                        return Some(String::new());
+                    }
+                    let escaped = body.replace('*', "\\*");
+                    Some(if final_ {
+                        format!("*{escaped}*")
+                    } else {
+                        format!("*{escaped}")
+                    })
+                }
+                "comment" => {
+                    if body.is_empty() {
+                        return Some(String::new());
+                    }
+                    let mut body = body.to_string();
+                    if !final_ {
+                        let trailing_dashes = body.chars().rev().take_while(|c| *c == '-').count();
+                        if trailing_dashes % 2 == 1 {
+                            body.pop();
+                        }
+                    }
+                    let escaped = body.replace("--", "- -");
+                    Some(if final_ {
+                        format!("<!-- {escaped} -->")
+                    } else {
+                        format!("<!-- {escaped}")
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn seg(tag: &str) -> SegmentOutput {
+        SegmentOutput::new(Tag::new(tag), Arc::new(TestMarkdown))
+    }
+
+    fn plain() -> SegmentOutput {
+        SegmentOutput::new(Tag::prose(), Arc::new(PlainFormatter))
     }
 
     #[test]
     fn feed_finish_match_formatter() {
-        let mut out = SegmentOutput::new(Tag::Thought);
+        let mut out = seg("thought");
         let chunks = [out.feed("hel"), out.feed("lo "), out.finish()];
         assert_eq!(chunks.concat(), "*hello*");
         assert_eq!(out.emitted(), "*hello*");
@@ -177,26 +217,26 @@ mod tests {
 
     #[test]
     fn remove_retypes_only_needed_suffix() {
-        let mut out = SegmentOutput::new(Tag::Thought);
+        let mut out = seg("thought");
         assert_eq!(out.feed("hello"), "*hello");
         assert_eq!(out.remove(2).unwrap(), (2, String::new()));
         assert_eq!(out.emitted(), "*hel");
         assert_eq!(out.feed("p"), "p");
         assert_eq!(out.emitted(), "*help");
 
-        let mut out = SegmentOutput::new(Tag::Thought);
+        let mut out = seg("thought");
         out.feed("hello *x*");
         let old = out.emitted().to_string();
         let (delete, retype) = out.remove(2).unwrap();
         let new = out.emitted();
         let kept: String = old.chars().take(old.chars().count() - delete).collect();
         assert_eq!(format!("{}{}", kept, retype), new);
-        assert_eq!(delete, old.chars().count() - common_prefix(&old, new));
+        assert_eq!(delete, old.chars().count() - common_prefix_chars(&old, new));
     }
 
     #[test]
     fn remove_through_escaped_thought() {
-        let mut out = SegmentOutput::new(Tag::Thought);
+        let mut out = seg("thought");
         assert_eq!(out.feed("a*b"), "*a\\*b");
         assert_eq!(out.remove(1).unwrap(), (1, String::new()));
         assert_eq!(out.emitted(), "*a\\*");
@@ -205,7 +245,7 @@ mod tests {
 
     #[test]
     fn replace_trailing_text() {
-        let mut out = SegmentOutput::new(Tag::Prose);
+        let mut out = plain();
         out.feed("hello");
         assert_eq!(out.replace(2, "XY").unwrap(), (2, "XY".to_string()));
         assert_eq!(out.emitted(), "helXY");
@@ -213,7 +253,7 @@ mod tests {
 
     #[test]
     fn remove_entire_output() {
-        let mut out = SegmentOutput::new(Tag::Prose);
+        let mut out = plain();
         out.feed("hi");
         assert_eq!(out.remove(2).unwrap(), (2, String::new()));
         assert_eq!(out.emitted(), "");
@@ -222,7 +262,7 @@ mod tests {
 
     #[test]
     fn remove_out_of_range_and_closed() {
-        let mut out = SegmentOutput::new(Tag::Prose);
+        let mut out = plain();
         out.feed("hi");
         assert_eq!(
             out.remove(3).unwrap_err().to_string(),
@@ -241,25 +281,17 @@ mod tests {
 
     #[test]
     fn comment_double_dash_remove() {
-        let mut out = SegmentOutput::new(Tag::Comment);
+        let mut out = seg("comment");
         assert_eq!(out.feed("a--b"), "<!-- a- -b");
         assert_eq!(out.remove(1).unwrap(), (1, String::new()));
         assert_eq!(out.emitted(), "<!-- a- -");
-        let mut fresh = crate::formatting::IncrementalFormatter::new(Tag::Comment);
-        let raw = out.raw().to_string();
-        let mut fresh_out = String::new();
-        for ch in raw.chars() {
-            fresh_out.push_str(&fresh.feed(&ch.to_string()));
-        }
-        assert_eq!(fresh_out, out.emitted());
         assert_eq!(out.finish(), " -->");
         assert_eq!(out.emitted(), "<!-- a- - -->");
-        assert_eq!(fresh.finish(), " -->");
     }
 
     #[test]
     fn comment_double_dash_replace_and_finish() {
-        let mut out = SegmentOutput::new(Tag::Comment);
+        let mut out = seg("comment");
         assert_eq!(out.feed("a--b"), "<!-- a- -b");
         assert_eq!(out.replace(1, "c").unwrap(), (1, "c".to_string()));
         assert_eq!(out.emitted(), "<!-- a- -c");
@@ -269,7 +301,7 @@ mod tests {
 
     #[test]
     fn discard_pending_whitespace_trims_raw() {
-        let mut out = SegmentOutput::new(Tag::Prose);
+        let mut out = plain();
         assert_eq!(out.feed("Hello "), "Hello");
         out.discard_pending_whitespace();
         assert_eq!(out.raw(), "Hello");
@@ -277,7 +309,7 @@ mod tests {
 
     #[test]
     fn discard_pending_whitespace_trims_raw_for_later_remove() {
-        let mut out = SegmentOutput::new(Tag::Prose);
+        let mut out = plain();
         assert_eq!(out.feed("Hello "), "Hello");
         out.discard_pending_whitespace();
         assert_eq!(out.raw(), "Hello");
@@ -291,7 +323,7 @@ mod tests {
 
     #[test]
     fn discard_pending_whitespace_trims_raw_for_later_replace() {
-        let mut out = SegmentOutput::new(Tag::Prose);
+        let mut out = plain();
         assert_eq!(out.feed("Hello "), "Hello");
         out.discard_pending_whitespace();
         assert_eq!(out.feed(". "), ".");
@@ -304,14 +336,14 @@ mod tests {
 
     #[test]
     fn remove_and_replace_respect_unicode_origin() {
-        let mut out = SegmentOutput::new(Tag::Prose);
+        let mut out = plain();
         assert_eq!(out.feed("héllo🌍"), "héllo🌍");
         assert_eq!(out.remove(1).unwrap(), (1, String::new()));
         assert_eq!(out.emitted(), "héllo");
         assert_eq!(out.feed("✓"), "✓");
         assert_eq!(out.emitted(), "héllo✓");
 
-        let mut out = SegmentOutput::new(Tag::Prose);
+        let mut out = plain();
         out.feed("héllo");
         assert_eq!(out.replace(1, "🌍").unwrap(), (1, "🌍".to_string()));
         assert_eq!(out.emitted(), "héll🌍");

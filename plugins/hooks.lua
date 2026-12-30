@@ -8,6 +8,7 @@ local HOOK_EVENTS = {
   segment_final = true,
   tag = true,
   marker = true,
+  command = true,
   end_paragraph = true,
   session_toggle = true,
 }

@@ -11,6 +11,19 @@ local TONE_SPECS = {
   error = { 220, 220 },
 }
 
+local configured = config.tag_cues
+if type(configured) == "table" then
+  for name, spec in pairs(configured) do
+    if type(name) == "string" and type(spec) == "table" then
+      local freq = tonumber(spec.freq)
+      local duration = tonumber(spec.duration_ms)
+      if freq ~= nil and duration ~= nil then
+        TONE_SPECS[name] = { freq, duration }
+      end
+    end
+  end
+end
+
 local function read_player_cmd()
   local result = {}
   local raw = config.player_cmd
@@ -143,6 +156,11 @@ local function on_event(event)
     end
   elseif kind == "marker" then
     play("marker")
+  elseif kind == "command" then
+    local name = event.data and event.data.name
+    if name == "marker" then
+      play("marker")
+    end
   elseif kind == "error" then
     play("error")
   end

@@ -179,7 +179,7 @@ fn cues_writes_expected_wav_shape() {
     let harness = Harness::with_fake_player(&dir);
     let mut data = JsonMap::new();
     data.insert("name".to_string(), json!("thought"));
-    harness.send(event("tag", Tag::Prose, data.clone()));
+    harness.send(event("tag", Tag::prose(), data.clone()));
 
     let path = harness.cue_dir.join("thought.wav");
     let bytes = fs::read(&path).unwrap();
@@ -193,7 +193,7 @@ fn cues_writes_expected_wav_shape() {
 
     // Existing cue files are kept as-is.
     fs::write(&path, b"keep").unwrap();
-    harness.send(event("tag", Tag::Prose, data));
+    harness.send(event("tag", Tag::prose(), data));
     assert_eq!(fs::read(&path).unwrap(), b"keep");
     assert_eq!(harness.calls().len(), 2);
 }
@@ -205,14 +205,14 @@ fn cues_plays_on_tag_marker_session_start_error() {
 
     let mut start_data = JsonMap::new();
     start_data.insert("tag".to_string(), json!("thought"));
-    harness.send(event("session_start", Tag::Thought, start_data));
+    harness.send(event("session_start", Tag::new("thought"), start_data));
     let mut tag_data = JsonMap::new();
     tag_data.insert("name".to_string(), json!("comment"));
-    harness.send(event("tag", Tag::Prose, tag_data));
+    harness.send(event("tag", Tag::prose(), tag_data));
     let mut marker_data = JsonMap::new();
     marker_data.insert("number".to_string(), json!(1));
-    harness.send(event("marker", Tag::Prose, marker_data));
-    harness.send(event("error", Tag::Prose, JsonMap::new()));
+    harness.send(event("marker", Tag::prose(), marker_data));
+    harness.send(event("error", Tag::prose(), JsonMap::new()));
 
     let p = |name: &str| harness.cue_dir.join(name).to_string_lossy().into_owned();
     assert_eq!(
@@ -234,7 +234,7 @@ fn cues_plays_on_tag_marker_session_start_error() {
     // Unknown tag names are not played.
     let mut unknown = JsonMap::new();
     unknown.insert("name".to_string(), json!("nope"));
-    harness.send(event("tag", Tag::Prose, unknown));
+    harness.send(event("tag", Tag::prose(), unknown));
     assert_eq!(harness.calls().len(), 4);
     assert!(!harness.cue_dir.join("nope.wav").exists());
     assert!(harness.sink.fatals().is_empty());
@@ -250,13 +250,13 @@ fn cues_unknown_player_failure_swallowed() {
     );
     let mut prose = JsonMap::new();
     prose.insert("name".to_string(), json!("prose"));
-    harness.send(event("tag", Tag::Prose, prose));
+    harness.send(event("tag", Tag::prose(), prose));
     assert!(harness.cue_dir.join("prose.wav").is_file());
 
     // The plugin stays enabled: the next event still writes its cue and runs.
     let mut comment = JsonMap::new();
     comment.insert("name".to_string(), json!("comment"));
-    harness.send(event("tag", Tag::Prose, comment));
+    harness.send(event("tag", Tag::prose(), comment));
     assert!(harness.cue_dir.join("comment.wav").is_file());
     assert!(harness.sink.fatals().is_empty());
     assert!(!harness
@@ -271,19 +271,18 @@ fn cues_unknown_player_failure_swallowed() {
 fn cues_ignores_ops() {
     let dir = temp_dir("ops");
     let harness = Harness::with_fake_player(&dir);
-    harness
-        .dispatcher
-        .output(OutputOp::Marker { number: 1 });
+    harness.dispatcher.output(OutputOp::Append {
+        segment: Some(0),
+        text: "x".to_string(),
+    });
     assert!(harness.dispatcher.drain(Duration::from_secs(3)));
     assert!(harness.calls().is_empty());
     assert!(!harness.cue_dir.join("marker.wav").exists());
 
-    // A marker event still plays exactly one marker tone even when the marker
-    // op arrives alongside it.
+    // A marker event plays exactly one marker tone.
     let mut marker_data = JsonMap::new();
     marker_data.insert("number".to_string(), json!(1));
-    harness.dispatcher.output(OutputOp::Marker { number: 1 });
-    harness.send(event("marker", Tag::Prose, marker_data));
+    harness.send(event("marker", Tag::prose(), marker_data));
     assert_eq!(
         harness.calls(),
         vec![harness

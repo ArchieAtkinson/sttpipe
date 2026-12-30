@@ -1,18 +1,5 @@
 use crate::formatting::Tag;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-impl Serialize for Tag {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for Tag {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Tag::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown tag: {s}")))
-    }
-}
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SttToken {
@@ -142,7 +129,7 @@ impl TokenBuilder {
             result.push(Token {
                 text: piece,
                 segment: self.segment,
-                tag: self.tag,
+                tag: self.tag.clone(),
                 t0_sample: t0,
                 t1_sample: t1,
             });
@@ -173,7 +160,7 @@ mod tests {
 
     #[test]
     fn token_times_use_stt_rows() {
-        let mut builder = TokenBuilder::new(2, Tag::Thought, 16000);
+        let mut builder = TokenBuilder::new(2, Tag::new("thought"), 16000);
         let tokens = builder.feed(
             "Hello world",
             &[stt("Hello", Some(0), Some(400)), stt("world", Some(400), Some(800))],
@@ -184,12 +171,12 @@ mod tests {
             .map(|t| (t.text.as_str(), t.t0_sample, t.t1_sample))
             .collect();
         assert_eq!(got, vec![("Hello ", Some(16000), Some(22400)), ("world", Some(22400), Some(28800))]);
-        assert!(tokens.iter().all(|t| t.segment == 2 && t.tag == Tag::Thought));
+        assert!(tokens.iter().all(|t| t.segment == 2 && t.tag == Tag::new("thought")));
     }
 
     #[test]
     fn token_times_fall_back_to_audio_bounds() {
-        let mut builder = TokenBuilder::new(0, Tag::Prose, 8000);
+        let mut builder = TokenBuilder::new(0, Tag::prose(), 8000);
         let tokens = builder.feed("Hello", &[stt("Hello", None, None)], 16000);
         let got: Vec<(Option<i64>, Option<i64>)> =
             tokens.iter().map(|t| (t.t0_sample, t.t1_sample)).collect();
@@ -198,7 +185,7 @@ mod tests {
 
     #[test]
     fn token_times_fall_back_when_rows_do_not_match_text() {
-        let mut builder = TokenBuilder::new(0, Tag::Prose, 0);
+        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
         let tokens = builder.feed("Hello", &[stt("unrelated", Some(0), Some(100))], 3200);
         let got: Vec<(Option<i64>, Option<i64>)> =
             tokens.iter().map(|t| (t.t0_sample, t.t1_sample)).collect();
@@ -207,7 +194,7 @@ mod tests {
 
     #[test]
     fn token_times_align_across_cumulative_snapshot_feeds() {
-        let mut builder = TokenBuilder::new(0, Tag::Prose, 0);
+        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
         let snapshot = [stt("Hello ", Some(0), Some(200)), stt("world", Some(200), Some(400))];
         let first = builder.feed("Hello ", &snapshot, 8000);
         let second = builder.feed("world", &snapshot, 16000);
@@ -225,7 +212,7 @@ mod tests {
 
     #[test]
     fn repeated_words_match_successive_rows() {
-        let mut builder = TokenBuilder::new(0, Tag::Prose, 0);
+        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
         let tokens = builder.feed(
             "go go",
             &[stt("go ", Some(0), Some(100)), stt("go", Some(100), Some(200))],
@@ -243,7 +230,7 @@ mod tests {
 
     #[test]
     fn tentative_rows_do_not_shift_committed_times() {
-        let mut builder = TokenBuilder::new(0, Tag::Prose, 0);
+        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
         let tokens = builder.feed(
             "Hello",
             &[stt("Hello", Some(0), Some(100)), stt(" there", Some(100), Some(200))],
@@ -258,7 +245,7 @@ mod tests {
 
     #[test]
     fn repeated_committed_word_uses_first_snapshot_row() {
-        let mut builder = TokenBuilder::new(0, Tag::Prose, 0);
+        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
         let tokens = builder.feed(
             "go",
             &[stt("go", Some(0), Some(100)), stt(" go", Some(100), Some(200))],
@@ -273,7 +260,7 @@ mod tests {
 
     #[test]
     fn missing_token_rows_fall_back_to_audio_bounds() {
-        let mut builder = TokenBuilder::new(0, Tag::Prose, 0);
+        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
         let tokens = builder.feed("Hello", &[], 3200);
         let got: Vec<(Option<i64>, Option<i64>)> =
             tokens.iter().map(|t| (t.t0_sample, t.t1_sample)).collect();

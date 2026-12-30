@@ -1,4 +1,4 @@
-use crate::stream::{Action, TransformResult, Transformer};
+use crate::stream::{Action, Transformer};
 use crate::tokens::Token;
 use std::sync::Arc;
 
@@ -124,7 +124,7 @@ mod tests {
         Token {
             text: text.to_string(),
             segment: 0,
-            tag: Tag::Prose,
+            tag: Tag::prose(),
             t0_sample: Some(0),
             t1_sample: Some(100),
         }

@@ -98,26 +98,7 @@ impl WorkerQueue {
                     _ => break,
                 },
             };
-            let mut hit_marker = false;
-            let mut rest = Vec::new();
-            for op in batch {
-                if hit_marker {
-                    rest.push(op);
-                    continue;
-                }
-                let is_marker = matches!(op, OutputOp::Marker { .. });
-                ops.push(op);
-                if is_marker {
-                    hit_marker = true;
-                }
-            }
-            if !rest.is_empty() {
-                state.deque.push_front(Message::Ops(rest));
-                break;
-            }
-            if hit_marker {
-                break;
-            }
+            ops.extend(batch);
         }
         ops
     }
@@ -327,9 +308,12 @@ impl WorkerCtx {
                 let lua_args = json_to_lua(&self.lua, &args).map_err(|e| e.to_string())?;
                 self.budget.reset();
                 // false/nil is ignored; the consumer owns any unsupported log.
-                let _ = callback
+                let value = callback
                     .call::<Value>((name, lua_args))
                     .map_err(|e| e.to_string())?;
+                if matches!(value, Value::Table(_)) {
+                    self.apply_returned_actions(value);
+                }
                 Ok(())
             }
             Message::JobDone { job, result } => {
@@ -385,10 +369,6 @@ fn op_to_lua(lua: &Lua, op: &OutputOp) -> mlua::Result<Table> {
             table.set("segment", *segment as i64)?;
             table.set("count", *count as i64)?;
             table.set("text", text.as_str())?;
-        }
-        OutputOp::Marker { number } => {
-            table.set("op", "marker")?;
-            table.set("number", i64::from(*number))?;
         }
         OutputOp::Command { name, args } => {
             table.set("op", "command")?;
@@ -643,7 +623,7 @@ mod tests {
             "block",
             0,
             "recording",
-            Tag::Prose,
+            Tag::prose(),
             JsonMap::new(),
             json!({}),
         ));
@@ -657,7 +637,10 @@ mod tests {
             segment: Some(0),
             text: "b".to_string(),
         });
-        dispatcher.output(OutputOp::Marker { number: 1 });
+        dispatcher.output(OutputOp::Command {
+            name: "marker".to_string(),
+            args: json!({}),
+        });
         dispatcher.output(OutputOp::Append {
             segment: Some(0),
             text: "c".to_string(),
@@ -673,10 +656,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 batches,
-                vec![
-                    &"batch:a,b,m1:3".to_string(),
-                    &"batch:c:1".to_string(),
-                ]
+                vec![&"batch:a,b:2".to_string(), &"batch:c:1".to_string()]
             );
         }
         dispatcher.close();
@@ -730,7 +710,7 @@ mod tests {
             "block",
             0,
             "recording",
-            Tag::Prose,
+            Tag::prose(),
             JsonMap::new(),
             json!({}),
         ));
@@ -746,7 +726,7 @@ mod tests {
             "tag",
             160,
             "recording",
-            Tag::Prose,
+            Tag::prose(),
             data,
             json!({"events": [], "tokens": []}),
         ));
@@ -1216,7 +1196,7 @@ mod tests {
             "marker",
             0,
             "recording",
-            Tag::Prose,
+            Tag::prose(),
             data,
             json!({"tokens": [{"text": "x", "t0_ms": null}]}),
         ));
