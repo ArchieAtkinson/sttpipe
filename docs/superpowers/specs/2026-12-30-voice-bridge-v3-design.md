@@ -15,7 +15,7 @@ pw-record (16 kHz mono f32le) -> capture frames with sample positions
         -> Daemon (segment boundaries, typed prefix, wrapper state)
         -> stt worker (transcribe.cpp, cache-aware or buffered streaming)
         -> committed/tentative updates, final segment text
-        -> wtype (insert preparation, formatted text, markers)
+        -> wtype (formatted text, markers)
 ```
 
 - **Worker:** `native/stt-worker`, a Rust binary linking transcribe-cpp 0.6.0. NDJSON on stdin/stdout. Commands: `begin(segment,left_ms,chunk_ms,right_ms)`, `audio(segment,base64 f32le)`, `end(segment)`, `shutdown`. Events: `ready`, `update(segment,committed,tentative)`, `final(segment,text)`, `error`. The worker serialises streams: one segment is begun, fed, finalised, then the next begins. It runs outside the daemon so native crashes do not take down the socket server.
@@ -53,7 +53,7 @@ At `final`, if the final text starts with the already-fed raw prefix, the remain
 - comment → `<!-- body -->` with `--` → `- -`
 - body is stripped; inline segments add one space, paragraph-ending segments add `\n\n`; empty body adds nothing.
 
-Markers persist in `$XDG_STATE_HOME/voice-bridge/markers.md`, numbering from the highest existing `[Mn]`; entry format `- [M<n>] YYYY-MM-DD HH:MM:SS [<tag>] — <one-line text or (no utterance)>`. Marker steps are insert preparation, `[Mn] `, `Esc`, `Ctrl-s`, `i`. Insert preparation runs before the first typed text of a segment (and before every marker); later committed deltas in that segment are text-only steps with `Return` for newlines. An async typing worker keeps wtype off the capture/STT callback threads and coalesces queued text-only deltas while preserving order around markers and boundaries.
+Markers persist in `$XDG_STATE_HOME/voice-bridge/markers.md`, numbering from the highest existing `[Mn]`; entry format `- [M<n>] YYYY-MM-DD HH:MM:SS [<tag>] — <one-line text or (no utterance)>`. Marker steps are `[Mn] `, `Esc`, `Ctrl-s`, `i`. Text is typed directly without insert preparation; committed deltas in a segment are text-only steps with `Return` for newlines. An async typing worker keeps wtype off the capture/STT callback threads and coalesces queued text-only deltas while preserving order around markers and boundaries.
 
 ## Config and keys
 
@@ -69,4 +69,4 @@ Editing/repairing already-typed text, a marker picker UI, word-level revision in
 
 ## Testing
 
-Unit fakes cover formatter equivalence over every split, committed-only typing, final suffix reconciliation, prefix-revision policy, sample-accurate barriers with buffered audio, queued boundaries, empty segments, markers, errors and worker start failure. The STT client is tested against a fake NDJSON worker. Real-Helix PTY fixtures pin insert preparation, typed newlines and markers. Host smoke must cover the native worker/model, real `pw-record`, boundaries and `live_typing` stability.
+Unit fakes cover formatter equivalence over every split, committed-only typing, final suffix reconciliation, prefix-revision policy, sample-accurate barriers with buffered audio, queued boundaries, empty segments, markers, errors and worker start failure. The STT client is tested against a fake NDJSON worker. Real-Helix PTY fixtures pin typed newlines and markers. Host smoke must cover the native worker/model, real `pw-record`, boundaries and `live_typing` stability.

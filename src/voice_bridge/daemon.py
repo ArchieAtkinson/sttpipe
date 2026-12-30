@@ -24,9 +24,6 @@ LEVEL_RELEASE = 0.15
 # Stop rather than hold more than ~30 s of audio while waiting for segment finals.
 MAX_UNSENT_FRAMES = 375
 
-# Esc from insert mode returns to the same caret; in normal/select mode Esc is a
-# no-op there and i enters insert at the caret (or before the selection).
-INSERT_PREPARE = [Key("Escape"), Key("Escape"), Text("i")]
 MARKER_TAIL = [Key("Escape"), Key("s", ("ctrl",)), Text("i")]
 
 
@@ -35,7 +32,7 @@ def _stderr_log(message: str) -> None:
 
 
 def text_steps(text: str) -> list[Step]:
-    """Steps that type text, using Return for newlines (no insert preparation)."""
+    """Steps that type text, using Return for newlines."""
     steps: list[Step] = []
     parts = text.split("\n")
     for index, part in enumerate(parts):
@@ -47,8 +44,8 @@ def text_steps(text: str) -> list[Step]:
 
 
 def type_steps(text: str) -> list[Step]:
-    """Steps that enter insert mode and type text, using Return for newlines."""
-    return [*INSERT_PREPARE, *text_steps(text)]
+    """Steps that type text, using Return for newlines."""
+    return text_steps(text)
 
 
 def frame_level(samples: bytes) -> float:
@@ -67,7 +64,7 @@ def frame_level(samples: bytes) -> float:
 
 
 def marker_steps(number: int) -> list[Step]:
-    return [*INSERT_PREPARE, Text(f"[M{number}] "), *MARKER_TAIL]
+    return [Text(f"[M{number}] "), *MARKER_TAIL]
 
 
 @dataclass
