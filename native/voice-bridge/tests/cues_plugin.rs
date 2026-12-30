@@ -1,0 +1,296 @@
+#[path = "../src/plugin/mod.rs"]
+mod plugin;
+
+use plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use plugin::host::LogFn;
+use plugin::loader::load_plugin;
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use voice_bridge_core::formatting::Tag;
+use voice_bridge_core::stream::{Action, CoreSink, Event, OutputOp};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "voice-bridge-cues-{}-{}-{}",
+        std::process::id(),
+        tag,
+        n
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn capture_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let captured = logs.clone();
+    let log: LogFn = Arc::new(move |line: &str| {
+        captured.lock().unwrap().push(line.to_string());
+    });
+    (log, logs)
+}
+
+fn write_player(dir: &Path) -> (PathBuf, PathBuf) {
+    let script = dir.join("fake-player.sh");
+    let log = dir.join("player.log");
+    let body = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n",
+        log.display()
+    );
+    fs::write(&script, body).unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    (script, log)
+}
+
+fn player_calls(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    fatals: Mutex<Vec<String>>,
+}
+
+impl RecordingSink {
+    fn fatals(&self) -> Vec<String> {
+        self.fatals.lock().unwrap().clone()
+    }
+}
+
+impl ActionSink for RecordingSink {
+    fn apply(&self, _actions: Vec<Action>) {}
+
+    fn fatal(&self, message: String) {
+        self.fatals.lock().unwrap().push(message);
+    }
+}
+
+struct Harness {
+    dispatcher: Dispatcher,
+    sink: Arc<RecordingSink>,
+    logs: Arc<Mutex<Vec<String>>>,
+    cue_dir: PathBuf,
+    player_log: PathBuf,
+}
+
+impl Harness {
+    fn new(dir: &Path, player_cmd: Vec<String>) -> Self {
+        let cue_dir = dir.join("cues");
+        let (log, logs) = capture_logs();
+        let config = json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": ["cues"],
+            "player_cmd": player_cmd,
+            "cue_dir": cue_dir.to_string_lossy(),
+        });
+        let plugin = load_plugin(&config, "cues", log.clone()).unwrap();
+        assert!(plugin.roles.consumer, "cues plugin must be a consumer");
+        assert!(
+            matches!(plugin.table.get::<mlua::Value>("on_ops").unwrap(), mlua::Value::Nil),
+            "cues plugin must not handle ops"
+        );
+        let consumer = LuaConsumer::from_plugin(plugin);
+        let sink = Arc::new(RecordingSink::default());
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+        Self {
+            dispatcher,
+            sink,
+            logs,
+            cue_dir,
+            player_log: dir.join("player.log"),
+        }
+    }
+
+    fn with_fake_player(dir: &Path) -> Self {
+        let (script, _) = write_player(dir);
+        Self::new(dir, vec![script.to_string_lossy().into_owned()])
+    }
+
+    fn send(&self, event: Event) {
+        self.dispatcher.event(event);
+        assert!(self.dispatcher.drain(Duration::from_secs(5)));
+    }
+
+    fn calls(&self) -> Vec<String> {
+        player_calls(&self.player_log)
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.dispatcher.close();
+    }
+}
+
+fn event(name: &str, tag: Tag, data: JsonMap<String, JsonValue>) -> Event {
+    Event::lifecycle(name, 0, "recording", tag, data, json!({}))
+}
+
+fn parse_wav(bytes: &[u8]) -> (u16, u16, u32, u16, u16, usize, i32) {
+    assert!(bytes.len() >= 44, "wav too short: {}", bytes.len());
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[12..16], b"fmt ");
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    assert_eq!(riff_size, bytes.len() - 8);
+    let fmt_size = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    assert_eq!(fmt_size, 16);
+    let format = u16::from_le_bytes(bytes[20..22].try_into().unwrap());
+    let channels = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
+    let sample_rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    let byte_rate = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+    let block_align = u16::from_le_bytes(bytes[32..34].try_into().unwrap());
+    let bits = u16::from_le_bytes(bytes[34..36].try_into().unwrap());
+    assert_eq!(&bytes[36..40], b"data");
+    let data_size = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    assert_eq!(data_size, bytes.len() - 44);
+    assert_eq!(format, 1);
+    assert_eq!(channels, 1);
+    assert_eq!(sample_rate, 44100);
+    assert_eq!(byte_rate, 88200);
+    assert_eq!(block_align, 2);
+    assert_eq!(bits, 16);
+    let frames = data_size / 2;
+    let mut max_abs = 0i32;
+    for chunk in bytes[44..].chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+        max_abs = max_abs.max(sample.abs());
+    }
+    (format, channels, sample_rate, bits, block_align, frames, max_abs)
+}
+
+#[test]
+fn cues_writes_expected_wav_shape() {
+    let dir = temp_dir("wav");
+    let harness = Harness::with_fake_player(&dir);
+    let mut data = JsonMap::new();
+    data.insert("name".to_string(), json!("thought"));
+    harness.send(event("tag", Tag::Prose, data.clone()));
+
+    let path = harness.cue_dir.join("thought.wav");
+    let bytes = fs::read(&path).unwrap();
+    let (_, _, _, _, _, frames, max_abs) = parse_wav(&bytes);
+    assert_eq!(frames, 44100 * 120 / 1000);
+    assert!(max_abs > 6000 && max_abs <= 6553, "max_abs={max_abs}");
+    assert_eq!(
+        harness.calls(),
+        vec![path.to_string_lossy().into_owned()]
+    );
+
+    // Existing cue files are kept as-is.
+    fs::write(&path, b"keep").unwrap();
+    harness.send(event("tag", Tag::Prose, data));
+    assert_eq!(fs::read(&path).unwrap(), b"keep");
+    assert_eq!(harness.calls().len(), 2);
+}
+
+#[test]
+fn cues_plays_on_tag_marker_session_start_error() {
+    let dir = temp_dir("events");
+    let harness = Harness::with_fake_player(&dir);
+
+    let mut start_data = JsonMap::new();
+    start_data.insert("tag".to_string(), json!("thought"));
+    harness.send(event("session_start", Tag::Thought, start_data));
+    let mut tag_data = JsonMap::new();
+    tag_data.insert("name".to_string(), json!("comment"));
+    harness.send(event("tag", Tag::Prose, tag_data));
+    let mut marker_data = JsonMap::new();
+    marker_data.insert("number".to_string(), json!(1));
+    harness.send(event("marker", Tag::Prose, marker_data));
+    harness.send(event("error", Tag::Prose, JsonMap::new()));
+
+    let p = |name: &str| harness.cue_dir.join(name).to_string_lossy().into_owned();
+    assert_eq!(
+        harness.calls(),
+        vec![
+            p("thought.wav"),
+            p("comment.wav"),
+            p("marker.wav"),
+            p("error.wav"),
+        ]
+    );
+    for name in ["thought.wav", "comment.wav", "marker.wav", "error.wav"] {
+        assert!(harness.cue_dir.join(name).is_file(), "missing {name}");
+    }
+    let marker_bytes = fs::read(harness.cue_dir.join("marker.wav")).unwrap();
+    let (_, _, _, _, _, marker_frames, _) = parse_wav(&marker_bytes);
+    assert_eq!(marker_frames, 44100 * 60 / 1000);
+
+    // Unknown tag names are not played.
+    let mut unknown = JsonMap::new();
+    unknown.insert("name".to_string(), json!("nope"));
+    harness.send(event("tag", Tag::Prose, unknown));
+    assert_eq!(harness.calls().len(), 4);
+    assert!(!harness.cue_dir.join("nope.wav").exists());
+    assert!(harness.sink.fatals().is_empty());
+    assert!(harness.logs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cues_unknown_player_failure_swallowed() {
+    let dir = temp_dir("unknown-player");
+    let harness = Harness::new(
+        &dir,
+        vec!["/definitely/missing/voice-bridge-player".to_string()],
+    );
+    let mut prose = JsonMap::new();
+    prose.insert("name".to_string(), json!("prose"));
+    harness.send(event("tag", Tag::Prose, prose));
+    assert!(harness.cue_dir.join("prose.wav").is_file());
+
+    // The plugin stays enabled: the next event still writes its cue and runs.
+    let mut comment = JsonMap::new();
+    comment.insert("name".to_string(), json!("comment"));
+    harness.send(event("tag", Tag::Prose, comment));
+    assert!(harness.cue_dir.join("comment.wav").is_file());
+    assert!(harness.sink.fatals().is_empty());
+    assert!(!harness
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("disabled")));
+}
+
+#[test]
+fn cues_ignores_ops() {
+    let dir = temp_dir("ops");
+    let harness = Harness::with_fake_player(&dir);
+    harness
+        .dispatcher
+        .output(OutputOp::Marker { number: 1 });
+    assert!(harness.dispatcher.drain(Duration::from_secs(3)));
+    assert!(harness.calls().is_empty());
+    assert!(!harness.cue_dir.join("marker.wav").exists());
+
+    // A marker event still plays exactly one marker tone even when the marker
+    // op arrives alongside it.
+    let mut marker_data = JsonMap::new();
+    marker_data.insert("number".to_string(), json!(1));
+    harness.dispatcher.output(OutputOp::Marker { number: 1 });
+    harness.send(event("marker", Tag::Prose, marker_data));
+    assert_eq!(
+        harness.calls(),
+        vec![harness
+            .cue_dir
+            .join("marker.wav")
+            .to_string_lossy()
+            .into_owned()]
+    );
+    assert!(harness.cue_dir.join("marker.wav").is_file());
+}

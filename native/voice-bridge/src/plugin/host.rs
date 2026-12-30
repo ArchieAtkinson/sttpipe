@@ -349,7 +349,7 @@ fn build_module(
         lua.create_function(|lua, text: String| -> mlua::Result<Value> {
             let value: JsonValue = serde_json::from_str(&text)
                 .map_err(|e| mlua::Error::RuntimeError(format!("json.decode: {e}")))?;
-            lua.to_value(&value)
+            json_to_lua(lua, &value)
                 .map_err(|e| mlua::Error::RuntimeError(format!("json.decode: {e}")))
         })?,
     )?;
@@ -495,6 +495,45 @@ fn make_readonly(lua: &Lua, value: &Value) -> mlua::Result<Value> {
             Ok(Value::Table(proxy))
         }
         other => Ok(other.clone()),
+    }
+}
+
+/// Converts JSON to Lua, tagging each decoded table's metatable with
+/// `__vb_json_type = "array" | "object"` so plugins can tell `[]` from `{}`.
+fn json_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Value> {
+    let mark = |table: Table, kind: &str| -> mlua::Result<Value> {
+        let metatable = lua.create_table()?;
+        metatable.set("__vb_json_type", kind)?;
+        table.set_metatable(Some(metatable));
+        Ok(Value::Table(table))
+    };
+    match value {
+        JsonValue::Null => Ok(Value::Nil),
+        JsonValue::Bool(value) => Ok(Value::Boolean(*value)),
+        JsonValue::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                Ok(Value::Integer(value))
+            } else if let Some(value) = number.as_u64() {
+                Ok(Value::Integer(value as i64))
+            } else {
+                Ok(Value::Number(number.as_f64().unwrap_or(0.0)))
+            }
+        }
+        JsonValue::String(text) => Ok(Value::String(lua.create_string(text)?)),
+        JsonValue::Array(items) => {
+            let table = lua.create_table()?;
+            for (index, item) in items.iter().enumerate() {
+                table.raw_set(index + 1, json_to_lua(lua, item)?)?;
+            }
+            mark(table, "array")
+        }
+        JsonValue::Object(map) => {
+            let table = lua.create_table()?;
+            for (key, item) in map {
+                table.raw_set(key.as_str(), json_to_lua(lua, item)?)?;
+            }
+            mark(table, "object")
+        }
     }
 }
 
@@ -775,6 +814,28 @@ mod tests {
             captured.lock().unwrap().push(line.to_string());
         });
         (log, logs)
+    }
+
+    #[test]
+    fn json_decode_distinguishes_arrays_and_objects() {
+        let dir = temp_dir("json-types");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        let types: (String, String, usize, String) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                local function kind(v) return getmetatable(v).__vb_json_type end
+                local empty = vb.json.decode("[]")
+                local obj = vb.json.decode("{}")
+                local mixed = vb.json.decode('[{"op":"command","args":{}}]')
+                return kind(empty), kind(obj), #empty, kind(mixed[1].args)
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(types, ("array".into(), "object".into(), 0, "object".into()));
     }
 
     #[test]

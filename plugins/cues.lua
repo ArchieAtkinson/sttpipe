@@ -1,1 +1,153 @@
-return {}
+local vb = require("voice_bridge")
+
+local config = vb.config
+
+local SAMPLE_RATE = 44100
+local TONE_SPECS = {
+  prose = { 660, 90 },
+  comment = { 520, 90 },
+  thought = { 440, 120 },
+  marker = { 880, 60 },
+  error = { 220, 220 },
+}
+
+local function read_player_cmd()
+  local result = {}
+  local raw = config.player_cmd
+  if type(raw) == "table" then
+    local index = 1
+    while true do
+      local item = raw[index]
+      if item == nil then
+        break
+      end
+      result[#result + 1] = tostring(item)
+      index = index + 1
+    end
+  end
+  if #result == 0 then
+    result[1] = "pw-play"
+  end
+  return result
+end
+
+local player_cmd = read_player_cmd()
+local cue_dir = config.cue_dir
+if type(cue_dir) ~= "string" or cue_dir == "" then
+  cue_dir = vb.paths.state_dir .. "/cues"
+end
+
+local function u16(value)
+  return string.char(value & 0xFF, (value >> 8) & 0xFF)
+end
+
+local function u32(value)
+  return string.char(
+    value & 0xFF,
+    (value >> 8) & 0xFF,
+    (value >> 16) & 0xFF,
+    (value >> 24) & 0xFF
+  )
+end
+
+local function wav_bytes(freq_hz, duration_ms)
+  local frames = SAMPLE_RATE * duration_ms // 1000
+  local amplitude = math.floor(0.2 * 32767)
+  local step = 2.0 * math.pi * freq_hz / SAMPLE_RATE
+  local samples = {}
+  for i = 0, frames - 1 do
+    local raw = amplitude * math.sin(step * i)
+    local sample
+    if raw >= 0 then
+      sample = math.floor(raw)
+    else
+      sample = math.ceil(raw)
+    end
+    if sample < 0 then
+      sample = sample + 65536
+    end
+    samples[#samples + 1] = string.char(sample & 0xFF, (sample >> 8) & 0xFF)
+  end
+  local pcm = table.concat(samples)
+  local data_size = #pcm
+  local header = "RIFF"
+    .. u32(36 + data_size)
+    .. "WAVE"
+    .. "fmt "
+    .. u32(16)
+    .. u16(1)
+    .. u16(1)
+    .. u32(SAMPLE_RATE)
+    .. u32(SAMPLE_RATE * 2)
+    .. u16(2)
+    .. u16(16)
+    .. "data"
+    .. u32(data_size)
+  return header .. pcm
+end
+
+local function file_exists(path)
+  local file = io.open(path, "rb")
+  if file ~= nil then
+    file:close()
+    return true
+  end
+  return false
+end
+
+local function write_file(path, content)
+  local file = io.open(path, "wb")
+  if file == nil then
+    pcall(vb.run, { "mkdir", "-p", cue_dir })
+    file = io.open(path, "wb")
+  end
+  if file == nil then
+    return false
+  end
+  local ok = file:write(content)
+  file:close()
+  return ok ~= nil
+end
+
+local function play(cue)
+  local spec = TONE_SPECS[cue]
+  if spec == nil then
+    return
+  end
+  local path = cue_dir .. "/" .. cue .. ".wav"
+  if not file_exists(path) then
+    write_file(path, wav_bytes(spec[1], spec[2]))
+  end
+  local argv = {}
+  for _, arg in ipairs(player_cmd) do
+    argv[#argv + 1] = arg
+  end
+  argv[#argv + 1] = path
+  pcall(vb.spawn, argv, {})
+end
+
+local function on_event(event)
+  local kind = event.event
+  if kind == "session_start" then
+    local tag = event.tag
+    if tag == nil and event.data ~= nil then
+      tag = event.data.tag
+    end
+    if tag == "prose" or tag == "comment" or tag == "thought" then
+      play(tag)
+    end
+  elseif kind == "tag" then
+    local name = event.data and event.data.name
+    if type(name) == "string" and TONE_SPECS[name] ~= nil then
+      play(name)
+    end
+  elseif kind == "marker" then
+    play("marker")
+  elseif kind == "error" then
+    play("error")
+  end
+end
+
+return {
+  on_event = on_event,
+}
