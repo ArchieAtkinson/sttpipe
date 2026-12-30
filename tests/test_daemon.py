@@ -638,3 +638,84 @@ def test_append_action_while_idle_types_text(make):
     daemon, _, _, injector, _, _ = make()
     daemon._apply_action(Action(kind="append", text="hello"))
     assert injector.text == "hello"
+
+
+def test_final_append_action_applies_before_finish_and_separator(make):
+    class Plugin:
+        def feed(self, token):
+            return TextResult([token], [Action(kind="append", text="!")])
+        def flush(self):
+            return TextResult()
+
+    daemon, capture, stt, injector, _, _ = make(live_typing=False, plugins=[Plugin()])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hi")
+    daemon.session_toggle()
+    stt.final("Hi")
+    assert injector.text == "Hi!\n\n"
+
+
+def test_final_result_tokens_are_emitted_before_its_actions(make):
+    class Plugin:
+        def feed(self, token):
+            word = token.text.strip()
+            action = Action(kind="append", text="1" if word == "one" else "2")
+            return TextResult([Token(word, token.segment, token.tag)], [action])
+        def flush(self):
+            return TextResult()
+
+    daemon, capture, stt, injector, _, _ = make(live_typing=False, plugins=[Plugin()])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("one two")
+    daemon.session_toggle()
+    stt.final("one two")
+    assert injector.text == "one1two2\n\n"
+
+
+def test_unknown_action_trigger_and_unsupported_command_are_logged(make):
+    daemon, _, _, injector, _, _ = make()
+    logs = []
+    daemon._log = logs.append
+    daemon._apply_action(Action(kind="bogus"))
+    daemon._apply_action(Action(kind="trigger", command="nope"))
+    daemon._apply_action(Action(kind="command", command="nope"))
+    assert len(logs) == 3
+    assert daemon.status()["state"] == "idle"
+    assert injector.sent == []
+
+
+def test_actions_on_idle_or_closed_segment_are_logged_and_ignored(make):
+    daemon, capture, _, injector, _, _ = make()
+    logs = []
+    daemon._log = logs.append
+    daemon._apply_action(Action(kind="remove", count=1))
+    daemon._apply_action(Action(kind="replace", count=1, text="x"))
+    assert daemon.status()["state"] == "idle"
+    assert injector.sent == []
+    start(daemon, capture)
+    daemon._segment.output.finish()
+    daemon._apply_action(Action(kind="append", text="x"))
+    daemon._apply_action(Action(kind="remove", count=1))
+    assert injector.sent == []
+    assert daemon.status()["state"] == "recording"
+    assert sum("ignored" in message for message in logs) == 4
+
+
+def test_plugin_replace_beyond_open_segment_is_ignored(make):
+    plugin = _echo_then(Action(kind="replace", count=99, text="x"))
+    daemon, capture, stt, injector, cues, _ = make(plugins=[plugin])
+    logs = []
+    daemon._log = logs.append
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hi")
+    assert daemon.status()["state"] == "recording"
+    assert "error" not in cues.played
+    assert injector.text == "Hi"
+    assert all(
+        not s or not isinstance(s[0], Key) or s[0].name != "BackSpace"
+        for s in injector.sent
+    )
+    assert logs

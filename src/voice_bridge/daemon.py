@@ -119,23 +119,12 @@ class Daemon:
         if formatted:
             self._type_for_segment(segment, formatted)
 
-    def _feed_pipeline(
-        self, tokens: list[Token], actions_sink: list[Action]
-    ) -> list[Token]:
-        emitted: list[Token] = []
-        for token in tokens:
-            out, actions = self.pipeline.feed(token)
-            emitted.extend(out)
-            actions_sink.extend(actions)
-        return emitted
-
-    def _process_tokens(self, segment: Segment, tokens: list[Token], actions_sink: list[Action]) -> None:
+    def _process_tokens(self, segment: Segment, tokens: list[Token]) -> None:
         for token in tokens:
             out, actions = self.pipeline.feed(token)
             for emitted in out:
                 self._emit_token_text(segment, emitted.text)
             self._apply_actions(actions)
-            actions_sink.extend(actions)
 
     def _apply_actions(self, actions: Sequence[Action]) -> None:
         with self._lock:
@@ -157,11 +146,13 @@ class Daemon:
                         if action.text:
                             self.editor.insert(action.text, prepare=True)
                     else:
-                        segment = self._open_segment("append")
-                        if segment is not None:
-                            formatted = segment.output.feed(action.text)
-                            if formatted:
-                                self._type_for_segment(segment, formatted)
+                        segment = self._segment
+                        if segment is None or segment.output.closed:
+                            self._log("plugin append action ignored: no open segment")
+                            return
+                        formatted = segment.output.feed(action.text)
+                        if formatted:
+                            self._type_for_segment(segment, formatted)
                 elif action.kind in ("remove", "replace"):
                     segment = self._open_segment(action.kind)
                     if segment is None:
@@ -410,14 +401,13 @@ class Daemon:
                     derived = segment.token_builder.feed(
                         delta, tokens, self._segment_sent_until
                     )
-                    actions: list[Action] = []
-                    self._process_tokens(segment, derived, actions)
+                    self._process_tokens(segment, derived)
             except Exception as exc:
                 self._fail(exc)
 
     def _complete_segment(
         self, segment: Segment, final_text: str, final_tokens: list[SttToken]
-    ) -> tuple[str, list[Action]]:
+    ) -> str:
         delta = ""
         stable = segment.raw_fed.strip()
         if not segment.raw_fed:
@@ -437,20 +427,31 @@ class Daemon:
             except Exception:
                 pass
         derived = segment.token_builder.feed(delta, final_tokens, self._segment_sent_until)
-        actions: list[Action] = []
-        emitted = self._feed_pipeline(derived, actions)
+        pending_parts: list[str] = []
+
+        def flush_parts() -> None:
+            if pending_parts:
+                self._type_for_segment(segment, "".join(pending_parts))
+                pending_parts.clear()
+
+        def process_result(tokens: list[Token], actions: list[Action]) -> None:
+            for token in tokens:
+                formatted = segment.output.feed(token.text)
+                if formatted:
+                    pending_parts.append(formatted)
+            if actions:
+                flush_parts()
+                self._apply_actions(actions)
+
+        for token in derived:
+            out, actions = self.pipeline.feed(token)
+            process_result(out, actions)
         flushed, flush_actions = self.pipeline.flush()
-        actions.extend(flush_actions)
-        emitted.extend(flushed)
-        parts: list[str] = []
-        for token in emitted:
-            formatted = segment.output.feed(token.text)
-            if formatted:
-                parts.append(formatted)
+        process_result(flushed, flush_actions)
         closing = segment.output.finish()
         if closing:
-            parts.append(closing)
-        return "".join(parts), actions
+            pending_parts.append(closing)
+        return "".join(pending_parts)
 
     def _on_final(self, segment_id: int, text: str, tokens: list[SttToken]) -> None:
         with self._lock:
@@ -464,11 +465,10 @@ class Daemon:
                     self._log(f"segment {segment_id} finalized without a boundary")
                     return
 
-                output, actions = self._complete_segment(segment, text, tokens)
+                output = self._complete_segment(segment, text, tokens)
                 if segment.output.content:
                     output += "\n\n" if boundary.paragraph_end else " "
                 self._type_for_segment(segment, output)
-                self._apply_actions(actions)
                 if boundary.marker is not None:
                     self._write_marker(boundary.marker, segment.tag, text)
                 self._segment = None
