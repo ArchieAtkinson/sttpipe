@@ -1,12 +1,17 @@
+import json
 import os
 import shutil
+import subprocess
 import time
+from pathlib import Path
 
 import pexpect
 import pytest
 
-from voice_bridge.helix import marker_steps, text_steps, type_steps
-from voice_bridge.wtype import Key, Text
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("VOICE_BRIDGE_BIN", "native/target/release/voice-bridge"))
+if not BIN.is_absolute():
+    BIN = ROOT / BIN
 
 HELIX = shutil.which("hx")
 
@@ -14,8 +19,6 @@ pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(HELIX is None, reason="hx is not on PATH"),
 ]
-
-MARKER_TAIL = [Key("Escape"), Key("s", ("ctrl",)), Text("i")]
 
 
 def _drain(child):
@@ -28,33 +31,145 @@ def _drain(child):
             return
 
 
-def _send(child, step):
-    if isinstance(step, str):
-        child.send(step)
+def _send_argv(child, args):
+    """Replay one recorded wtype argv call into the Helix PTY."""
+    if args and args[0] == "--":
+        child.send(args[1])
         time.sleep(0.5)
         _drain(child)
         return
-    if isinstance(step, Key):
-        if step.name == "Escape":
-            child.send("\x1b")
-        elif step.name == "Return":
-            child.send("\r")
-        elif step.name == "BackSpace":
-            child.send("\x7f")
-        elif step.mods == ("ctrl",) and len(step.name) == 1:
-            child.send(chr(ord(step.name.lower()) - ord("a") + 1))
-        else:
-            raise AssertionError(f"unsupported key: {step!r}")
+    if "-k" not in args:
+        raise AssertionError(f"unsupported wtype argv: {args!r}")
+    index = args.index("-k")
+    name = args[index + 1]
+    mods = []
+    for i, arg in enumerate(args):
+        if arg == "-M" and i + 1 < len(args):
+            mods.append(args[i + 1])
+    if name == "Escape":
+        child.send("\x1b")
+    elif name == "Return":
+        child.send("\r")
+    elif name == "BackSpace":
+        child.send("\x7f")
+    elif tuple(mods) == ("ctrl",) and len(name) == 1:
+        child.send(chr(ord(name.lower()) - ord("a") + 1))
     else:
-        child.send(step.text)
-    time.sleep(0.35 if isinstance(step, Key) and step.name == "Escape" else 0.1)
+        raise AssertionError(f"unsupported key: {args!r}")
+    time.sleep(0.35 if name == "Escape" else 0.1)
     _drain(child)
 
 
-def run_helix(tmp_path, initial, pre="", steps=(), post="", read_path=None):
+def _lua_literal(value):
+    if isinstance(value, dict):
+        items = ", ".join(f"{key} = {_lua_literal(item)}" for key, item in value.items())
+        return "{" + items + "}"
+    if isinstance(value, list):
+        return "{" + ", ".join(_lua_literal(item) for item in value) + "}"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _write_driver(plugin_dir: Path, ops):
+    helix_src = (ROOT / "plugins" / "helix.lua").read_text(encoding="utf-8")
+    driver = f"""
+local helix_src = [==[
+{helix_src}
+]==]
+local helix = assert(load(helix_src))()
+return {{
+  validate = function()
+    helix.on_ops({_lua_literal(ops)})
+  end,
+}}
+"""
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "driver.lua").write_text(driver, encoding="utf-8")
+
+
+def _wait_socket(socket_path: Path, proc, timeout=10.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if socket_path.exists():
+            return
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(
+                f"voice-bridge exited early ({proc.returncode}): {err.decode(errors='replace')}{out.decode(errors='replace')}"
+            )
+        time.sleep(0.02)
+    raise AssertionError("voice-bridge did not bind its socket")
+
+
+def _read_calls(log_path: Path):
+    if not log_path.exists():
+        return []
+    calls = []
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        if not line:
+            continue
+        calls.append([part for part in line.split("\x1f") if part])
+    return calls
+
+
+def _run_binary(tmp_path: Path, ops):
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    wtype = bindir / "wtype"
+    wtype_log = tmp_path / "wtype.log"
+    wtype.write_text(
+        "#!/bin/sh\n"
+        f"log='{wtype_log}'\n"
+        "sep=$(printf '\\037')\n"
+        "{\n"
+        "  for arg in \"$@\"; do printf '%s%s' \"$sep\" \"$arg\"; done\n"
+        "  printf '\\n'\n"
+        "} >> \"$log\"\n",
+        encoding="utf-8",
+    )
+    wtype.chmod(0o755)
+    plugin_dir = tmp_path / "plugins"
+    _write_driver(plugin_dir, ops)
+    socket_path = tmp_path / "run" / "voice-bridge.sock"
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'plugin_dir = "{plugin_dir}"\n'
+        'plugins = ["driver"]\n'
+        f'wtype_bin = "{wtype}"\n'
+        "key_delay_ms = 0\n"
+        f'socket_path = "{socket_path}"\n',
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": str(tmp_path / "home"),
+            "XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+            "XDG_DATA_HOME": str(tmp_path / "data"),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+            "XDG_STATE_HOME": str(tmp_path / "state"),
+            "XDG_RUNTIME_DIR": str(tmp_path / "run"),
+        }
+    )
+    proc = subprocess.Popen(
+        [str(BIN), "--config", str(config), "serve"],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_socket(socket_path, proc)
+        return _read_calls(wtype_log), proc
+    except Exception:
+        proc.terminate()
+        proc.wait(timeout=5)
+        raise
+
+
+def run_helix(tmp_path, initial, pre="", ops=(), post="", read_path=None):
     doc = tmp_path / "doc.md"
     doc.write_text(initial, encoding="utf-8")
-    for name in ("home", "xdg", "data", "cache", "state"):
+    for name in ("home", "xdg", "data", "cache", "state", "run"):
         (tmp_path / name).mkdir(exist_ok=True)
     env = os.environ.copy()
     env.update(
@@ -68,6 +183,7 @@ def run_helix(tmp_path, initial, pre="", steps=(), post="", read_path=None):
         }
     )
     child = pexpect.spawn(HELIX, ["doc.md"], cwd=tmp_path, env=env, encoding="utf-8", dimensions=(40, 120), timeout=15)
+    proc = None
     try:
         child.expect("doc.md")
         time.sleep(0.4)
@@ -76,8 +192,9 @@ def run_helix(tmp_path, initial, pre="", steps=(), post="", read_path=None):
             child.send(pre)
             time.sleep(0.3)
             _drain(child)
-        for step in steps:
-            _send(child, step)
+        calls, proc = _run_binary(tmp_path, list(ops))
+        for argv in calls:
+            _send_argv(child, argv)
         if post:
             child.send(post)
             time.sleep(0.3)
@@ -88,45 +205,71 @@ def run_helix(tmp_path, initial, pre="", steps=(), post="", read_path=None):
         child.send(":wq\r")
         child.expect(pexpect.EOF)
     finally:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         child.close(force=True)
     return (read_path or doc).read_text(encoding="utf-8")
 
 
 def _two_chunks():
-    return [*type_steps("ABC"), *type_steps("DEF")]
+    return [
+        {"op": "append", "segment": 0, "text": "ABC"},
+        {"op": "append", "segment": 0, "text": "DEF"},
+    ]
 
 
 def test_typed_chunks_append_in_insert_mode(tmp_path):
-    assert run_helix(tmp_path, "Hello\n", pre="A", steps=_two_chunks()) == "HelloABCDEF\n"
+    assert run_helix(tmp_path, "Hello\n", pre="A", ops=_two_chunks()) == "HelloABCDEF\n"
 
 
 def test_typed_chunks_append_mid_line_in_insert_mode(tmp_path):
-    assert run_helix(tmp_path, "HelloWorld\n", pre="lli", steps=_two_chunks()) == "HeABCDEFlloWorld\n"
+    assert run_helix(tmp_path, "HelloWorld\n", pre="lli", ops=_two_chunks()) == "HeABCDEFlloWorld\n"
 
 
 def test_marker_in_insert_mode(tmp_path):
-    assert run_helix(tmp_path, "Hello\n", pre="A", steps=marker_steps(1), post="Z") == "Hello[M1] Z\n"
+    steps = [{"op": "marker", "number": 1}]
+    assert run_helix(tmp_path, "Hello\n", pre="A", ops=steps, post="Z") == "Hello[M1] Z\n"
 
 
 def test_marker_mid_line_in_insert_mode(tmp_path):
-    assert run_helix(tmp_path, "HelloWorld\n", pre="lli", steps=marker_steps(1), post="Z") == "He[M1] ZlloWorld\n"
+    steps = [{"op": "marker", "number": 1}]
+    assert run_helix(tmp_path, "HelloWorld\n", pre="lli", ops=steps, post="Z") == "He[M1] ZlloWorld\n"
 
 
 def test_typed_paragraphs_use_return_steps_in_insert_mode(tmp_path):
-    steps = [*type_steps("One.\n\nTwo.\n\n")]
-    assert run_helix(tmp_path, "Hello\n", pre="i", steps=steps) == "One.\n\nTwo.\n\nHello\n"
+    steps = [{"op": "append", "segment": 0, "text": "One.\n\nTwo.\n\n"}]
+    assert run_helix(tmp_path, "Hello\n", pre="i", ops=steps) == "One.\n\nTwo.\n\nHello\n"
 
 
 def test_streamed_chunks_and_marker_keep_order(tmp_path):
-    steps = [*type_steps("Hello"), *type_steps(" world."), *type_steps(" "), *marker_steps(1), *type_steps("Next")]
-    assert run_helix(tmp_path, "Z\n", pre="i", steps=steps) == "Hello world. [M1] NextZ\n"
+    steps = [
+        {"op": "append", "segment": 0, "text": "Hello"},
+        {"op": "append", "segment": 0, "text": " world."},
+        {"op": "append", "segment": 0, "text": " "},
+        {"op": "marker", "number": 1},
+        {"op": "append", "segment": 0, "text": "Next"},
+    ]
+    assert run_helix(tmp_path, "Z\n", pre="i", ops=steps) == "Hello world. [M1] NextZ\n"
 
 
 def test_backspace_deletes_typed_character(tmp_path):
-    steps = [*type_steps("ab"), Key("BackSpace"), *text_steps("c")]
-    assert run_helix(tmp_path, "Hello\n", pre="i", steps=steps) == "acHello\n"
+    steps = [
+        {"op": "append", "segment": 0, "text": "ab"},
+        {"op": "replace", "segment": 0, "count": 1, "text": ""},
+        {"op": "append", "segment": 0, "text": "c"},
+    ]
+    assert run_helix(tmp_path, "Hello\n", pre="i", ops=steps) == "acHello\n"
 
 
 def test_backspace_deletes_multibyte_character(tmp_path):
-    steps = [*type_steps("aé"), Key("BackSpace"), *text_steps("c")]
-    assert run_helix(tmp_path, "Hello\n", pre="i", steps=steps) == "acHello\n"
+    steps = [
+        {"op": "append", "segment": 0, "text": "aé"},
+        {"op": "replace", "segment": 0, "count": 1, "text": ""},
+        {"op": "append", "segment": 0, "text": "c"},
+    ]
+    assert run_helix(tmp_path, "Hello\n", pre="i", ops=steps) == "acHello\n"

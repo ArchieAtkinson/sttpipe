@@ -15,31 +15,64 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      mkVoiceBridge =
+        pkgs:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "voice-bridge";
+          version = "0.1.0";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              (pkgs.lib.fileset.difference ./native (
+                pkgs.lib.fileset.unions [
+                  (pkgs.lib.fileset.maybeMissing ./native/target)
+                  (pkgs.lib.fileset.maybeMissing ./native/stt-worker/target)
+                  (pkgs.lib.fileset.maybeMissing ./native/voice-bridge-core/.viz)
+                ]
+              ))
+              ./plugins
+            ];
+          };
+          cargoRoot = "native";
+          cargoLock.lockFile = ./native/Cargo.lock;
+          cargoBuildFlags = [ "-p" "voice-bridge" ];
+          cargoTestFlags = [
+            "-p"
+            "voice-bridge"
+            "-p"
+            "voice-bridge-core"
+          ];
+        };
     in
     {
+      packages = forAllSystems (
+        pkgs:
+        let
+          voice-bridge = mkVoiceBridge pkgs;
+        in
+        {
+          inherit voice-bridge;
+          default = voice-bridge;
+        }
+      );
+
       devShells = forAllSystems (
         pkgs:
         let
-          # Build and runtime inputs for the optional GTK4 layer-shell overlay.
-          overlayRuntime = pkgs.lib.optionals pkgs.stdenv.isLinux [
-            pkgs.gtk4
-            pkgs.gtk4-layer-shell
-            pkgs.gobject-introspection
-            pkgs.cairo
-            pkgs.glib
-            pkgs.pango
-            pkgs.gdk-pixbuf
-            pkgs.graphene
-            pkgs.harfbuzz
-            pkgs.at-spi2-core
+          # Wayland client headers for the SCTK layer-shell overlay (Task 12).
+          # Linux-only; keep the shell evaluable on darwin.
+          waylandLibs = pkgs.lib.optionals pkgs.stdenv.isLinux [
+            pkgs.wayland
+            pkgs.wayland-protocols
+            pkgs.libxkbcommon
           ];
-          # Wayland and audio tooling is Linux-only; keep the shell evaluable on darwin.
+          # Runtime tools; Linux-only.
           linuxTools = pkgs.lib.optionals pkgs.stdenv.isLinux [
-            pkgs.wtype # key injection for Helix macros
+            pkgs.wtype # key injection for Helix via helix.lua
             pkgs.pipewire # pw-play, pw-cat, pw-record
-          ]
-          ++ overlayRuntime;
-          # Build inputs for native/stt-worker, which links transcribe.cpp.
+          ];
+          # Build inputs for the Rust workspace, including stt-worker's
+          # transcribe.cpp and Vulkan features.
           nativeTools = [
             pkgs.rustc
             pkgs.cargo
@@ -56,39 +89,32 @@
             pkgs.shaderc # glslc for ggml's Vulkan shaders
             pkgs.glslang # glslangValidator checked by FindVulkan
           ];
-          # Handy only exists in newer nixpkgs; the pinned 25.05 does not have it.
-          handy = pkgs.lib.optional (pkgs.stdenv.isLinux && pkgs ? handy) pkgs.handy;
         in
         {
           default = pkgs.mkShell (
             {
               packages = [
-                pkgs.uv
-                pkgs.python314
                 pkgs.git
                 pkgs.helix # macro fixture tests drive a real helix in a PTY
               ]
               ++ linuxTools
-              ++ nativeTools
-              ++ handy;
+              ++ nativeTools;
+              buildInputs = waylandLibs;
 
               LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
 
               shellHook = ''
                 echo "voice-bridge dev shell"
-                echo "  python $(python --version 2>&1) | uv $(uv --version 2>&1)"
                 echo "  helix  $(helix --version 2>&1 | head -n 1)"
                 echo "  rust   $(rustc --version 2>&1) | cargo $(cargo --version 2>&1)"
                 if command -v wtype >/dev/null 2>&1; then
                   echo "  wtype  $(command -v wtype)"
                 fi
-                echo "  overlay: run 'uv sync --extra overlay' to install the GTK4 bindings"
+                echo "  build  cargo build --release -p voice-bridge --manifest-path native/Cargo.toml"
               '';
             }
             // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
-              # PyGObject loads these at runtime, outside buildInputs' setup hooks.
-              GI_TYPELIB_PATH = pkgs.lib.makeSearchPath "lib/girepository-1.0" overlayRuntime;
-              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath overlayRuntime;
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath waylandLibs;
             }
           );
         }

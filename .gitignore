@@ -5,4 +5,5 @@ result
 result-*
 .direnv/
 native/stt-worker/target/
+native/target/
 .worktree/
