@@ -8,6 +8,7 @@ local TONE_SPECS = {
   comment = { 520, 90 },
   thought = { 440, 120 },
   marker = { 880, 60 },
+  paragraph = { 740, 100 },
   error = { 220, 220 },
 }
 
@@ -156,16 +157,21 @@ local function on_event(event)
     end
   elseif kind == "marker" then
     play("marker")
-  elseif kind == "command" then
-    local name = event.data and event.data.name
-    if name == "marker" then
-      play("marker")
-    end
+  elseif kind == "end_paragraph" then
+    play("paragraph")
   elseif kind == "error" then
     play("error")
   end
 end
 
+local function on_command(name, _args)
+  if name == "marker" then
+    play("marker")
+  end
+  return false
+end
+
 return {
   on_event = on_event,
+  on_command = on_command,
 }

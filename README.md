@@ -2,7 +2,7 @@
 
 A local streaming voice layer for tagged dictation into Helix, shipped as a single Rust binary with Lua plugins. During a voice-bridge session the daemon captures the microphone, runs **Nemotron Speech Streaming English 0.6B** through transcribe.cpp, types committed text as you speak, and inserts **prose**, **thought**, **comment** and numbered markers. Nemotron is cache-aware, so every chunk processes only new audio instead of re-encoding a long left window. Parakeet Unified remains available as a buffered mode.
 
-No cloud service, no LLM, no spoken command mode.
+No cloud service, no LLM, and no spoken command mode by default. The optional bundled `commands` plugin adds deterministic spoken commands such as "zulu marker" and "zulu paragraph" (see [Spoken commands](#spoken-commands)).
 
 ## How it works
 
@@ -98,7 +98,7 @@ binds {
 }
 ```
 
-Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, error 220. The current tag's tone also plays when a session starts.
+Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, paragraph 740, error 220. The current tag's tone also plays when a session starts.
 
 ## Floating overlay
 
@@ -170,6 +170,7 @@ Custom commands are defined by plugin `on_command` handlers; the bundled `markdo
 | `plugins` | `["markdown", "helix", "hooks", "cues"]` (ordered list; `plugins = []` disables all) |
 | `hook_timeout_ms` | `2000` |
 | `hooks` | `{}` (table of event name to command list) |
+| `commands` | `{}` (optional spoken-command `guard` and `phrases` overrides; defaults in `commands.lua`) |
 | `niri_config_path` | `$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl` |
 | `overlay_binds` | unset: read matching binds from Niri; explicit `{ keys, label }` tables override |
 
@@ -177,7 +178,7 @@ The old `editor` key is ignored; `plugins` selects the active plugins, which is 
 
 ## Plugins and hooks
 
-Plugins are Lua 5.4 files loaded in the order listed by `plugins`. Each entry resolves as `<plugin_dir>/<name>.lua` if that file exists, otherwise as a bundled plugin embedded in the binary from `plugins/<name>.lua` (`markdown`, `helix`, `hooks`, `cues`). A missing or broken plugin is logged and skipped; a plugin implementing `validate(config)` runs it at startup and a raised error aborts startup. Ordinary Lua errors during callbacks log and disable only that plugin. Plugin instances are process-lifetime and keep their state across sessions. A plugin with several roles is loaded once per role in separate Lua VMs.
+Plugins are Lua 5.4 files loaded in the order listed by `plugins`. Each entry resolves as `<plugin_dir>/<name>.lua` if that file exists, otherwise as a bundled plugin embedded in the binary from `plugins/<name>.lua` (`markdown`, `helix`, `hooks`, `cues`, `commands`). A missing or broken plugin is logged and skipped; a plugin implementing `validate(config)` runs it at startup and a raised error aborts startup. Ordinary Lua errors during callbacks log and disable only that plugin. Plugin instances are process-lifetime and keep their state across sessions. A plugin with several roles is loaded once per role in separate Lua VMs.
 
 Each plugin is a Lua module returning a table with one or more roles:
 
@@ -189,7 +190,7 @@ Each plugin is a Lua module returning a table with one or more roles:
 
 The host module `require("voice_bridge")` provides read-only `config`, `json.encode` / `json.decode`, `log`, `paths.state_dir` / `paths.plugin_dir`, `sleep(seconds)`, `time()`, `command_argv(string)` (shell-style split plus `~` expansion), `run(argv, opts)` (blocking), `spawn(argv, opts)` (async, delivering `on_job` with `stdout`, `stderr`, `code`, `timed_out`, `error`) and `fail(message)` (fatal plugin failure: stop capture/STT, go idle, emit an error event, keep serving commands). `run`/`spawn` options are `stdin`, `timeout_ms` and `env`.
 
-Example transformer in `~/.config/voice-bridge/plugins/upper.lua` (with `plugins = ["helix", "hooks", "cues", "upper"]`):
+Example transformer in `~/.config/voice-bridge/plugins/upper.lua` (with `plugins = ["markdown", "helix", "hooks", "cues", "upper"]`):
 
 ```lua
 return {
@@ -209,7 +210,7 @@ return {
 
 The bundled `helix.lua` is a consumer: it turns `append` ops into `wtype` text/Return steps, `replace` ops into BackSpace deletion plus retyped text, and answers `jumplist` and `type_marker` (`[Mn] ` plus `Escape`, `Ctrl-s`, `i`). The bundled `markdown.lua` is a formatter and consumer: it formats `comment`/`thought` and implements the `marker` command (numbering, `markers.md` log, and a non-paragraph `boundary` whose `after` action asks Helix to type the marker). The other action vocabulary is shared by transformers, consumers and hooks: `append` (while recording, format through the open segment's tag formatter and type; while idle, insert raw unformatted text), `remove` (delete trailing typed output of the open segment), `replace` (remove then append), `trigger` (run a session command: `tag` with `args.name`; an empty tag name is logged and ignored, `end-paragraph`, `session-toggle`), `command` (forwarded to consumers; `helix` handles `jumplist` and `type_marker`) and `boundary` (`paragraph_end = bool`, optional `next_tag`, optional `after` action list applied after the segment closes; `marker` uses this to end the segment and insert the marker). Plugin actions apply in order with pending typing. Editing is limited to trailing output of the open segment: closed segments, segment separators, closed tag wrappers and boundaries are edit barriers. Remove/replace that would cross them, or that is out of range or has no open segment, is logged and ignored; idle `append` is the exception and types immediately.
 
-The bundled `cues.lua` consumes events and plays the cue tones with `player_cmd`; tag cues can be overridden with `tag_cues = { note = { freq = 600, duration_ms = 80 } }`. It plays the marker tone on a `command` event named `marker` (and still accepts a legacy `marker` event). The bundled `hooks.lua` consumes events and runs hook commands. Hooks are one-shot subprocesses configured under `[hooks]`, with commands parsed by shell-style splitting and always run off the capture/STT threads. Events are `session_start`, `session_stop`, `segment_final`, `tag`, `marker`, `command`, `end_paragraph` and `session_toggle`; unknown event names are rejected at startup. For example:
+The bundled `cues.lua` consumes events and plays the cue tones with `player_cmd`; tag cues can be overridden with `tag_cues = { note = { freq = 600, duration_ms = 80 } }`. It plays the marker tone on a `command` message named `marker` (and still accepts a legacy `marker` event), and plays the paragraph tone on `end_paragraph`. The bundled `hooks.lua` consumes events and runs hook commands. Hooks are one-shot subprocesses configured under `[hooks]`, with commands parsed by shell-style splitting and always run off the capture/STT threads. Events are `session_start`, `session_stop`, `segment_final`, `tag`, `marker`, `command`, `end_paragraph` and `session_toggle`; unknown event names are rejected at startup. For example:
 
 ```toml
 [hooks]
@@ -257,6 +258,44 @@ Each hook command runs in its own background process. Hook actions are applied a
 
 Audio plugins (denoise, VAD) are deferred to v2.
 
+## Spoken commands
+
+The bundled `commands` plugin is an opt-in transformer that recognises deterministic spoken commands in committed STT text. It holds the guard word until the next word arrives, drops the command tokens from typed output, and returns an existing action. Enable it with:
+
+```toml
+plugins = ["commands", "markdown", "helix", "hooks", "cues"]
+```
+
+Keep `commands` before any transformer that rewrites words.
+
+Default vocabulary (case and surrounding punctuation ignored):
+
+| Spoken tokens | Action |
+|---|---|
+| `zulu marker` | runs the `marker` custom command; `markdown` allocates `[Mn]`, logs it and Helix types it |
+| `zulu paragraph` | `end-paragraph` (blank line, back to prose) |
+| `zulu prose` / `zulu comment` / `zulu thought` | `tag <name>` |
+
+The guard word may appear anywhere; only `guard + phrase` is consumed. Ordinary sentences pass through unchanged ("Put a new paragraph over there."). The guard is held until the next token; on a phrase mismatch all held tokens are released in order. `flush` (segment end) releases held tokens without triggering.
+
+```toml
+[commands]
+guard = "zulu"
+
+[commands.phrases]
+marker = ["marker"]
+paragraph = ["paragraph"]
+prose = ["prose"]
+comment = ["comment"]
+thought = ["thought"]
+```
+
+Phrases are lists of alternatives; multi-word phrases are allowed (for example `paragraph = ["new paragraph"]`), and unspecified keys keep their defaults. One command phrase may not be a prefix of another; ambiguous phrases, an empty guard, empty phrase lists and unknown keys abort startup through the plugin's `validate(config)`.
+
+**Pause for the cue.** A spoken command is recognised when its final word is committed by streaming STT, roughly 0.5-1 s after speech. The resulting `trigger`/`command` action applies at the current capture sample, not retroactively at the token timestamp. After saying a command, pause until you hear the confirmation cue (tag, marker or paragraph tone) before continuing. If you keep speaking immediately, the boundary lands after the start of the next sentence and those words stay in the old tag/segment. `zulu marker` is routed through the `markdown` consumer worker, so its boundary is asynchronous as well; pausing for the cue keeps later words from racing ahead of it. Sample-accurate triggers would need a core change (token-timestamp boundaries plus audio lookback) and are not implemented.
+
+Caveats: timeline events and hooks still record the raw STT tokens, and marker log text comes from the raw `segment_final` text, so spoken command words remain in those records even though they are not typed. The parser's `command` action does not emit the `command` lifecycle event; the cue is the acknowledgement.
+
 ## Operating rules and caveats
 
 - Start sessions with the voice-bridge talk key. Do not press another dictation tool's hotkey during a session; both would record and type independently.
@@ -272,6 +311,7 @@ Audio plugins (denoise, VAD) are deferred to v2.
 - Session: talk key starts capture, speak and watch committed text appear when `live_typing = true`, then talk key ends the paragraph and goes idle.
 - Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line with a blank line after, without stopping capture.
 - Marker: while recording, `Mod+Alt+M` finishes prior text, types `[M1] `, saves the spot in Helix's jumplist (`Space j`), logs the segment text and continues under the same tag; while idle it writes `[M1] ` immediately.
+- Spoken commands (with `commands` enabled): say `zulu marker` and pause for the marker tone; say `zulu paragraph` and pause for the paragraph tone; say `zulu thought` and pause for the thought tone; ordinary sentences containing those words type unchanged.
 - Cues for prose/comment/thought/marker/error are distinct. A worker/capture failure shows the error tone and returns to idle.
 - Overlay: starts offline without the daemon, reconnects when it appears, follows recording/idle and tag changes, shows a moving input meter only while recording, and leaves keyboard focus and clicks with Helix.
 

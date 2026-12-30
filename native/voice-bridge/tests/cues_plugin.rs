@@ -242,6 +242,48 @@ fn cues_plays_on_tag_marker_session_start_error() {
 }
 
 #[test]
+fn cues_plays_paragraph_tone_on_end_paragraph() {
+    let dir = temp_dir("paragraph");
+    let harness = Harness::with_fake_player(&dir);
+    harness.send(event("end_paragraph", Tag::prose(), JsonMap::new()));
+    let path = harness.cue_dir.join("paragraph.wav");
+    assert_eq!(
+        harness.calls(),
+        vec![path.to_string_lossy().into_owned()]
+    );
+    let bytes = fs::read(&path).unwrap();
+    let (_, _, _, _, _, frames, max_abs) = parse_wav(&bytes);
+    assert_eq!(frames, 44100 * 100 / 1000);
+    assert!(max_abs > 6000 && max_abs <= 6553, "max_abs={max_abs}");
+}
+
+#[test]
+fn cues_plays_marker_once_for_command_message_not_command_event() {
+    let dir = temp_dir("command-marker");
+    let harness = Harness::with_fake_player(&dir);
+
+    harness.dispatcher.command("marker", json!({}));
+    assert!(harness.dispatcher.drain(Duration::from_secs(5)));
+
+    let path = harness.cue_dir.join("marker.wav");
+    assert_eq!(
+        harness.calls(),
+        vec![path.to_string_lossy().into_owned()]
+    );
+
+    // A CLI marker command also emits a command event; it must not double-play.
+    let mut data = JsonMap::new();
+    data.insert("name".to_string(), json!("marker"));
+    harness.send(event("command", Tag::prose(), data));
+    assert_eq!(harness.calls().len(), 1);
+
+    // Other plugin commands routed through the dispatcher stay silent.
+    harness.dispatcher.command("type_marker", json!({"number": 1}));
+    assert!(harness.dispatcher.drain(Duration::from_secs(3)));
+    assert_eq!(harness.calls().len(), 1);
+}
+
+#[test]
 fn cues_unknown_player_failure_swallowed() {
     let dir = temp_dir("unknown-player");
     let harness = Harness::new(

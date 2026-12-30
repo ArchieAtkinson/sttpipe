@@ -34,6 +34,12 @@ pub struct OverlayBind {
     pub label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommandsConfig {
+    pub guard: Option<String>,
+    pub phrases: BTreeMap<String, Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub socket_path: PathBuf,
@@ -61,6 +67,7 @@ pub struct Config {
     pub plugins: Vec<String>,
     pub hook_timeout_ms: i64,
     pub hooks: BTreeMap<String, Vec<String>>,
+    pub commands: CommandsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +346,7 @@ fn default_config(env: &Env) -> Config {
         plugins: DEFAULT_PLUGINS.iter().map(|s| s.to_string()).collect(),
         hook_timeout_ms: 2000,
         hooks: BTreeMap::new(),
+        commands: CommandsConfig::default(),
     }
 }
 
@@ -455,6 +463,56 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
         }
         config.hooks = parsed;
     }
+    if let Some(value) = data.get("commands") {
+        let toml::Value::Table(table) = value else {
+            return Err(ConfigError(
+                "commands must be a table of lists of strings".to_string(),
+            ));
+        };
+        let mut parsed = CommandsConfig::default();
+        for (key, value) in table {
+            match key.as_str() {
+                "guard" => match value {
+                    toml::Value::String(guard) => parsed.guard = Some(guard.clone()),
+                    _ => {
+                        return Err(ConfigError(
+                            "commands.guard must be a string".to_string(),
+                        ))
+                    }
+                },
+                "phrases" => {
+                    let toml::Value::Table(phrases) = value else {
+                        return Err(ConfigError(
+                            "commands.phrases must be a table of lists of strings".to_string(),
+                        ));
+                    };
+                    for (name, phrases_value) in phrases {
+                        let toml::Value::Array(items) = phrases_value else {
+                            return Err(ConfigError(format!(
+                                "commands.phrases.{name} must be a list of strings"
+                            )));
+                        };
+                        let mut values = Vec::with_capacity(items.len());
+                        for item in items {
+                            let toml::Value::String(text) = item else {
+                                return Err(ConfigError(format!(
+                                    "commands.phrases.{name} must be a list of strings"
+                                )));
+                            };
+                            values.push(text.clone());
+                        }
+                        parsed.phrases.insert(name.clone(), values);
+                    }
+                }
+                other => {
+                    return Err(ConfigError(format!(
+                        "unknown commands key: {other}"
+                    )))
+                }
+            }
+        }
+        config.commands = parsed;
+    }
     for key in [
         "key_delay_ms",
         "hook_timeout_ms",
@@ -510,6 +568,19 @@ impl Config {
             .iter()
             .map(|(name, commands)| (name.clone(), serde_json::json!(commands)))
             .collect();
+        let mut commands = serde_json::Map::new();
+        if let Some(guard) = &self.commands.guard {
+            commands.insert("guard".to_string(), serde_json::json!(guard));
+        }
+        if !self.commands.phrases.is_empty() {
+            let phrases: serde_json::Map<String, JsonValue> = self
+                .commands
+                .phrases
+                .iter()
+                .map(|(name, phrases)| (name.clone(), serde_json::json!(phrases)))
+                .collect();
+            commands.insert("phrases".to_string(), JsonValue::Object(phrases));
+        }
         serde_json::json!({
             "state_dir": state_dir(env).to_string_lossy().into_owned(),
             "socket_path": self.socket_path.to_string_lossy().into_owned(),
@@ -537,6 +608,7 @@ impl Config {
             "plugins": self.plugins,
             "hook_timeout_ms": self.hook_timeout_ms,
             "hooks": hooks,
+            "commands": commands,
         })
     }
 
@@ -887,6 +959,72 @@ mod tests {
     }
 
     #[test]
+    fn commands_table_is_parsed_into_config_view() {
+        let root = temp_dir("commands-view");
+        let env = fixture(&root);
+        let path = write_config(
+            &root,
+            "[commands]\n\
+             guard = \"tango\"\n\
+             [commands.phrases]\n\
+             marker = [\"mark\", \"mark two\"]\n\
+             paragraph = [\"new paragraph\"]\n",
+        );
+        let config = load_config(Some(&path), &env).unwrap();
+        let view = config.config_view(&env);
+        assert_eq!(view["commands"]["guard"], json!("tango"));
+        assert_eq!(
+            view["commands"]["phrases"]["marker"],
+            json!(["mark", "mark two"])
+        );
+        assert_eq!(
+            view["commands"]["phrases"]["paragraph"],
+            json!(["new paragraph"])
+        );
+        assert!(view["commands"]["phrases"].get("comment").is_none());
+    }
+
+    #[test]
+    fn commands_defaults_to_an_empty_object_in_view() {
+        let root = temp_dir("commands-defaults");
+        let env = fixture(&root);
+        let config = load_config(None, &env).unwrap();
+        let view = config.config_view(&env);
+        assert_eq!(view["commands"], json!({}));
+    }
+
+    #[test]
+    fn commands_invalid_config_is_rejected() {
+        let root = temp_dir("commands-invalid");
+        let env = fixture(&root);
+        let cases = [
+            ("[commands]\ngurd = \"zulu\"\n", "unknown commands key: gurd"),
+            ("[commands]\nguard = 7\n", "commands.guard must be a string"),
+            (
+                "[commands]\nphrases = []\n",
+                "commands.phrases must be a table of lists of strings",
+            ),
+            (
+                "[commands.phrases]\nmarker = \"mark\"\n",
+                "commands.phrases.marker must be a list of strings",
+            ),
+            (
+                "[commands.phrases]\nmarker = [\"mark\", 2]\n",
+                "commands.phrases.marker must be a list of strings",
+            ),
+        ];
+        for (index, (body, needle)) in cases.into_iter().enumerate() {
+            let path = write_config(&root, body);
+            let error = load_config(Some(&path), &env).unwrap_err();
+            assert!(
+                error.0.contains(needle),
+                "case {index}: expected {needle:?} in {:?}",
+                error.0
+            );
+        }
+    }
+
+    #[test]
     fn editor_key_is_ignored() {
         let root = temp_dir("editor-ignored");
         let env = fixture(&root);
@@ -957,6 +1095,7 @@ mod tests {
             "plugins",
             "hook_timeout_ms",
             "hooks",
+            "commands",
             "state_dir",
         ];
         for key in keys {

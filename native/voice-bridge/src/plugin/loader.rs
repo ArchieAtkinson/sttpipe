@@ -39,6 +39,7 @@ impl std::error::Error for LoadError {}
 pub fn embedded_source(name: &str) -> Option<&'static str> {
     match name {
         "markdown" => Some(include_str!("../../../../plugins/markdown.lua")),
+        "commands" => Some(include_str!("../../../../plugins/commands.lua")),
         "helix" => Some(include_str!("../../../../plugins/helix.lua")),
         "hooks" => Some(include_str!("../../../../plugins/hooks.lua")),
         "cues" => Some(include_str!("../../../../plugins/cues.lua")),
@@ -301,6 +302,19 @@ mod tests {
 
     fn write_plugin(dir: &Path, name: &str, body: &str) {
         std::fs::write(dir.join(format!("{name}.lua")), body).unwrap();
+    }
+
+    #[test]
+    fn commands_plugin_is_embedded_as_transformer() {
+        let dir = temp_dir("commands-embedded");
+        let (log, _) = capture_logs();
+        let loaded = load_plugins(&config_for(&dir, &["commands"]), log).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "commands");
+        assert!(loaded[0].roles.transformer);
+        assert!(!loaded[0].roles.consumer);
+        assert!(!loaded[0].roles.formatter);
+        assert!(embedded_source("commands").unwrap().contains("zulu"));
     }
 
     #[test]
