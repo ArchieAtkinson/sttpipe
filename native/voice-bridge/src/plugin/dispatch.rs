@@ -1,5 +1,5 @@
 use crate::plugin::host::{
-    job_to_lua, result_to_lua_table, InstructionBudget, Job, JobResult, LogFn, LuaHost,
+    job_to_lua, result_to_lua_table, HostShared, InstructionBudget, Job, JobResult, LogFn, LuaHost,
 };
 use crate::plugin::loader::LoadedPlugin;
 use crate::plugin::transform::parse_actions;
@@ -83,11 +83,39 @@ impl WorkerQueue {
     }
 
     fn drain_consecutive_ops(&self, first: Vec<OutputOp>) -> Vec<OutputOp> {
-        let mut ops = first;
+        let mut ops = Vec::new();
         let mut state = self.state.lock().unwrap();
-        while matches!(state.deque.front(), Some(Message::Ops(_))) {
-            if let Some(Message::Ops(more)) = state.deque.pop_front() {
-                ops.extend(more);
+        let mut pending = Some(first);
+        loop {
+            let batch = match pending.take() {
+                Some(batch) => batch,
+                None => match state.deque.front() {
+                    Some(Message::Ops(_)) => match state.deque.pop_front() {
+                        Some(Message::Ops(batch)) => batch,
+                        _ => break,
+                    },
+                    _ => break,
+                },
+            };
+            let mut hit_marker = false;
+            let mut rest = Vec::new();
+            for op in batch {
+                if hit_marker {
+                    rest.push(op);
+                    continue;
+                }
+                let is_marker = matches!(op, OutputOp::Marker { .. });
+                ops.push(op);
+                if is_marker {
+                    hit_marker = true;
+                }
+            }
+            if !rest.is_empty() {
+                state.deque.push_front(Message::Ops(rest));
+                break;
+            }
+            if hit_marker {
+                break;
             }
         }
         ops
@@ -101,28 +129,35 @@ impl WorkerQueue {
         }
     }
 
-    fn wait_idle(&self, deadline: Instant) -> bool {
+    fn wait_idle(&self, deadline: Instant, shared: &HostShared) -> bool {
         let mut state = self.state.lock().unwrap();
         loop {
-            if state.deque.is_empty() && state.in_flight == 0 {
+            let active = shared.active_jobs() > 0;
+            if state.deque.is_empty() && state.in_flight == 0 && !active {
                 return true;
             }
             let now = Instant::now();
             if now >= deadline {
                 return false;
             }
-            let (guard, timed_out) = self.cv.wait_timeout(state, deadline - now).unwrap();
+            let remaining = deadline - now;
+            let wait = if active {
+                remaining.min(Duration::from_millis(5))
+            } else {
+                remaining
+            };
+            let (guard, _) = self.cv.wait_timeout(state, wait).unwrap();
             state = guard;
-            if timed_out.timed_out() && state.deque.is_empty() && state.in_flight == 0 {
-                return true;
-            }
         }
     }
 }
 
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// Serial consumer worker: owns one consumer's queue and thread.
 pub struct ConsumerWorker {
     queue: Arc<WorkerQueue>,
+    shared: Arc<HostShared>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -130,7 +165,15 @@ impl ConsumerWorker {
     fn spawn(consumer: LuaConsumer, actions: Arc<dyn ActionSink>, log: LogFn) -> Self {
         let worker_name = consumer.name.clone();
         let queue = Arc::new(WorkerQueue::new());
+        let shared = consumer.host.shared();
         let job_queue = queue.clone();
+        consumer.host.set_job_handler(Arc::new(move |job, result| {
+            job_queue.enqueue(Message::JobDone { job, result });
+        }));
+        let fatal_actions = actions.clone();
+        consumer.host.set_fatal_handler(Arc::new(move |message| {
+            fatal_actions.fatal(message.to_string());
+        }));
         let thread_queue = queue.clone();
         let handle = thread::Builder::new()
             .name(format!("plugin-consumer-{worker_name}"))
@@ -138,13 +181,6 @@ impl ConsumerWorker {
                 let LuaConsumer { name, table, host } = consumer;
                 let lua = host.lua().clone();
                 let budget = host.budget();
-                host.set_job_handler(Arc::new(move |job, result| {
-                    job_queue.enqueue(Message::JobDone { job, result });
-                }));
-                let fatal_actions = actions.clone();
-                host.set_fatal_handler(Arc::new(move |message| {
-                    fatal_actions.fatal(message.to_string());
-                }));
                 let on_ops = table.get::<Option<Function>>("on_ops").ok().flatten();
                 let on_event = table.get::<Option<Function>>("on_event").ok().flatten();
                 let on_command = table.get::<Option<Function>>("on_command").ok().flatten();
@@ -190,6 +226,7 @@ impl ConsumerWorker {
             .expect("failed to spawn consumer worker thread");
         Self {
             queue,
+            shared,
             handle: Mutex::new(Some(handle)),
         }
     }
@@ -356,7 +393,7 @@ impl Dispatcher {
             .checked_add(timeout)
             .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 3600));
         for worker in &self.workers {
-            if !worker.queue.wait_idle(deadline) {
+            if !worker.queue.wait_idle(deadline, &worker.shared) {
                 return false;
             }
         }
@@ -364,6 +401,9 @@ impl Dispatcher {
     }
 
     pub fn close(&self) {
+        // Bound the wait for queued work and in-flight spawned jobs so their
+        // JobDone/on_job results are not dropped before shutdown.
+        let _ = self.drain(CLOSE_WAIT);
         for worker in &self.workers {
             worker.queue.enqueue(Message::Shutdown);
         }
@@ -556,7 +596,7 @@ mod tests {
             text: "c".to_string(),
         });
 
-        assert!(wait_log(&logs, "batch:a,b,m1,c:4", Duration::from_secs(2)));
+        assert!(wait_log(&logs, "batch:c:1", Duration::from_secs(2)));
         assert!(dispatcher.drain(Duration::from_secs(2)));
         {
             let captured = logs.lock().unwrap();
@@ -564,7 +604,13 @@ mod tests {
                 .iter()
                 .filter(|line| line.starts_with("batch:"))
                 .collect();
-            assert_eq!(batches, vec![&"batch:a,b,m1,c:4".to_string()]);
+            assert_eq!(
+                batches,
+                vec![
+                    &"batch:a,b,m1:3".to_string(),
+                    &"batch:c:1".to_string(),
+                ]
+            );
         }
         dispatcher.close();
     }
@@ -959,5 +1005,113 @@ mod tests {
         dispatcher.close();
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(logs.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn host_fail_reports_fatal_to_action_sink() {
+        let dir = temp_dir("fatal");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "fatal",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.fail("plugin exploded")
+                vb.log("after-fail")
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "x".to_string(),
+        });
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert_eq!(sink.fatals(), vec!["plugin exploded".to_string()]);
+        assert!(wait_log(&logs, "after-fail", Duration::from_secs(2)));
+        dispatcher.close();
+    }
+
+    #[test]
+    fn drain_timeout_returns_false_when_work_stays_pending() {
+        let dir = temp_dir("drain-timeout");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "blocked",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.sleep(0.2)
+                vb.log("processed:" .. (ops[1].text or ops[1].op))
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink, log.clone());
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "slow".to_string(),
+        });
+        assert!(!dispatcher.drain(Duration::from_millis(30)));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert!(wait_log(&logs, "processed:slow", Duration::from_secs(2)));
+        dispatcher.close();
+    }
+
+    #[test]
+    fn in_flight_spawned_job_keeps_drain_pending() {
+        let dir = temp_dir("drain-job");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "slowjob",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.spawn({"/bin/sh", "-c", "sleep 0.2; printf slowjob"}, {})
+              end,
+              on_job = function(job, result)
+                vb.log("job:" .. tostring(job.id) .. ":" .. tostring(result.stdout))
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink, log.clone());
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "go".to_string(),
+        });
+        let started = Instant::now();
+        let drained = dispatcher.drain(Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        assert!(drained, "drain timed out waiting for spawned job");
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "drain returned before active job finished: {elapsed:?}"
+        );
+        assert!(
+            logs.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == "job:1:slowjob"),
+            "job result was not delivered before drain returned; logs: {:?}",
+            logs.lock().unwrap()
+        );
+        dispatcher.close();
     }
 }

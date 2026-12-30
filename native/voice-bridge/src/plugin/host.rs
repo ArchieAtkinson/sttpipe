@@ -86,6 +86,7 @@ pub struct HostShared {
     fatal_handler: Mutex<Option<FatalHandlerFn>>,
     job_handler: Mutex<Option<JobHandlerFn>>,
     next_job: AtomicU64,
+    active_jobs: AtomicU64,
 }
 
 impl HostShared {
@@ -98,6 +99,7 @@ impl HostShared {
             fatal_handler: Mutex::new(None),
             job_handler: Mutex::new(None),
             next_job: AtomicU64::new(0),
+            active_jobs: AtomicU64::new(0),
         }
     }
 
@@ -127,6 +129,11 @@ impl HostShared {
 
     pub fn fatal_message(&self) -> Option<String> {
         self.fatal_message.lock().unwrap().clone()
+    }
+
+    /// Number of spawned jobs that have not yet delivered their completion.
+    pub fn active_jobs(&self) -> u64 {
+        self.active_jobs.load(Ordering::SeqCst)
     }
 
     fn fail(&self, message: &str) {
@@ -418,9 +425,11 @@ fn build_module(
                     argv: argv.clone(),
                 };
                 let shared = spawn_shared.clone();
+                spawn_shared.active_jobs.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let result = run_process(&job.argv, &opts);
                     shared.deliver_job(job, result);
+                    shared.active_jobs.fetch_sub(1, Ordering::SeqCst);
                 });
                 Ok(id)
             },
