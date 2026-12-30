@@ -10,7 +10,8 @@ from typing import Any
 
 from voice_bridge.capture import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioFrame, frame_samples
 from voice_bridge.config import Config
-from voice_bridge.formatting import TAGS, IncrementalFormatter
+from voice_bridge.formatting import TAGS
+from voice_bridge.output import SegmentOutput
 from voice_bridge.plugin_api import EditorPlugin
 
 IDLE = "idle"
@@ -36,13 +37,13 @@ class Segment:
     id: int
     tag: str
     start_sample: int
-    formatter: IncrementalFormatter = field(init=False)
+    output: SegmentOutput = field(init=False)
     raw_fed: str = ""
     ending: bool = False
     insert_ready: bool = False
 
     def __post_init__(self) -> None:
-        self.formatter = IncrementalFormatter(self.tag)
+        self.output = SegmentOutput(self.tag)
 
 
 class Daemon:
@@ -197,7 +198,7 @@ class Daemon:
                     except Exception:
                         pass
                 try:
-                    self._type_for_segment(segment, segment.formatter.finish())
+                    self._type_for_segment(segment, segment.output.finish())
                 except Exception:
                     pass
             self._stop_capture()
@@ -308,7 +309,7 @@ class Daemon:
                 delta = committed[len(segment.raw_fed) :]
                 segment.raw_fed = committed
                 if delta:
-                    self._type_for_segment(segment, segment.formatter.feed(delta))
+                    self._type_for_segment(segment, segment.output.feed(delta))
             except Exception as exc:
                 self._fail(exc)
 
@@ -320,7 +321,7 @@ class Daemon:
         elif final_text.startswith(stable):
             # Leading/trailing whitespace is held by the formatter, never typed.
             # Any whitespace the final text needs is supplied by its suffix.
-            segment.formatter.discard_pending_whitespace()
+            segment.output.discard_pending_whitespace()
             delta = final_text[len(stable) :]
         else:
             self._log(
@@ -331,8 +332,8 @@ class Daemon:
                 self.cues.play("error")
             except Exception:
                 pass
-        out = segment.formatter.feed(delta) if delta else ""
-        return out + segment.formatter.finish()
+        out = segment.output.feed(delta) if delta else ""
+        return out + segment.output.finish()
 
     def _on_final(self, segment_id: int, text: str) -> None:
         with self._lock:
@@ -347,7 +348,7 @@ class Daemon:
                     return
 
                 output = self._complete_segment(segment, text)
-                if segment.formatter.content:
+                if segment.output.content:
                     output += "\n\n" if boundary.paragraph_end else " "
                 self._type_for_segment(segment, output)
                 if boundary.marker is not None:
