@@ -719,3 +719,20 @@ def test_plugin_replace_beyond_open_segment_is_ignored(make):
         for s in injector.sent
     )
     assert logs
+
+
+def test_daemon_records_tokens_and_input_events(make):
+    from voice_bridge.plugin_api import SttToken
+    daemon, capture, stt, injector, _, _ = make()
+    start(daemon, capture)
+    capture.emit(8000)
+    stt.update("hello", tokens=[SttToken("Hello", 0, 500)])
+    daemon.tag("thought")
+    payload = daemon.timeline.payload()
+    assert any(e["name"] == "session_start" and e["at_sample"] == 0 for e in payload["events"])
+    tag_event = next(e for e in payload["events"] if e["name"] == "tag")
+    assert tag_event["at_sample"] == 8000
+    assert tag_event["data"] == {"name": "thought"}
+    token = next(t for t in payload["tokens"] if t["text"].strip() == "hello")
+    assert token["t0_sample"] == 0
+    assert token["t1_sample"] == 8000

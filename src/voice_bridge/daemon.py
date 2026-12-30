@@ -14,6 +14,7 @@ from voice_bridge.formatting import TAGS
 from voice_bridge.output import SegmentOutput
 from voice_bridge.pipeline import TextPipeline
 from voice_bridge.plugin_api import Action, EditorPlugin, SttToken, TextPlugin, Token
+from voice_bridge.timeline import Timeline
 from voice_bridge.tokens import TokenBuilder
 
 IDLE = "idle"
@@ -76,6 +77,7 @@ class Daemon:
         self._now = now or datetime.now
         self._log = log or _stderr_log
         self.pipeline = TextPipeline(plugins, log=self._log)
+        self.timeline = Timeline()
         self._lock = threading.RLock()
         self.state = IDLE
         self._tag = "prose"
@@ -401,6 +403,8 @@ class Daemon:
                     derived = segment.token_builder.feed(
                         delta, tokens, self._segment_sent_until
                     )
+                    for token in derived:
+                        self.timeline.token(token)
                     self._process_tokens(segment, derived)
             except Exception as exc:
                 self._fail(exc)
@@ -427,6 +431,8 @@ class Daemon:
             except Exception:
                 pass
         derived = segment.token_builder.feed(delta, final_tokens, self._segment_sent_until)
+        for token in derived:
+            self.timeline.token(token)
         pending_parts: list[str] = []
 
         def flush_parts() -> None:
@@ -466,6 +472,15 @@ class Daemon:
                     return
 
                 output = self._complete_segment(segment, text, tokens)
+                self.timeline.event(
+                    "segment_final",
+                    boundary.at_sample,
+                    segment=segment.id,
+                    tag=segment.tag,
+                    text=text,
+                    marker=boundary.marker,
+                    next_tag=boundary.next_tag,
+                )
                 if segment.output.content:
                     output += "\n\n" if boundary.paragraph_end else " "
                 self._type_for_segment(segment, output)
@@ -474,6 +489,9 @@ class Daemon:
                 self._segment = None
 
                 if boundary.next_tag is None:
+                    self.timeline.event(
+                        "session_stop", boundary.at_sample, tag=segment.tag
+                    )
                     self.state = IDLE
                     self._tag = "prose"
                     self._next_boundary = None
@@ -522,11 +540,16 @@ class Daemon:
                     self.state = RECORDING
                     self.stt.begin(self._segment.id, self._stream_spec())
                     self._start_capture()
+                    self.timeline.event("session_start", 0, tag=self._tag)
+                    self.timeline.event("session_toggle", 0, action="start")
                     self.cues.play(self._tag)
                     self._log(f"session started tag={self._tag}")
                     return self._reply(True)
                 if self.state == RECORDING and not self._stopping:
                     self._stopping = True
+                    self.timeline.event(
+                        "session_toggle", self._captured_samples, action="stop"
+                    )
                     self._add_boundary(
                         Boundary(at_sample=self._captured_samples, next_tag=None, paragraph_end=True)
                     )
@@ -550,6 +573,7 @@ class Daemon:
             try:
                 if self.state != RECORDING or self._stopping:
                     return self._reply(True)
+                self.timeline.event("end_paragraph", self._captured_samples)
                 self._tag = "prose"
                 self._add_boundary(
                     Boundary(at_sample=self._captured_samples, next_tag="prose", paragraph_end=True)
@@ -566,11 +590,13 @@ class Daemon:
                 if self.state != RECORDING:
                     if name != self._tag:
                         self._tag = name
+                        self.timeline.event("tag", 0, name=name)
                         self.cues.play(name)
                     return self._reply(True)
                 if self._stopping or name == self._tag:
                     return self._reply(True)
                 self._tag = name
+                self.timeline.event("tag", self._captured_samples, name=name)
                 self.cues.play(name)
                 self._add_boundary(
                     Boundary(at_sample=self._captured_samples, next_tag=name, paragraph_end=False)
@@ -584,6 +610,7 @@ class Daemon:
             try:
                 if self.state != RECORDING:
                     number = self.markers.next_number()
+                    self.timeline.event("marker", 0, number=number)
                     self.cues.play("marker")
                     self._write_marker(number, self._tag, "")
                     self._log(f"marker M{number} written while idle")
@@ -591,6 +618,7 @@ class Daemon:
                 if self._stopping:
                     return self._reply(True)
                 number = self.markers.next_number()
+                self.timeline.event("marker", self._captured_samples, number=number)
                 self.cues.play("marker")
                 self._add_boundary(
                     Boundary(
