@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 import threading
+import traceback
 from dataclasses import dataclass
 from typing import Any
 
@@ -72,6 +75,11 @@ class ViewState:
 
 
 OFFLINE = OverlaySnapshot(connected=False)
+
+
+def _debug(message: str) -> None:
+    if os.environ.get("VOICE_BRIDGE_OVERLAY_DEBUG"):
+        print(f"voice-bridge overlay: {message}", file=sys.stderr, flush=True)
 
 
 def _level(raw: object) -> float:
@@ -145,6 +153,7 @@ def _load_gtk():
 
 def run_overlay(config: Config) -> int:
     Gdk, Gio, GLib, Gtk, LayerShell = _load_gtk()
+    _debug("GTK and Gtk4LayerShell loaded")
 
     provider = Gtk.CssProvider()
     provider.load_from_string(CSS)
@@ -216,18 +225,30 @@ def run_overlay(config: Config) -> int:
             LayerShell.set_margin(self, LayerShell.Edge.RIGHT, 24)
             LayerShell.set_exclusive_zone(self, 0)
             LayerShell.set_keyboard_mode(self, LayerShell.KeyboardMode.NONE)
-            self.connect("realize", self._clear_input_region)
+            self.connect("realize", self._on_realize)
+            self.connect("map", self._on_map)
+            _debug(
+                "window initialized: "
+                f"layer_window={LayerShell.is_layer_window(self)} "
+                f"default_size={self.get_default_size()}"
+            )
 
-        def _clear_input_region(self, widget: Any) -> None:
+        def _on_realize(self, widget: Any) -> None:
             surface = widget.get_surface()
+            _debug(f"realized: surface={surface is not None}")
             if surface is None:
                 return
             try:
                 import cairo
 
                 surface.set_input_region(cairo.Region())
-            except Exception:
-                pass
+                _debug("empty input region set")
+            except Exception as exc:
+                _debug(f"could not clear input region: {exc!r}")
+
+        def _on_map(self, widget: Any) -> None:
+            width, height = widget.get_width(), widget.get_height()
+            _debug(f"mapped: window={width}x{height}")
 
         def apply_snapshot(self, snapshot: OverlaySnapshot) -> bool:
             view = render_snapshot(snapshot)
@@ -254,24 +275,36 @@ def run_overlay(config: Config) -> int:
             stop.wait(POLL_INTERVAL_S)
 
     def activate(application: Any) -> None:
-        Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(),
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-        )
-        window = OverlayWindow(application)
-        window.present()
-        threading.Thread(
-            target=poll, args=(window,), name="overlay-poll", daemon=True
-        ).start()
+        _debug("activate")
+        try:
+            display = Gdk.Display.get_default()
+            _debug(f"display={display is not None}")
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+            window = OverlayWindow(application)
+            window.present()
+            _debug("present returned")
+            threading.Thread(
+                target=poll, args=(window,), name="overlay-poll", daemon=True
+            ).start()
+        except Exception:
+            traceback.print_exc()
+            raise
 
     def shutdown(_application: Any) -> None:
+        _debug("shutdown")
         stop.set()
 
     app.connect("activate", activate)
     app.connect("shutdown", shutdown)
     try:
-        return int(app.run([]))
+        status = int(app.run([]))
+        _debug(f"application exited with {status}")
+        return status
     except KeyboardInterrupt:
         stop.set()
+        _debug("interrupted")
         return 0
