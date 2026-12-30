@@ -20,8 +20,9 @@ def test_defaults_without_config_file(config, tmp_path):
     assert config.stt_att_right == 6
     assert config.stt_feed_ms == 160
     assert config.stt_backend == "auto"
+    assert config.stt_perf_log is False
     assert (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms) == (5600, 1040, 1040)
-    assert config.live_typing is False
+    assert config.live_typing is True
 
 
 def test_toml_overrides_and_tilde(config, tmp_path):
@@ -36,6 +37,7 @@ def test_toml_overrides_and_tilde(config, tmp_path):
         'stt_att_right = 13\n'
         'stt_feed_ms = 80\n'
         'stt_backend = "vulkan"\n'
+        'stt_perf_log = true\n'
         'stt_chunk_ms = 320\n'
         'stt_right_ms = 320\n'
         'stt_left_ms = 5600\n'
@@ -52,6 +54,7 @@ def test_toml_overrides_and_tilde(config, tmp_path):
     assert cfg.stt_att_right == 13
     assert cfg.stt_feed_ms == 80
     assert cfg.stt_backend == "vulkan"
+    assert cfg.stt_perf_log is True
     assert (cfg.stt_left_ms, cfg.stt_chunk_ms, cfg.stt_right_ms) == (5600, 320, 320)
     assert cfg.stt_worker_bin.endswith("voice-bridge-stt-worker")
 

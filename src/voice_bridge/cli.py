@@ -20,18 +20,23 @@ _SIMPLE_COMMANDS = ("session-toggle", "end-paragraph", "marker", "status")
 
 def _serve(config: Config) -> int:
     typing = AsyncInjector(WtypeInjector(config.wtype_bin, config.key_delay_ms / 1000))
+    worker_command = [
+        resolve_worker_bin(config.stt_worker_bin),
+        "--model",
+        str(config.model_path),
+        "--backend",
+        config.stt_backend,
+    ]
+    if config.stt_perf_log:
+        worker_command.append("--perf-log")
+    def make_stt() -> SttProcess:
+        return SttProcess(worker_command)
+
     daemon = Daemon(
         config,
         capture=PwRecordCapture(config.capture_bin, config.capture_target),
-        stt=SttProcess(
-            [
-                resolve_worker_bin(config.stt_worker_bin),
-                "--model",
-                str(config.model_path),
-                "--backend",
-                config.stt_backend,
-            ]
-        ),
+        stt=make_stt(),
+        stt_factory=make_stt,
         injector=typing,
         cues=CuePlayer(config.player_cmd, config.cue_dir),
         markers=MarkerStore(config.markers_path),

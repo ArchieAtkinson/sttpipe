@@ -440,6 +440,19 @@ def test_injector_failure_reports_error(make):
     assert cues.played[-1] == "error"
 
 
+def test_dead_worker_is_restarted_on_next_session(make):
+    daemon, capture, old, _, _, _ = make()
+    fresh = FakeStt()
+    daemon._stt_factory = lambda: fresh
+    daemon.prepare()
+    old.error(RuntimeError("worker exited"))
+    assert daemon.status()["state"] == "idle"
+    assert daemon.session_toggle()["ok"] is True
+    assert daemon.stt is fresh
+    assert fresh.calls[0] == ("begin", 0, {"mode": "cache_aware", "att_right": 6})
+    assert capture.running
+
+
 def test_worker_start_failure_blocks_session(make):
     daemon, capture, stt, _, cues, _ = make()
     stt.fail_start = RuntimeError("no worker")

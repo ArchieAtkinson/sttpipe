@@ -15,8 +15,8 @@ from voice_bridge.wtype import Key, Step, Text
 
 IDLE = "idle"
 RECORDING = "recording"
-# 80 ms frames: stop rather than accumulate more than ~30 s of unsent speech.
-MAX_QUEUED_FRAMES = 375
+# Stop rather than hold more than ~30 s of audio while waiting for segment finals.
+MAX_UNSENT_FRAMES = 375
 
 # Esc from insert mode returns to the same caret; in normal/select mode Esc is a
 # no-op there and i enters insert at the caret (or before the selection).
@@ -84,10 +84,12 @@ class Daemon:
         markers: Any,
         now: Callable[[], datetime] | None = None,
         log: Callable[[str], None] | None = None,
+        stt_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.config = config
         self.capture = capture
         self.stt = stt
+        self._stt_factory = stt_factory
         self.injector = injector
         self.cues = cues
         self.markers = markers
@@ -183,11 +185,8 @@ class Daemon:
     def prepare(self) -> None:
         """Warm the worker/model without starting a session."""
         with self._lock:
-            if self._stt_started or self._stt_error is not None:
-                return
             try:
-                self._start_stt_callbacks()
-                self._stt_started = True
+                self._ensure_stt()
             except Exception as exc:
                 self._stt_error = exc
                 self._log(f"stt worker failed to start: {exc}")
@@ -203,7 +202,16 @@ class Daemon:
 
     def _ensure_stt(self) -> None:
         if self._stt_error is not None:
-            raise RuntimeError(f"stt worker unavailable: {self._stt_error}")
+            if self._stt_factory is None:
+                raise RuntimeError(f"stt worker unavailable: {self._stt_error}")
+            self._log(f"restarting stt worker after: {self._stt_error}")
+            try:
+                self.stt.close()
+            except Exception:
+                pass
+            self.stt = self._stt_factory()
+            self._stt_started = False
+            self._stt_error = None
         if not self._stt_started:
             self._start_stt_callbacks()
             self._stt_started = True
@@ -260,7 +268,7 @@ class Daemon:
                 if send_end >= frame.end_sample:
                     self._queued_audio.popleft()
                 else:
-                    offset = (send_end - frame.start_sample) * 4
+                    offset = (send_end - frame.start_sample) * BYTES_PER_SAMPLE
                     self._queued_audio[0] = AudioFrame(send_end, frame.samples[offset:])
                     break
             if limit is not None and self._segment_sent_until >= limit:
@@ -284,8 +292,8 @@ class Daemon:
                     return
                 self._captured_samples = max(self._captured_samples, frame.end_sample)
                 self._queued_audio.append(frame)
-                if len(self._queued_audio) > MAX_QUEUED_FRAMES:
-                    raise RuntimeError("streaming worker is more than 30 s behind; stopping")
+                if len(self._queued_audio) > MAX_UNSENT_FRAMES:
+                    raise RuntimeError("more than 30 s of audio is waiting for segment finals; stopping")
                 self._pump()
             except Exception as exc:
                 self._fail(exc)

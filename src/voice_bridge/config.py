@@ -40,6 +40,7 @@ class Config:
     stt_att_right: int
     stt_feed_ms: int
     stt_backend: str
+    stt_perf_log: bool
     stt_left_ms: int
     stt_chunk_ms: int
     stt_right_ms: int
@@ -72,10 +73,11 @@ def _default_config(env: Mapping[str, str]) -> Config:
         stt_att_right=6,
         stt_feed_ms=160,
         stt_backend="auto",
+        stt_perf_log=False,
         stt_left_ms=5600,
         stt_chunk_ms=1040,
         stt_right_ms=1040,
-        live_typing=False,
+        live_typing=True,
     )
 
 
@@ -122,4 +124,6 @@ def load_config(path: Path | None = None, env: Mapping[str, str] | None = None) 
             overrides[key] = int(data[key])
     if "live_typing" in data:
         overrides["live_typing"] = bool(data["live_typing"])
+    if "stt_perf_log" in data:
+        overrides["stt_perf_log"] = bool(data["stt_perf_log"])
     return replace(config, **overrides)

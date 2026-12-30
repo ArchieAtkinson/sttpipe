@@ -40,7 +40,7 @@ Tag and marker commands while idle behave as before: tag sets the next session's
 
 ## Streaming text and formatting
 
-The worker's `committed` text is append-only; `tentative` is volatile and is never typed. With `live_typing = true`, the daemon keeps the last raw committed prefix fed to its `IncrementalFormatter` and types only the extension of each new committed snapshot. With `live_typing = false` (default), updates are ignored for typing and the whole final text is formatted at segment final.
+The worker's `committed` text is append-only; `tentative` is volatile and is never typed. With `live_typing = true`, the daemon keeps the last raw committed prefix fed to its `IncrementalFormatter` and types only the extension of each new committed snapshot. With `live_typing = false`, updates are ignored for typing and the whole final text is formatted at segment final.
 
 `IncrementalFormatter` opens the tag wrapper at the first non-whitespace character, holds trailing whitespace and comment `-` ambiguity until resolved, closes at `finish`, and concatenates to exactly `format_block(text, tag)` for any split. The daemon adds the boundary separator (`" "` or `"\n\n"`) only when the formatter saw a body.
 
@@ -57,7 +57,7 @@ Markers persist in `$XDG_STATE_HOME/voice-bridge/markers.md`, numbering from the
 
 ## Config and keys
 
-Config keys: `socket_path`, `wtype_bin`, `key_delay_ms` (25), `player_cmd` (`["pw-play"]`), `cue_dir`, `markers_path`, `capture_bin` (`pw-record`), `capture_target` (unset), `stt_worker_bin`, `model_path` (Nemotron Speech Streaming English Q8), `stt_stream_mode` (`cache_aware`), `stt_att_right` (6), `stt_feed_ms` (160), `stt_backend` (`auto`), `stt_left_ms`/`stt_chunk_ms`/`stt_right_ms` (5600/1040/1040 for buffered Parakeet), `live_typing` (false). Niri binds and cue tones are unchanged: prose 660/90, comment 520/90, thought 440/120, marker 880/60, error 220/220.
+Config keys: `socket_path`, `wtype_bin`, `key_delay_ms` (25), `player_cmd` (`["pw-play"]`), `cue_dir`, `markers_path`, `capture_bin` (`pw-record`), `capture_target` (unset), `stt_worker_bin`, `model_path` (Nemotron Speech Streaming English Q8), `stt_stream_mode` (`cache_aware`), `stt_att_right` (6), `stt_feed_ms` (160), `stt_backend` (`auto`), `stt_perf_log` (false), `stt_left_ms`/`stt_chunk_ms`/`stt_right_ms` (5600/1040/1040 for buffered Parakeet), `live_typing` (true). Niri binds and cue tones are unchanged: prose 660/90, comment 520/90, thought 440/120, marker 880/60, error 220/220.
 
 ## Removed from v2
 

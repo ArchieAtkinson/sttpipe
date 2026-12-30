@@ -86,11 +86,13 @@ fn protocol_stdout() -> Result<File, String> {
 struct WorkerArgs {
     model: PathBuf,
     backend: Backend,
+    perf_log: bool,
 }
 
 fn parse_args() -> Result<WorkerArgs, String> {
     let mut model: Option<PathBuf> = None;
     let mut backend = Backend::Auto;
+    let mut perf_log = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -112,18 +114,24 @@ fn parse_args() -> Result<WorkerArgs, String> {
                     other => return Err(format!("unknown backend: {other}")),
                 };
             }
+            "--perf-log" => perf_log = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
     let model = model.ok_or_else(|| {
-        "usage: voice-bridge-stt-worker --model <model.gguf> [--backend auto|cpu|vulkan]".to_string()
+        "usage: voice-bridge-stt-worker --model <model.gguf> [--backend auto|cpu|vulkan] [--perf-log]".to_string()
     })?;
-    Ok(WorkerArgs { model, backend })
+    Ok(WorkerArgs {
+        model,
+        backend,
+        perf_log,
+    })
 }
 
 fn serve_stream(
     stream: &mut Stream<'_>,
     segment_id: u64,
+    perf_log: bool,
     reader: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<bool, String> {
@@ -180,7 +188,7 @@ fn serve_stream(
                         },
                     )?;
                 }
-                if last_log.elapsed() >= Duration::from_secs(1) {
+                if perf_log && last_log.elapsed() >= Duration::from_secs(1) {
                     eprintln!(
                         "stream perf: input={:.2}s committed={:.2}s buffered={}ms \
                          compute={:.2}s ({:.2}x realtime) frames={} updates={}",
@@ -293,7 +301,7 @@ fn run(out: &mut impl Write) -> Result<(), String> {
                 let mut stream = session
                     .stream(&RunOptions::default(), &options)
                     .map_err(|e| format!("failed to begin segment {segment}: {e}"))?;
-                if !serve_stream(&mut stream, segment, &mut reader, out)? {
+                if !serve_stream(&mut stream, segment, args.perf_log, &mut reader, out)? {
                     return Ok(());
                 }
             }

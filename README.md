@@ -8,7 +8,7 @@ No cloud service, no LLM, no spoken command mode.
 
 - **Continuous capture.** A session starts `pw-record` (16 kHz mono f32le) and a worker process that keeps the model loaded. Tag changes, paragraph ends and markers do not stop the microphone or reload the model.
 - **Segments and barriers.** A tag change, `end-paragraph`, marker or session stop records a barrier at the current capture sample. Audio before it belongs to the old tag; audio after it belongs to the next segment. Capture continues while the old segment is finalised, so there is no gap.
-- **Live typing.** The worker streams append-only `committed` text and volatile `tentative` text. With `live_typing = true`, the daemon types only committed extensions; tentative text is never typed. At the barrier it types the remaining final suffix, closes the wrapper and adds the separator. With `live_typing = false` (the safe default), text is typed only as each segment ends.
+- **Live typing.** The worker streams append-only `committed` text and volatile `tentative` text. With `live_typing = true` (default), the daemon types only committed extensions; tentative text is never typed. At the barrier it types the remaining final suffix, closes the wrapper and adds the separator. With `live_typing = false`, text is typed only as each segment ends.
 - **Insert preparation (no Helix keybinds).** Before the first typed text of each segment and every marker, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode that returns to the same caret; from normal/select mode it enters insert at the caret. Later committed deltas in the same segment are typed directly, without re-preparing.
 - **Typing worker.** wtype calls run on a separate queue, so capture and STT callbacks never wait for text to be typed. Queued plain-text deltas are coalesced into one wtype call while preserving order around markers and segment boundaries.
 - **Markers** are segment boundaries. The text spoken before the marker is finished and typed first, then `[M<n>] ` is typed and the spot is saved to Helix's jumplist; the marker is logged with that segment's text and tag. Recording continues under the same tag.
@@ -51,8 +51,8 @@ Point `stt_worker_bin` at `native/stt-worker/target/release/voice-bridge-stt-wor
 
 ```toml
 stt_worker_bin = "/home/archie/empty/native/stt-worker/target/release/voice-bridge-stt-worker"
-# live_typing is off by default until the streaming prefix is trusted on your setup
-live_typing = true
+# live_typing defaults to true; set false to type only at segment boundaries
+# live_typing = true
 # optional: choose a PipeWire source instead of the default microphone
 # capture_target = "alsa_input.usb-your-mic"
 ```
@@ -67,7 +67,7 @@ stt_backend = "auto"     # or "vulkan" / "cpu"
 model_path = "~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf"
 ```
 
-The worker prints `worker model ready: ... (backend=..., arch=...)` and `stream perf:` lines to stderr. Check that it reports `vulkan` when built with the Vulkan feature.
+The worker prints `worker model ready: ... (backend=..., arch=...)` to stderr. Set `stt_perf_log = true` to also log `stream perf:` lines once per second while tuning. Check that it reports `vulkan` when built with the Vulkan feature.
 
 Parakeet Unified uses the buffered stream instead. Its geometry is a throughput trade-off: a small chunk re-encodes the 5.6 s left window many times per second. The default is Handy's safe 1040/1040 ms geometry; 560/560 is the mild step-up if the GPU has headroom:
 
@@ -131,8 +131,9 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 | `stt_att_right` | `6` (480 ms lookahead for cache-aware) |
 | `stt_feed_ms` | `160` |
 | `stt_backend` | `auto` (`vulkan` or `cpu` to force) |
+| `stt_perf_log` | `false` |
 | `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` (buffered mode) |
-| `live_typing` | `false` |
+| `live_typing` | `true` |
 
 ## Operating rules and caveats
 
@@ -141,7 +142,7 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 - All typing targets the focused window. Keep Helix focused and leave the caret where text should go. Streaming typing follows the caret continuously, so moving it mid-utterance moves subsequent text too.
 - Live typing is irreversible. Only the append-only committed prefix is typed. If the final segment text revises that prefix, the daemon does not repair Helix: it closes the tag wrapper, plays the error tone and logs the divergence. Keep `live_typing` off until you have checked this with your preset/backend.
 - A tag key affects audio captured after the key. Boundaries fall on 80 ms capture frames, so ownership has at most that quantisation plus PipeWire latency.
-- If the worker or capture process fails, the session stops, the open wrapper is closed and an error tone plays. Text already typed is kept; uncommitted speech in the failed segment is lost.
+- If the worker or capture process fails, the session stops, the open wrapper is closed and an error tone plays. Text already typed is kept; uncommitted speech in the failed segment is lost. The next session starts a fresh worker process (reloading the model), so fixing the model path or rebuilding does not require restarting `serve`.
 - If you installed the old Handy transcription hook, remove it. `hook` and `install-hook` no longer exist.
 
 ## Manual smoke checklist
