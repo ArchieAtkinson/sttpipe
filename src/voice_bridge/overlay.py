@@ -12,10 +12,13 @@ from voice_bridge.config import Config
 from voice_bridge.formatting import TAGS
 from voice_bridge.server import send_command
 
-POLL_INTERVAL_S = 0.1
+POLL_INTERVAL_S = 0.08
 POLL_TIMEOUT_S = 1.0
 PANEL_WIDTH = 300
 PANEL_HEIGHT = 210
+METER_FRAME_MS = 16
+METER_TIME_CONSTANT_S = 0.08
+METER_SNAP = 0.001
 
 CSS = """
 window.overlay {
@@ -100,6 +103,18 @@ def snapshot_from_reply(reply: object) -> OverlaySnapshot:
     if state not in ("idle", "recording") or tag not in TAGS:
         return OFFLINE
     return OverlaySnapshot(True, state, tag, _level(reply.get("input_level", 0.0)))
+
+
+def smooth_meter(current: float, target: float, dt: float) -> float:
+    """Ease the displayed meter toward its latest target."""
+    if dt <= 0.0:
+        return current
+    alpha = 1.0 - math.exp(-dt / METER_TIME_CONSTANT_S)
+    value = current + (target - current) * alpha
+    value = min(1.0, max(0.0, value))
+    if abs(value - target) < METER_SNAP:
+        return target
+    return value
 
 
 def render_snapshot(snapshot: OverlaySnapshot) -> ViewState:
@@ -193,6 +208,9 @@ def run_overlay(config: Config) -> int:
             self.meter.set_hexpand(True)
             self.meter.set_valign(Gtk.Align.CENTER)
             self.meter.set_fraction(0.0)
+            self._meter_current = 0.0
+            self._meter_target = 0.0
+            self._meter_animating = False
             meter_row.append(caption)
             meter_row.append(self.meter)
             root.append(meter_row)
@@ -253,11 +271,26 @@ def run_overlay(config: Config) -> int:
         def apply_snapshot(self, snapshot: OverlaySnapshot) -> bool:
             view = render_snapshot(snapshot)
             self.headline.set_label(view.headline)
-            self.meter.set_fraction(view.meter)
+            self._meter_target = view.meter
+            if self._meter_current != view.meter and not self._meter_animating:
+                self._meter_animating = True
+                GLib.timeout_add(METER_FRAME_MS, self._animate_meter)
             for style in ("recording", "idle", "offline"):
                 self.remove_css_class(style)
             self.add_css_class(view.style)
             return False
+
+        def _animate_meter(self) -> bool:
+            self._meter_current = smooth_meter(
+                self._meter_current,
+                self._meter_target,
+                METER_FRAME_MS / 1000.0,
+            )
+            self.meter.set_fraction(self._meter_current)
+            if self._meter_current == self._meter_target:
+                self._meter_animating = False
+                return False
+            return True
 
     stop = threading.Event()
     app = Gtk.Application(

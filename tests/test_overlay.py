@@ -6,6 +6,7 @@ from voice_bridge.overlay import (
     OverlaySnapshot,
     fetch_snapshot,
     render_snapshot,
+    smooth_meter,
     snapshot_from_reply,
 )
 
@@ -63,6 +64,31 @@ def test_offline_view():
     assert view.headline == "OFFLINE"
     assert view.meter == 0.0
     assert view.style == "offline"
+
+
+def test_smooth_meter_approaches_target_without_overshoot():
+    value = 0.0
+    values = []
+    for _ in range(40):
+        value = smooth_meter(value, 0.8, 0.016)
+        values.append(value)
+        assert 0.0 <= value <= 0.8
+    assert values[0] > 0.0
+    assert values == sorted(values)
+    assert value == 0.8
+
+
+def test_smooth_meter_decays_toward_zero_and_snaps():
+    value = 0.6
+    for _ in range(40):
+        value = smooth_meter(value, 0.0, 0.016)
+        assert 0.0 <= value <= 0.6
+    assert value == 0.0
+
+
+def test_smooth_meter_snaps_when_effectively_at_target():
+    assert smooth_meter(0.9995, 1.0, 0.016) == 1.0
+    assert smooth_meter(0.800, 0.8, 0.016) == 0.8
 
 
 def test_fetch_without_daemon_is_offline(tmp_path):
