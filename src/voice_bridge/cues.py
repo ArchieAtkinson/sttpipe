@@ -10,7 +10,9 @@ from typing import Any
 
 TONE_SPECS: dict[str, tuple[int, int]] = {
     "prose": (660, 90),
-    "command": (440, 140),
+    "comment": (520, 90),
+    "thought": (440, 120),
+    "marker": (880, 60),
     "error": (220, 220),
 }
 

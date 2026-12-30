@@ -1,107 +1,121 @@
 # voice-bridge
 
-A small local controller that adds a Prose ⇄ Command voice mode to Helix. Prose dictates raw text through Handy. Command turns a spoken phrase into a deterministic Helix key macro injected with `wtype` — no LLM, no rewriting, no access to Helix's buffer. A Markdown pad file opened in Helix is the workspace for bulk dictation. Markdown is the only format expected.
+A thin local layer on top of **Handy** for tagged voice dictation into Helix. Handy does all listening (capture, Live Preview, final transcription, paste); voice-bridge decides how each finished utterance is written into the Markdown — **prose**, **thought** or **comment** — and injects numbered markers.
+
+No own speech model, no spoken command mode, no LLM.
 
 ## How it works
 
-A user daemon (`voice-bridge serve`) holds the mode and talk-key state. Niri binds call the CLI over a Unix socket. Two keys:
+- **Chunk** = one Handy recording. **Paragraph** = one or more chunks joined until a paragraph boundary.
+- **Tags** are sticky inline areas: default `prose`; drop into `thought` or `comment` and press `prose` to return. A paragraph can mix them.
+- Handy hands us only the finished text (via its transcription hook), so a tag change is a **chunk boundary**: pressing a different tag stops Handy, commits the chunk just spoken under the old tag (inline, trailing space), and restarts Handy under the new tag. Live Preview pauses briefly during that transcribe/paste.
+- `end-paragraph` commits the current chunk with a blank line, restarts Handy, and resets the tag to prose.
+- The talk key toggles a **session**: idle → start Handy recording (plays the current tag's tone); recording → stop, commit the paragraph, end session.
+- While no session is active the hook returns Handy's text untouched, so normal Handy use in other apps is unaffected.
+- `end-paragraph` and tag switches auto-restart Handy after `restart_delay_ms` (default 500 ms) once the hook has committed. If no hook arrives within `finish_timeout_s` (default 15 s) the state falls back to idle with an error tone.
 
-- **Mode key** toggles Prose ⇄ Command, cancels any recording in progress, and plays a distinct tone for each mode (660 Hz prose, 440 Hz command, 220 Hz error).
-- **Talk key** is push-to-talk in the active mode.
+### Output formats
 
-| Mode | Press | Release |
-|---|---|---|
-| Prose | runs `handy --toggle-transcription` | runs `handy --toggle-transcription` again; Handy transcribes and pastes raw text |
-| Command | starts recording microphone audio | stops recording, transcribes locally with Parakeet (`sherpa-onnx`), parses the transcript strictly, injects the matching Helix macro |
+| Tag | Formatted block | Inline chunk | Paragraph-ending chunk |
+|---|---|---|---|
+| prose | `body` | `body ` | `body⏎⏎` |
+| thought | `*body*` (`*` escaped) | `*body* ` | `*body*⏎⏎` |
+| comment | `<!-- body -->` (`--` → `- -`) | `<!-- body --> ` | `<!-- body -->⏎⏎` |
 
-Unmatched speech plays the error tone and types nothing. Handy raw mode only; post-processing stays off and no LLM is ever on the dictation path.
+Example of one mixed paragraph (one line in the Markdown, blank line after):
 
-**Every Command ends in insert mode with no live selection**, so the next Prose dictation is always safe.
+```markdown
+I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue.
+```
 
-| Spoken | Ends in insert mode at |
-|---|---|
-| `delete paragraph` | the deletion point |
-| `move selection to top` / `move selection to bottom` | a new line after the moved block |
-| `go to heading X` | the end of the heading line |
-| `insert at heading X` | a new line under the heading |
-| `go to top of file` / `go to bottom of file` | start / end of the file |
-| `replace X with Y` | your original cursor position |
-| `new paragraph` | the new line |
-| `undo`, `redo`, `save` | the cursor where the command left it |
-| `open pad` | the end of the pad |
+Empty transcript → empty output (state transitions still happen).
 
-Other accepted forms: `remove/kill [the|this|that] paragraph`, `take/put this selection to the top/bottom [of the file/page/document]`, `jump to section X`, `type/write/add at heading X`, `go to the end of the document`, `undo that`, `redo that`, `save file`, `show pad`. Templates are matched case-insensitively after leading fillers and trailing `.?!` are stripped; arguments keep your case. `replace` splits at the first ` with `. Search patterns are regex-escaped; replacement text is typed literally.
+### Markers
+
+- Marker key injects `[M<n>]` at the cursor with `wtype`, then `Escape`, `Ctrl-s` (saves that selection to Helix's jumplist), `i` (re-enters insert at the same caret). **Use it in Helix insert mode**, same rule as dictation.
+- Numbers persist in `$XDG_STATE_HOME/voice-bridge/markers.md` (continuing from the highest `[Mn]` there). A marker pressed while a chunk is in flight is logged when the chunk commits with that chunk's text and tag; otherwise it is logged immediately with `(no utterance)`.
+- Entry format: `- [M3] 2026-12-30 12:34:56 [thought] — the utterance text`
 
 ## Requirements
 
-- Linux with Niri ≥ 26.12 on Wayland (press/release bindings) and a terminal running Helix (Ghostty first; Zellij may interfere with keys and needs testing).
-- Handy installed and **already running** with post-processing off. The controller never launches Handy; a cold-start `--toggle-transcription` would start it and begin recording.
-- PipeWire (`pw-cat`, `pw-play`; PulseAudio fallbacks `parec`, `paplay` work too), `wtype`.
+- Linux with Niri on Wayland; Helix in a terminal (Ghostty first); Handy already running with **post-processing off**; PipeWire (`pw-play`) for cue tones; `wtype` for markers.
 - `uv` and the repository's Nix dev shell (`nix develop` or `direnv allow`).
 
 ## Setup
 
 ```sh
 uv sync
-uv sync --extra asr        # if sherpa-onnx has no wheel for Python 3.14: uv venv --python 3.12 && uv sync --extra asr
-./scripts/fetch-model.sh   # Parakeet int8 model -> ~/.local/share/voice-bridge/models/
-uv run --extra asr voice-bridge serve
+uv run voice-bridge serve          # leave running; creates the socket at $XDG_RUNTIME_DIR/voice-bridge.sock
+uv run voice-bridge install-hook   # writes ~/.local/share/com.pais.handy/hooks/transcription
 ```
 
-Niri binds (`~/.config/niri/config.kdl`). Adjust the checkout path if it moves; `serve` must be running as your user:
+`install-hook` writes a wrapper that execs this venv's Python with `-m voice_bridge hook`; it refuses to overwrite a hook it does not own unless you pass `--force`. The hook sends the utterance to the daemon (10 s timeout) and prints the formatted text; if the daemon is unreachable or replies not-ok it prints Handy's original text, so nothing is lost.
+
+Niri binds (`~/.config/niri/config.kdl`; adjust the checkout path, `serve` must be running):
 
 ```kdl
 binds {
-    Mod+Alt+Space { spawn "/home/archie/empty/.venv/bin/voice-bridge" "mode-toggle"; }
-    Mod+Alt+V {
-        press { spawn "/home/archie/empty/.venv/bin/voice-bridge" "talk-press"; }
-        release { spawn "/home/archie/empty/.venv/bin/voice-bridge" "talk-release"; }
-    }
+    Mod+Alt+1 { spawn "/home/archie/empty/.venv/bin/voice-bridge" "tag" "prose"; }
+    Mod+Alt+2 { spawn "/home/archie/empty/.venv/bin/voice-bridge" "tag" "comment"; }
+    Mod+Alt+3 { spawn "/home/archie/empty/.venv/bin/voice-bridge" "tag" "thought"; }
+    Mod+Alt+V { spawn "/home/archie/empty/.venv/bin/voice-bridge" "session-toggle"; }
+    Mod+Alt+Return { spawn "/home/archie/empty/.venv/bin/voice-bridge" "end-paragraph"; }
+    Mod+Alt+M { spawn "/home/archie/empty/.venv/bin/voice-bridge" "marker"; }
 }
 ```
 
-The daemon creates the pad file and its parent directories at startup.
+Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, error 220. The current tag's tone also plays when a session starts; tag switches and paragraph boundaries reset as described above.
+
+## CLI
+
+```
+voice-bridge serve
+voice-bridge session-toggle        # talk key: start session / stop, commit paragraph, end session
+voice-bridge end-paragraph         # stop, commit with blank line, restart Handy, tag -> prose
+voice-bridge tag {prose,comment,thought}
+voice-bridge marker
+voice-bridge status                # prints "<state> <tag>", e.g. "recording thought"
+voice-bridge hook                  # stdin -> formatted stdout (used by the Handy hook)
+voice-bridge install-hook [--force]
+```
 
 ## Configuration
 
-`~/.config/voice-bridge/config.toml` (all keys optional; `~` is expanded):
+`~/.config/voice-bridge/config.toml` (all keys optional; `~` expanded):
 
 | Key | Default |
 |---|---|
-| `pad_path` | `~/notes/pad.md` |
 | `socket_path` | `$XDG_RUNTIME_DIR/voice-bridge.sock` (else `/tmp/voice-bridge-<uid>.sock`) |
 | `handy_bin` | `handy` |
 | `wtype_bin` | `wtype` |
 | `key_delay_ms` | `25` |
 | `player_cmd` | `["pw-play"]` |
-| `capture_cmd` | `["pw-cat", "--record", "--format", "s16", "--rate", "16000", "--channels", "1"]` |
-| `model_dir` | `$XDG_DATA_HOME/voice-bridge/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8` |
 | `cue_dir` | `$XDG_CACHE_HOME/voice-bridge/cues` |
+| `markers_path` | `$XDG_STATE_HOME/voice-bridge/markers.md` |
+| `restart_delay_ms` | `500` |
+| `finish_timeout_s` | `15.0` |
 
 ## Operating rules and caveats
 
-- At session start, be in Helix insert mode before dictating, as with Handy today. The controller cannot tell insert mode from a literal `i`, so it never sends a bare `i` before Prose.
-- Commands work from insert or normal mode because every macro begins with `Escape`; Helix's default `Escape` in normal mode does not collapse a selection.
-- `move selection` needs a live selection. With only a one-character cursor, that character is cut and moved instead; restoring it may take two `u` presses. The controller cannot see Helix's selection.
-- Wait for Handy's pasted text to appear before issuing a command; its paste is asynchronous and can interleave.
-- There is no cap on command-recording length in v1. Keep command utterances short; `talk-release` is handled serially.
-- `open pad` runs `:open <pad path>` in the current Helix instance.
-- Start `serve` from the dev shell: it sets `LD_LIBRARY_PATH` so `sherpa-onnx`'s native libraries can find `libstdc++.so.6`/`libgomp.so.1` on NixOS. Without it, the first Command fails with `libstdc++.so.6: cannot open shared object file`.
-- Unmatched Command speech still plays the error tone and returns `ok: true`; component failures return `ok: false` with an `error` field, cancel Handy or the capture, and play the error tone.
+- Start dictation sessions with our talk key; do not mix in Handy's own hotkey while a session is active. If Handy is stopped by another route mid-session, the next hook commit is still formatted as a paragraph-ending chunk and resets the session.
+- A tag key changes the tag for the chunk that starts next; the chunk spoken before the key is committed under the old tag.
+- Tag keys and `end-paragraph` are ignored while the daemon is `finishing` (waiting for Handy's hook), and `end-paragraph` does nothing while idle.
+- The marker key types into the focused window and assumes Helix insert mode.
+- Cue playback failures are non-fatal. The first `session-toggle` needs Handy already running.
 
 ## Manual smoke checklist
 
-- `uv run --extra asr voice-bridge serve` starts, creates `~/notes/pad.md`, and leaves no stale socket after Ctrl-C.
-- Mode key flips modes with distinct tones; switching mid-recording cancels Handy/the capture.
-- Hold talk in Prose in a Helix insert buffer: raw text appears after release.
-- Hold talk in Command: `delete paragraph`, `move selection to top` (with a keyboard selection), `go to heading <name>`, `replace <old> with <new>` behave as in the table; a random sentence plays the error tone and types nothing.
-- After every Command, typing a character (no `i`) lands at the listed end position.
+- `uv run voice-bridge serve` starts and removes the socket on Ctrl-C.
+- `install-hook` then a normal Handy dictation outside a session pastes unchanged text.
+- Session: talk key starts Handy (tag tone), speak, `end-paragraph` → paragraph pasted, Handy restarts after the delay, tag returns to prose.
+- Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line, blank line after.
+- Talk key while recording commits the paragraph and ends the session (no restart).
+- Marker: in Helix insert mode, `Mod+Alt+M` inserts `[M1]`, caret stays after it, `Space j` shows the saved spot, `markers.md` gets the entry with the utterance after commit.
+- Cues for prose/comment/thought/marker/error are distinct; a random/unintended state shows the error tone and resets.
 
 ## Development
 
 ```sh
-uv run pytest                # unit tests; integration tests are skipped without helix on PATH
-uv run pytest -m integration # PTY fixtures driving real helix; needs helix (dev shell provides it)
+uv run pytest                # unit tests; integration test is skipped without helix on PATH
+uv run pytest -m integration # PTY fixture proving the marker macro on real helix
 ```
-
-The integration fixtures in `tests/integration/test_helix_macros.py` are the source of truth for macro key sequences and end states.

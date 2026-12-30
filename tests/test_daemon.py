@@ -1,8 +1,11 @@
-from pathlib import Path
+from datetime import datetime
+
 import pytest
-from voice_bridge.daemon import Daemon, Mode
-from voice_bridge.macros import render_action
-from voice_bridge.parser import Action
+from voice_bridge.daemon import Daemon
+from voice_bridge.markers import MarkerStore
+from voice_bridge.wtype import Key, Text
+
+NOW = datetime(2026, 12, 30, 12, 34, 56)
 
 
 class FakeHandy:
@@ -28,35 +31,12 @@ class FakeHandy:
 class FakeInjector:
     def __init__(self):
         self.sent = []
+        self.fail = False
 
     def send(self, steps):
+        if self.fail:
+            raise RuntimeError("wtype missing")
         self.sent.append(list(steps))
-
-
-class FakeCapture:
-    def __init__(self):
-        self.calls = []
-        self.path = Path("/tmp/voice-bridge-test.wav")
-
-    def start(self):
-        self.calls.append("start")
-
-    def stop(self):
-        self.calls.append("stop")
-        return self.path
-
-    def cancel(self):
-        self.calls.append("cancel")
-
-
-class FakeTranscriber:
-    def __init__(self, text="delete paragraph"):
-        self.text = text
-        self.paths = []
-
-    def transcribe(self, wav_path):
-        self.paths.append(wav_path)
-        return self.text
 
 
 class FakeCues:
@@ -67,190 +47,268 @@ class FakeCues:
         self.played.append(cue)
 
 
-@pytest.fixture
-def make(config):
-    def _make(text="delete paragraph"):
-        parts = {
-            "handy": FakeHandy(),
-            "injector": FakeInjector(),
-            "capture": FakeCapture(),
-            "transcriber": FakeTranscriber(text),
-            "cues": FakeCues(),
-        }
-        daemon = Daemon(config, parts["handy"], parts["injector"], lambda: parts["capture"], parts["transcriber"], parts["cues"])
-        return daemon, parts
+class FakeScheduler:
+    def __init__(self):
+        self.timers = []
 
+    def after(self, delay_s, callback):
+        timer = {"delay": delay_s, "callback": callback, "cancelled": False}
+        self.timers.append(timer)
+
+        def cancel():
+            timer["cancelled"] = True
+
+        return cancel
+
+    def pending(self):
+        return [t for t in self.timers if not t["cancelled"]]
+
+    def fire(self, index):
+        timer = self.timers[index]
+        if not timer["cancelled"]:
+            timer["callback"]()
+
+
+@pytest.fixture
+def make(config, tmp_path):
+    def _make():
+        handy = FakeHandy()
+        injector = FakeInjector()
+        cues = FakeCues()
+        scheduler = FakeScheduler()
+        markers = MarkerStore(tmp_path / "state" / "markers.md")
+        daemon = Daemon(config, handy, injector, cues, markers, scheduler=scheduler, now=lambda: NOW)
+        return daemon, {"handy": handy, "injector": injector, "cues": cues, "scheduler": scheduler, "markers": markers}
     return _make
 
 
 def test_initial_status(make):
     daemon, _ = make()
-    assert daemon.status() == {"ok": True, "mode": "prose"}
-    assert daemon.mode is Mode.PROSE
+    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose"}
 
 
-def test_toggle_flips_and_cues(make):
+def test_session_starts_handy_and_cues_tag(make):
     daemon, p = make()
-    assert daemon.mode_toggle() == {"ok": True, "mode": "command"}
-    assert daemon.mode_toggle() == {"ok": True, "mode": "prose"}
-    assert p["cues"].played == ["command", "prose"]
+    assert daemon.session_toggle() == {"ok": True, "state": "recording", "tag": "prose"}
+    assert p["handy"].calls == ["start"]
+    assert p["cues"].played == ["prose"]
 
 
-def test_prose_talk_roundtrip(make):
+def test_session_stops_commits_and_resets(make):
     daemon, p = make()
-    daemon.talk_press()
-    daemon.talk_release()
+    daemon.session_toggle()
+    assert daemon.session_toggle() == {"ok": True, "state": "finishing", "tag": "prose"}
+    assert p["handy"].calls == ["start", "stop"]
+    reply = daemon.commit("Hello.")
+    assert reply == {"ok": True, "state": "idle", "tag": "prose", "text": "Hello.\n\n"}
+    assert p["scheduler"].pending() == []
+
+
+def test_end_paragraph_stops_commits_restarts(make):
+    daemon, p = make()
+    daemon.session_toggle()
+    assert daemon.end_paragraph() == {"ok": True, "state": "finishing", "tag": "prose"}
+    assert p["handy"].calls == ["start", "stop"]
+    reply = daemon.commit("First paragraph.")
+    assert reply == {"ok": True, "state": "finishing", "tag": "prose", "text": "First paragraph.\n\n"}
+    pending = p["scheduler"].pending()
+    assert len(pending) == 1 and pending[0]["delay"] == 0.5
+    p["scheduler"].fire(p["scheduler"].timers.index(pending[0]))
+    assert daemon.status() == {"ok": True, "state": "recording", "tag": "prose"}
+    assert p["handy"].calls == ["start", "stop", "start"]
+
+
+def test_mixed_paragraph_across_tag_switches(make):
+    daemon, p = make()
+    daemon.session_toggle()
+    daemon.tag("thought")
+    out1 = daemon.commit("I had an idea.")["text"]
+    p["scheduler"].fire(p["scheduler"].timers.index(p["scheduler"].pending()[0]))
+    daemon.tag("comment")
+    out2 = daemon.commit("maybe move the opening.")["text"]
+    p["scheduler"].fire(p["scheduler"].timers.index(p["scheduler"].pending()[0]))
+    daemon.tag("prose")
+    out3 = daemon.commit("check this fact.")["text"]
+    p["scheduler"].fire(p["scheduler"].timers.index(p["scheduler"].pending()[0]))
+    daemon.end_paragraph()
+    out4 = daemon.commit("I'll continue.")["text"]
+    assert out1 + out2 + out3 + out4 == (
+        "I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue.\n\n"
+    )
+    assert daemon.status()["tag"] == "prose"
+
+
+def test_tag_switch_commits_old_chunk_inline_and_restarts_under_new_tag(make):
+    daemon, p = make()
+    daemon.session_toggle()
+    assert daemon.tag("thought") == {"ok": True, "state": "finishing", "tag": "thought"}
+    assert p["handy"].calls == ["start", "stop"]
+    assert p["cues"].played == ["prose", "thought"]
+    reply = daemon.commit("Lead in.")
+    assert reply == {"ok": True, "state": "finishing", "tag": "thought", "text": "Lead in. "}
+    p["scheduler"].fire(p["scheduler"].timers.index(p["scheduler"].pending()[0]))
+    assert daemon.status() == {"ok": True, "state": "recording", "tag": "thought"}
+    assert p["handy"].calls == ["start", "stop", "start"]
+    assert daemon.end_paragraph() == {"ok": True, "state": "finishing", "tag": "prose"}
+    reply = daemon.commit("A thought.")
+    assert reply == {"ok": True, "state": "finishing", "tag": "prose", "text": "*A thought.*\n\n"}
+
+
+def test_same_tag_while_recording_is_noop(make):
+    daemon, p = make()
+    daemon.session_toggle()
+    assert daemon.tag("prose") == {"ok": True, "state": "recording", "tag": "prose"}
+    assert p["handy"].calls == ["start"]
+    assert p["cues"].played == ["prose"]
+    assert p["scheduler"].pending() == []
+
+
+def test_tag_while_idle_sets_tag_and_cues(make):
+    daemon, p = make()
+    assert daemon.tag("comment") == {"ok": True, "state": "idle", "tag": "comment"}
+    assert p["cues"].played == ["comment"]
+    assert p["handy"].calls == []
+    daemon.session_toggle()
+    assert p["cues"].played == ["comment", "comment"]
+    assert daemon.status()["tag"] == "comment"
+
+
+def test_tag_while_finishing_is_ignored(make):
+    daemon, p = make()
+    daemon.session_toggle()
+    daemon.end_paragraph()
+    assert daemon.tag("thought") == {"ok": True, "state": "finishing", "tag": "prose"}
+    assert p["cues"].played == ["prose"]
     assert p["handy"].calls == ["start", "stop"]
 
 
-def test_command_roundtrip_injects_macro(make, config):
-    daemon, p = make("delete paragraph")
-    daemon.mode_toggle()
-    daemon.talk_press()
-    assert daemon.talk_release() == {"ok": True, "mode": "command"}
-    assert p["capture"].calls == ["start", "stop"]
-    assert p["transcriber"].paths == [Path("/tmp/voice-bridge-test.wav")]
-    assert p["injector"].sent == [render_action(Action("delete_paragraph"), config)]
-    assert p["cues"].played == ["command"]
-
-
-def test_unknown_command_plays_error_and_injects_nothing(make):
-    daemon, p = make("the quick brown fox")
-    daemon.mode_toggle()
-    daemon.talk_press()
-    assert daemon.talk_release() == {"ok": True, "mode": "command"}
-    assert p["injector"].sent == []
-    assert p["cues"].played == ["command", "error"]
-
-
-def test_double_press_and_stray_release(make):
+def test_end_paragraph_and_toggle_while_not_recording_are_noops(make):
     daemon, p = make()
-    daemon.talk_release()
-    daemon.talk_press()
-    daemon.talk_press()
-    daemon.talk_release()
-    daemon.talk_release()
+    assert daemon.end_paragraph() == {"ok": True, "state": "idle", "tag": "prose"}
+    assert p["handy"].calls == []
+    daemon.session_toggle()
+    daemon.end_paragraph()
+    assert daemon.session_toggle() == {"ok": True, "state": "finishing", "tag": "prose"}
     assert p["handy"].calls == ["start", "stop"]
 
 
-def test_toggle_cancels_prose_recording(make):
+def test_commit_while_idle_passes_through(make):
     daemon, p = make()
-    daemon.talk_press()
-    assert daemon.mode_toggle() == {"ok": True, "mode": "command"}
-    daemon.talk_release()
-    assert p["handy"].calls == ["start", "cancel"]
+    assert daemon.commit("plain handy text") == {"ok": True, "state": "idle", "tag": "prose", "text": "plain handy text"}
+    assert p["cues"].played == []
+    assert p["scheduler"].pending() == []
 
 
-def test_toggle_cancels_command_recording(make):
-    daemon, p = make("delete paragraph")
-    daemon.mode_toggle()
-    daemon.talk_press()
-    assert daemon.mode_toggle() == {"ok": True, "mode": "prose"}
-    daemon.talk_release()
-    assert p["capture"].calls == ["start", "cancel"]
-    assert p["transcriber"].paths == []
-    assert p["injector"].sent == []
-
-
-def test_handy_failure_cancels_and_recovers(make):
+def test_commit_while_recording_from_own_hotkey(make):
     daemon, p = make()
-    daemon.talk_press()
-    p["handy"].fail_on = "stop"
-    assert daemon.talk_release() == {"ok": False, "mode": "prose", "error": "handy stop failed"}
-    assert p["handy"].calls == ["start", "stop", "cancel"]
+    daemon.session_toggle()
+    daemon.tag("thought")  # this would finish; instead test plain recording stop
+    daemon2, p2 = make()
+    daemon2.session_toggle()
+    reply = daemon2.commit("Stopped by itself.")
+    assert reply == {"ok": True, "state": "idle", "tag": "prose", "text": "Stopped by itself.\n\n"}
+    assert p2["handy"].calls == ["start"]
+    assert p2["scheduler"].pending() == []
+
+
+def test_finish_timeout_resets_and_cues_error(make):
+    daemon, p = make()
+    daemon.session_toggle()
+    daemon.end_paragraph()
+    assert len(p["scheduler"].pending()) == 1
+    daemon.tag("thought")  # ignored while finishing
+    daemon.marker()
+    p["scheduler"].fire(p["scheduler"].timers.index(p["scheduler"].pending()[0]))
+    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose"}
+    assert p["cues"].played == ["prose", "marker", "error"]
+    assert "(no utterance)" in (p["markers"].path).read_text(encoding="utf-8")
+
+
+def test_commit_cancels_finish_timer_and_schedules_restart(make):
+    daemon, p = make()
+    daemon.session_toggle()
+    daemon.end_paragraph()
+    finish_timer = p["scheduler"].timers[0]
+    daemon.commit("Done.")
+    assert finish_timer["cancelled"] is True
+    pending = p["scheduler"].pending()
+    assert len(pending) == 1 and pending[0]["delay"] == 0.5
+    assert daemon.status()["state"] == "finishing"
+    p["scheduler"].fire(p["scheduler"].timers.index(pending[0]))
+    assert daemon.status()["state"] == "recording"
+
+
+def test_marker_when_idle_inserts_token_and_logs(make):
+    daemon, p = make()
+    assert daemon.marker() == {"ok": True, "state": "idle", "tag": "prose", "marker": 1}
+    assert p["injector"].sent == [[Text("[M1]"), Key("Escape"), Key("s", ("ctrl",)), Text("i")]]
+    assert p["cues"].played == ["marker"]
+    line = (p["markers"].path).read_text(encoding="utf-8").splitlines()[-1]
+    assert line == "- [M1] 2026-12-30 12:34:56 [prose] \u2014 (no utterance)"
+    assert daemon.marker()["marker"] == 2
+
+
+def test_marker_during_chunk_is_logged_with_chunk_text_and_tag(make):
+    daemon, p = make()
+    daemon.session_toggle()
+    daemon.tag("thought")
+    daemon.commit("Lead in.")
+    p["scheduler"].fire(p["scheduler"].timers.index(p["scheduler"].pending()[0]))
+    assert daemon.status() == {"ok": True, "state": "recording", "tag": "thought"}
+    assert daemon.marker()["marker"] == 1
+    daemon.end_paragraph()
+    assert p["markers"].path.exists() is False
+    daemon.commit("A thought worth keeping.")
+    lines = p["markers"].path.read_text(encoding="utf-8").splitlines()
+    assert lines[-1] == "- [M1] 2026-12-30 12:34:56 [thought] \u2014 A thought worth keeping."
+
+
+def test_handy_start_failure_reports_and_recovers(make):
+    daemon, p = make()
+    p["handy"].fail_on = "start"
+    assert daemon.session_toggle() == {"ok": False, "state": "idle", "tag": "prose", "error": "handy start failed"}
     assert p["cues"].played == ["error"]
     p["handy"].fail_on = None
-    daemon.talk_press()
-    daemon.talk_release()
-    assert p["handy"].calls == ["start", "stop", "cancel", "start", "stop"]
+    assert daemon.session_toggle()["ok"] is True
+    assert daemon.status()["state"] == "recording"
 
 
-def test_transcriber_failure_errors_and_recovers(make, config):
+def test_handy_stop_failure_reports_cancels_and_recovers(make):
     daemon, p = make()
-
-    def boom(_):
-        raise RuntimeError("asr exploded")
-
-    p["transcriber"].transcribe = boom
-    daemon.mode_toggle()
-    daemon.talk_press()
-    assert daemon.talk_release() == {"ok": False, "mode": "command", "error": "asr exploded"}
-    assert p["cues"].played == ["command", "error"]
-    p["transcriber"].transcribe = lambda _: "delete paragraph"
-    daemon.talk_press()
-    daemon.talk_release()
-    assert p["injector"].sent == [render_action(Action("delete_paragraph"), config)]
+    daemon.session_toggle()
+    p["handy"].fail_on = "stop"
+    assert daemon.end_paragraph() == {"ok": False, "state": "idle", "tag": "prose", "error": "handy stop failed"}
+    assert p["handy"].calls == ["start", "stop", "cancel"]
+    assert p["cues"].played == ["prose", "error"]
+    assert p["scheduler"].pending() == []
+    p["handy"].fail_on = None
+    daemon.session_toggle()
+    assert daemon.status()["state"] == "recording"
 
 
-def test_capture_stop_failure_cancels_and_recovers(make, config):
-    daemon, p = make("delete paragraph")
-
-    def boom():
-        p["capture"].calls.append("stop")
-        raise RuntimeError("stop failed")
-
-    p["capture"].stop = boom
-    daemon.mode_toggle()
-    daemon.talk_press()
-    assert daemon.talk_release() == {"ok": False, "mode": "command", "error": "stop failed"}
-    assert p["capture"].calls == ["start", "stop", "cancel"]
-    assert p["cues"].played == ["command", "error"]
-    p["capture"].stop = lambda: (p["capture"].calls.append("stop") or p["capture"].path)
-    daemon.talk_press()
-    daemon.talk_release()
-    assert p["injector"].sent == [render_action(Action("delete_paragraph"), config)]
-
-
-def test_command_recording_is_deleted_on_success(make, tmp_path):
-    daemon, p = make("delete paragraph")
-    wav = tmp_path / "cmd.wav"
-    wav.write_bytes(b"audio")
-    p["capture"].path = wav
-    daemon.mode_toggle()
-    daemon.talk_press()
-    daemon.talk_release()
-    assert not wav.exists()
-
-
-def test_command_recording_is_deleted_on_no_match(make, tmp_path):
-    daemon, p = make("not a command")
-    wav = tmp_path / "cmd.wav"
-    wav.write_bytes(b"audio")
-    p["capture"].path = wav
-    daemon.mode_toggle()
-    daemon.talk_press()
-    daemon.talk_release()
-    assert not wav.exists()
-
-
-def test_command_recording_is_deleted_on_asr_failure(make, tmp_path):
-    daemon, p = make("delete paragraph")
-    wav = tmp_path / "cmd.wav"
-    wav.write_bytes(b"audio")
-    p["capture"].path = wav
-
-    def boom(_):
-        raise RuntimeError("asr exploded")
-
-    p["transcriber"].transcribe = boom
-    daemon.mode_toggle()
-    daemon.talk_press()
-    assert daemon.talk_release() == {"ok": False, "mode": "command", "error": "asr exploded"}
-    assert not wav.exists()
-
-
-def test_injector_failure_errors_and_recovers(make, config):
+def test_restart_failure_reports_cancels(make):
     daemon, p = make()
+    daemon.session_toggle()
+    daemon.end_paragraph()
+    p["handy"].fail_on = "start"
+    daemon.commit("Next.")
+    p["scheduler"].fire(p["scheduler"].timers.index(p["scheduler"].pending()[0]))
+    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose"}
+    assert p["handy"].calls == ["start", "stop", "start", "cancel"]
+    assert p["cues"].played == ["prose", "error"]
 
-    def boom(steps):
-        raise RuntimeError("wtype missing")
 
-    p["injector"].send = boom
-    daemon.mode_toggle()
-    daemon.talk_press()
-    assert daemon.talk_release() == {"ok": False, "mode": "command", "error": "wtype missing"}
-    assert p["cues"].played == ["command", "error"]
-    p["injector"].send = lambda steps: p["injector"].sent.append(list(steps))
-    daemon.talk_press()
-    daemon.talk_release()
-    assert p["injector"].sent == [render_action(Action("delete_paragraph"), config)]
+def test_marker_injector_failure_reports(make):
+    daemon, p = make()
+    p["injector"].fail = True
+    reply = daemon.marker()
+    assert reply["ok"] is False and reply["error"] == "wtype missing"
+    assert p["cues"].played == ["error"]
+
+
+def test_invalid_tag_reports_error(make):
+    daemon, p = make()
+    reply = daemon.tag("aside")
+    assert reply["ok"] is False and "unknown tag" in reply["error"]
+    assert daemon.status()["tag"] == "prose"
+    assert p["cues"].played == ["error"]

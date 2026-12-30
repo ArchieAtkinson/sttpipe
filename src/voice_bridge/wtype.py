@@ -3,9 +3,22 @@ from __future__ import annotations
 import subprocess
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol
 
-from voice_bridge.macros import Key, Step, Text
+
+@dataclass(frozen=True)
+class Key:
+    name: str
+    mods: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Text:
+    text: str
+
+
+Step = Key | Text
 
 
 class Injector(Protocol):

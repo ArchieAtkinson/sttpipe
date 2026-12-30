@@ -5,9 +5,6 @@ description = "Voice mode controller for Helix"
 requires-python = ">=3.12"
 dependencies = []
 
-[project.optional-dependencies]
-asr = ["sherpa-onnx>=1.12"]
-
 [project.scripts]
 voice-bridge = "voice_bridge.cli:main"
 

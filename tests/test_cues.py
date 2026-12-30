@@ -17,10 +17,10 @@ def test_write_tone_shape(tmp_path):
 def test_play_writes_and_invokes_player(tmp_path):
     calls = []
     player = CuePlayer(["pw-play"], tmp_path, run=lambda argv, check: calls.append(argv))
-    player.play("prose")
-    assert calls == [["pw-play", str(tmp_path / "prose.wav")]]
-    assert (tmp_path / "prose.wav").exists()
-    assert set(TONE_SPECS) == {"prose", "command", "error"}
+    player.play("thought")
+    assert calls == [["pw-play", str(tmp_path / "thought.wav")]]
+    assert (tmp_path / "thought.wav").exists()
+    assert set(TONE_SPECS) == {"prose", "comment", "thought", "marker", "error"}
 
 
 def test_unknown_cue_raises_and_player_failure_is_swallowed(tmp_path):

@@ -1,7 +1,6 @@
 import subprocess
 import pytest
-from voice_bridge.macros import Key, Text
-from voice_bridge.wtype import WtypeInjector
+from voice_bridge.wtype import Key, Text, WtypeInjector
 
 
 def test_sends_keys_and_text_in_order():

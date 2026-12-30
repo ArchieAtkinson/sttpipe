@@ -1,29 +1,43 @@
 import threading
 import time
+
 import pytest
 from voice_bridge.server import Server, send_command
 
 
 class FakeDaemon:
     def __init__(self):
-        self.mode = "prose"
+        self.state = "idle"
+        self.current_tag = "prose"
         self.calls = []
 
+    def _reply(self, **extra):
+        return {"ok": True, "state": self.state, "tag": self.current_tag, **extra}
+
     def status(self):
-        return {"ok": True, "mode": self.mode}
+        return self._reply()
 
-    def mode_toggle(self):
+    def session_toggle(self):
         self.calls.append("toggle")
-        self.mode = "command" if self.mode == "prose" else "prose"
-        return self.status()
+        self.state = "recording" if self.state == "idle" else "idle"
+        return self._reply()
 
-    def talk_press(self):
-        self.calls.append("press")
-        return self.status()
+    def end_paragraph(self):
+        self.calls.append("end-paragraph")
+        return self._reply()
 
-    def talk_release(self):
-        self.calls.append("release")
-        return self.status()
+    def tag(self, name):
+        self.calls.append(f"tag:{name}")
+        self.current_tag = name
+        return self._reply()
+
+    def marker(self):
+        self.calls.append("marker")
+        return self._reply(marker=1)
+
+    def commit(self, text):
+        self.calls.append(f"commit:{text}")
+        return self._reply(text=f"<{text}>")
 
 
 @pytest.fixture
@@ -41,9 +55,11 @@ def running(tmp_path):
 
 def test_roundtrip(running):
     sock, daemon = running
-    assert send_command(sock, "mode-toggle") == {"ok": True, "mode": "command"}
-    assert send_command(sock, "talk-press") == {"ok": True, "mode": "command"}
-    assert daemon.calls == ["toggle", "press"]
+    assert send_command(sock, "session-toggle") == {"ok": True, "state": "recording", "tag": "prose"}
+    assert send_command(sock, "tag", tag="thought") == {"ok": True, "state": "recording", "tag": "thought"}
+    assert send_command(sock, "marker") == {"ok": True, "state": "recording", "tag": "thought", "marker": 1}
+    assert send_command(sock, "commit", text="hi") == {"ok": True, "state": "recording", "tag": "thought", "text": "<hi>"}
+    assert daemon.calls == ["toggle", "tag:thought", "marker", "commit:hi"]
 
 
 def test_unknown_command(running):
@@ -57,18 +73,18 @@ def test_requests_are_serialized(tmp_path):
     done = threading.Event()
 
     class SlowDaemon(FakeDaemon):
-        def talk_release(self):
+        def end_paragraph(self):
             entered.set()
             gate.wait(5)
             done.set()
-            return self.status()
+            return self._reply()
 
     sock = tmp_path / "vb.sock"
     server = Server(sock, SlowDaemon())
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     try:
-        first = threading.Thread(target=lambda: send_command(sock, "talk-release"), daemon=True)
+        first = threading.Thread(target=lambda: send_command(sock, "end-paragraph"), daemon=True)
         first.start()
         assert entered.wait(2)
         second = threading.Thread(target=lambda: send_command(sock, "status"), daemon=True)
@@ -93,7 +109,7 @@ def test_stale_socket_file_is_replaced(tmp_path):
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     try:
-        assert send_command(sock, "status") == {"ok": True, "mode": "prose"}
+        assert send_command(sock, "status") == {"ok": True, "state": "idle", "tag": "prose"}
     finally:
         server.shutdown()
         server.server_close()

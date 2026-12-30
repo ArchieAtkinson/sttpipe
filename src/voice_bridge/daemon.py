@@ -1,18 +1,29 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
-from enum import StrEnum
-from pathlib import Path
-from typing import Any
+from datetime import datetime
+from typing import Any, Protocol
 
 from voice_bridge.config import Config
-from voice_bridge.macros import render_action
-from voice_bridge.parser import parse_command
+from voice_bridge.formatting import TAGS, format_chunk
+from voice_bridge.wtype import Key, Text
+
+IDLE = "idle"
+RECORDING = "recording"
+FINISHING = "finishing"
 
 
-class Mode(StrEnum):
-    PROSE = "prose"
-    COMMAND = "command"
+class Scheduler(Protocol):
+    def after(self, delay_s: float, callback: Callable[[], None]) -> Callable[[], None]: ...
+
+
+class ThreadScheduler:
+    def after(self, delay_s: float, callback: Callable[[], None]) -> Callable[[], None]:
+        timer = threading.Timer(delay_s, callback)
+        timer.daemon = True
+        timer.start()
+        return timer.cancel
 
 
 class Daemon:
@@ -21,103 +32,213 @@ class Daemon:
         config: Config,
         handy: Any,
         injector: Any,
-        capture_factory: Callable[[], Any],
-        transcriber: Any,
         cues: Any,
+        markers: Any,
+        scheduler: Scheduler | None = None,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
         self.handy = handy
         self.injector = injector
-        self.capture_factory = capture_factory
-        self.transcriber = transcriber
         self.cues = cues
-        self.mode = Mode.PROSE
-        self._active: str | None = None
-        self._capture: Any = None
+        self.markers = markers
+        self._scheduler = scheduler or ThreadScheduler()
+        self._now = now or datetime.now
+        self._lock = threading.RLock()
+        self.state = IDLE
+        self._tag = "prose"
+        self._chunk_tag: str | None = None
+        self._paragraph_end = False
+        self._restart_with: str | None = None
+        self._finish_cancel: Callable[[], None] | None = None
+        self._restart_cancel: Callable[[], None] | None = None
+        self._pending_markers: list[int] = []
 
-    def _reply(self, ok: bool = True, error: str | None = None) -> dict[str, Any]:
-        reply: dict[str, Any] = {"ok": ok, "mode": self.mode.value}
+    # ---- helpers -------------------------------------------------------
+    def _reply(self, ok: bool = True, error: str | None = None, **extra: Any) -> dict[str, Any]:
+        reply: dict[str, Any] = {"ok": ok, "state": self.state, "tag": self._tag}
         if error is not None:
             reply["error"] = error
+        reply.update(extra)
         return reply
 
+    def _cancel(self, attr: str) -> None:
+        cancel = getattr(self, attr)
+        setattr(self, attr, None)
+        if cancel is not None:
+            try:
+                cancel()
+            except Exception:
+                pass
+
+    def _log_pending(self, tag: str, text: str) -> None:
+        for number in self._pending_markers:
+            self.markers.log(number, tag, text, now=self._now())
+        self._pending_markers.clear()
+
     def _fail(self, exc: Exception) -> dict[str, Any]:
-        capture, self._capture = self._capture, None
-        active, self._active = self._active, None
-        if active == "prose":
-            try:
-                self.handy.cancel()
-            except Exception:
-                pass
-        if capture is not None:
-            try:
-                capture.cancel()
-            except Exception:
-                pass
+        self._cancel("_finish_cancel")
+        self._cancel("_restart_cancel")
+        tag = self._chunk_tag or self._tag
+        try:
+            self._log_pending(tag, "")
+        except Exception:
+            self._pending_markers.clear()
+        try:
+            self.handy.cancel()
+        except Exception:
+            pass
+        self.state = IDLE
+        self._tag = "prose"
+        self._chunk_tag = None
+        self._paragraph_end = False
+        self._restart_with = None
         try:
             self.cues.play("error")
         except Exception:
             pass
         return self._reply(False, str(exc))
 
-    def status(self) -> dict[str, Any]:
-        return self._reply(True)
+    def _begin_finish(self, chunk_tag: str, paragraph_end: bool, restart_with: str | None, next_tag: str) -> None:
+        self._cancel("_restart_cancel")
+        self._cancel("_finish_cancel")
+        self.state = FINISHING
+        self._chunk_tag = chunk_tag
+        self._paragraph_end = paragraph_end
+        self._restart_with = restart_with
+        self._tag = next_tag
+        self._finish_cancel = self._scheduler.after(self.config.finish_timeout_s, self._on_finish_timeout)
+        self.handy.stop()
 
-    def mode_toggle(self) -> dict[str, Any]:
-        try:
-            if self._active == "prose":
-                self.handy.cancel()
-            elif self._active == "command" and self._capture is not None:
-                self._capture.cancel()
-            self._active = None
-            self._capture = None
-            self.mode = Mode.COMMAND if self.mode is Mode.PROSE else Mode.PROSE
-            self.cues.play(self.mode.value)
-            return self._reply(True)
-        except Exception as exc:
-            return self._fail(exc)
+    def _schedule_restart(self) -> None:
+        self._cancel("_restart_cancel")
+        self._restart_cancel = self._scheduler.after(self.config.restart_delay_ms / 1000, self._on_restart)
 
-    def talk_press(self) -> dict[str, Any]:
-        try:
-            if self._active is not None:
-                return self._reply(True)
-            if self.mode is Mode.PROSE:
-                self.handy.start()
-                self._active = "prose"
-            else:
-                capture = self.capture_factory()
-                self._capture = capture
-                capture.start()
-                self._active = "command"
-            return self._reply(True)
-        except Exception as exc:
-            return self._fail(exc)
-
-    def talk_release(self) -> dict[str, Any]:
-        try:
-            if self._active is None:
-                return self._reply(True)
-            if self._active == "prose":
-                self.handy.stop()
-                self._active = None
-                return self._reply(True)
-
-            capture = self._capture
-            self._active = None
-            if capture is None:
-                raise RuntimeError("no active capture")
-            wav = capture.stop()
-            self._capture = None
+    def _on_restart(self) -> None:
+        with self._lock:
+            self._restart_cancel = None
+            if self.state != FINISHING or self._restart_with is None:
+                return
+            self._restart_with = None
             try:
-                text = self.transcriber.transcribe(wav)
-            finally:
-                Path(wav).unlink(missing_ok=True)
-            action = parse_command(text)
-            if action is None:
+                self.handy.start()
+                self.state = RECORDING
+            except Exception as exc:
+                self._fail(exc)
+
+    def _on_finish_timeout(self) -> None:
+        with self._lock:
+            self._finish_cancel = None
+            if self.state != FINISHING:
+                return
+            tag = self._chunk_tag or self._tag
+            try:
+                self._log_pending(tag, "")
+            except Exception:
+                pass
+            self._cancel("_restart_cancel")
+            self.state = IDLE
+            self._tag = "prose"
+            self._chunk_tag = None
+            self._paragraph_end = False
+            self._restart_with = None
+            try:
                 self.cues.play("error")
-                return self._reply(True)
-            steps = render_action(action, self.config)
-            self.injector.send(steps)
+            except Exception:
+                pass
+
+    # ---- commands ------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        with self._lock:
             return self._reply(True)
-        except Exception as exc:
-            return self._fail(exc)
+
+    def session_toggle(self) -> dict[str, Any]:
+        with self._lock:
+            try:
+                if self.state == IDLE:
+                    self.handy.start()
+                    self.state = RECORDING
+                    self.cues.play(self._tag)
+                    return self._reply(True)
+                if self.state == RECORDING:
+                    self._begin_finish(self._tag, paragraph_end=True, restart_with=None, next_tag="prose")
+                    return self._reply(True)
+                return self._reply(True)
+            except Exception as exc:
+                return self._fail(exc)
+
+    def end_paragraph(self) -> dict[str, Any]:
+        with self._lock:
+            try:
+                if self.state != RECORDING:
+                    return self._reply(True)
+                self._begin_finish(self._tag, paragraph_end=True, restart_with="prose", next_tag="prose")
+                return self._reply(True)
+            except Exception as exc:
+                return self._fail(exc)
+
+    def tag(self, name: str) -> dict[str, Any]:
+        with self._lock:
+            try:
+                if name not in TAGS:
+                    raise ValueError(f"unknown tag: {name!r}")
+                if self.state == FINISHING or name == self._tag:
+                    return self._reply(True)
+                old = self._tag
+                self._tag = name
+                self.cues.play(name)
+                if self.state == RECORDING:
+                    self._begin_finish(old, paragraph_end=False, restart_with=name, next_tag=name)
+                return self._reply(True)
+            except Exception as exc:
+                return self._fail(exc)
+
+    def commit(self, text: str) -> dict[str, Any]:
+        with self._lock:
+            try:
+                if self.state == IDLE:
+                    return self._reply(True, text=text)
+
+                if self.state == RECORDING:
+                    chunk_tag = self._tag
+                    paragraph_end = True
+                    restart_with = None
+                    self.state = IDLE
+                    self._tag = "prose"
+                    self._chunk_tag = None
+                    self._paragraph_end = False
+                    self._restart_with = None
+                else:
+                    chunk_tag = self._chunk_tag or self._tag
+                    paragraph_end = self._paragraph_end
+                    restart_with = self._restart_with
+                    self._cancel("_finish_cancel")
+                    self._chunk_tag = None
+                    self._paragraph_end = False
+                    if restart_with is None:
+                        self.state = IDLE
+                        self._restart_with = None
+
+                formatted = format_chunk(text, chunk_tag, paragraph_end=paragraph_end)
+                self._log_pending(chunk_tag, text)
+
+                if self.state == FINISHING and restart_with is not None:
+                    self._restart_with = restart_with
+                    self._schedule_restart()
+                return self._reply(True, text=formatted)
+            except Exception as exc:
+                return self._fail(exc)
+
+    def marker(self) -> dict[str, Any]:
+        with self._lock:
+            try:
+                number = self.markers.next_number()
+                self.injector.send([Text(f"[M{number}]"), Key("Escape"), Key("s", ("ctrl",)), Text("i")])
+                if self.state in (RECORDING, FINISHING):
+                    self._pending_markers.append(number)
+                else:
+                    self.markers.log(number, self._tag, "", now=self._now())
+                self.cues.play("marker")
+                return self._reply(True, marker=number)
+            except Exception as exc:
+                return self._fail(exc)

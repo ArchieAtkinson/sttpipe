@@ -8,15 +8,19 @@ from pathlib import Path
 from typing import Any
 
 COMMANDS = {
-    "mode-toggle": "mode_toggle",
-    "talk-press": "talk_press",
-    "talk-release": "talk_release",
+    "session-toggle": "session_toggle",
+    "end-paragraph": "end_paragraph",
+    "marker": "marker",
     "status": "status",
 }
 
 
 def dispatch(daemon: Any, request: Any) -> dict[str, Any]:
     cmd = request.get("cmd") if isinstance(request, dict) else None
+    if cmd == "commit":
+        return daemon.commit(str(request.get("text", "")))
+    if cmd == "tag":
+        return daemon.tag(str(request.get("tag", "")))
     method = COMMANDS.get(cmd) if isinstance(cmd, str) else None
     if method is None:
         return {"ok": False, "error": f"unknown command: {cmd}"}
@@ -53,11 +57,12 @@ class Server(socketserver.UnixStreamServer):
             pass
 
 
-def send_command(socket_path: Path, command: str, timeout: float = 15.0) -> dict[str, Any]:
+def send_command(socket_path: Path, command: str, timeout: float = 15.0, **fields: Any) -> dict[str, Any]:
+    request = {"cmd": command, **fields}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(str(socket_path))
-        sock.sendall((json.dumps({"cmd": command}) + "\n").encode("utf-8"))
+        sock.sendall((json.dumps(request) + "\n").encode("utf-8"))
         chunks = bytearray()
         while not chunks.endswith(b"\n"):
             data = sock.recv(65536)
