@@ -27,9 +27,15 @@ use tiny_skia::{
     Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-const PANEL_WIDTH: u32 = 300;
-const PANEL_HEIGHT: u32 = 210;
+const PANEL_WIDTH: u32 = 232;
+const HEADER_HEIGHT: u32 = 48;
+const ROW_HEIGHT: u32 = 16;
+const BOTTOM_PADDING: u32 = 10;
 const MAX_BUFFER_SCALE: u32 = 4;
+
+fn panel_height(bind_count: usize) -> u32 {
+    HEADER_HEIGHT + bind_count as u32 * ROW_HEIGHT + BOTTOM_PADDING
+}
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const METER_FRAME: Duration = Duration::from_millis(16);
 const METER_FRAME_S: f32 = 0.016;
@@ -131,7 +137,11 @@ impl LayerShellHandler for App {
     ) {
         let (width, height) = configure.new_size;
         self.width = if width == 0 { PANEL_WIDTH } else { width };
-        self.height = if height == 0 { PANEL_HEIGHT } else { height };
+        self.height = if height == 0 {
+            panel_height(self.binds.len())
+        } else {
+            height
+        };
         self.configured = true;
         self.needs_redraw = true;
     }
@@ -228,7 +238,7 @@ fn fill_rounded(
 fn draw_panel_frame(pixmap: &mut Pixmap, width: u32, height: u32, scale: f32) {
     let w = width as f32 / scale;
     let h = height as f32 / scale;
-    let Some(path) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, 12.0) else {
+    let Some(path) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, 10.0) else {
         return;
     };
     let transform = Transform::from_scale(scale, scale);
@@ -337,10 +347,10 @@ fn render_panel(
     let colors = palette(&view.style);
     draw_panel_frame(pixmap, width, height, scale);
 
-    let padding = 14.0_f32;
-    let dot_x = padding + 4.0;
-    let dot_y = padding + 8.0;
-    if let Some(circle) = PathBuilder::from_circle(dot_x, dot_y, 4.0) {
+    let padding = 10.0_f32;
+    let dot_x = padding + 3.5;
+    let dot_y = padding + 6.0;
+    if let Some(circle) = PathBuilder::from_circle(dot_x, dot_y, 3.5) {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(colors.dot.0, colors.dot.1, colors.dot.2, 255));
         pixmap.fill_path(
@@ -355,38 +365,39 @@ fn render_panel(
         pixmap,
         font,
         &view.headline,
-        padding + 16.0,
-        padding + 12.0,
-        13.0,
+        padding + 14.0,
+        padding + 10.0,
+        12.0,
         colors.headline,
         1.0,
         scale,
     );
 
-    let caption_baseline = 48.0;
+    let caption_baseline = 36.0;
     draw_text(
         pixmap,
         font,
         "INPUT",
         padding,
         caption_baseline,
-        10.0,
+        9.0,
         (143, 150, 163),
         1.0,
         scale,
     );
-    let bar_x = padding + 40.0;
-    let bar_y = 39.0;
+    let bar_x = padding + 34.0;
+    let bar_y = 28.0;
     let logical_width = width as f32 / scale;
     let bar_width = (logical_width - bar_x - padding).max(0.0);
-    let bar_height = 8.0_f32;
+    let bar_height = 6.0_f32;
+    let bar_radius = 3.0_f32;
     fill_rounded(
         pixmap,
         bar_x,
         bar_y,
         bar_width,
         bar_height,
-        4.0,
+        bar_radius,
         Color::from_rgba8(255, 255, 255, 20),
         scale,
     );
@@ -399,7 +410,7 @@ fn render_panel(
             bar_y,
             progress_width,
             bar_height,
-            4.0_f32.min(progress_width / 2.0),
+            bar_radius.min(progress_width / 2.0),
             Color::from_rgba8(
                 colors.progress.0,
                 colors.progress.1,
@@ -410,9 +421,9 @@ fn render_panel(
         );
     }
 
-    let rows_top = 68.0_f32;
-    let row_height = 20.0_f32;
-    let action_x = 160.0_f32;
+    let rows_top = HEADER_HEIGHT as f32;
+    let row_height = ROW_HEIGHT as f32;
+    let action_x = padding + 108.0;
     let logical_height = height as f32 / scale;
     for (row, (keys, label)) in binds.iter().enumerate() {
         let baseline = rows_top + row as f32 * row_height + 10.0;
@@ -425,7 +436,7 @@ fn render_panel(
             keys,
             padding,
             baseline,
-            12.0,
+            11.0,
             (196, 181, 253),
             1.0,
             scale,
@@ -436,7 +447,7 @@ fn render_panel(
             label,
             action_x,
             baseline,
-            12.0,
+            11.0,
             (215, 218, 224),
             1.0,
             scale,
@@ -540,8 +551,9 @@ pub fn run(config: &Config) -> Result<(), String> {
         Some("voice-bridge-overlay"),
         None,
     );
+    let height = panel_height(binds.len());
     layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
-    layer.set_size(PANEL_WIDTH, PANEL_HEIGHT);
+    layer.set_size(PANEL_WIDTH, height);
     layer.set_margin(0, 24, 24, 0);
     layer.set_exclusive_zone(0);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -552,7 +564,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     debug_log(debug, "layer surface created");
 
     let pool = SlotPool::new(
-        (PANEL_WIDTH as usize * PANEL_HEIGHT as usize * 4 * MAX_BUFFER_SCALE as usize) * 2,
+        (PANEL_WIDTH as usize * height as usize * 4 * MAX_BUFFER_SCALE as usize) * 2,
         &shm,
     )
     .map_err(|error| format!("failed to allocate Wayland shared memory pool: {error}"))?;
@@ -574,7 +586,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         meter: 0.0,
         meter_target: 0.0,
         width: PANEL_WIDTH,
-        height: PANEL_HEIGHT,
+        height,
         configured: false,
         needs_redraw: false,
         closed: false,
