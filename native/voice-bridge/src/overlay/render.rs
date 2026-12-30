@@ -27,14 +27,38 @@ use tiny_skia::{
     Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-const PANEL_WIDTH: u32 = 232;
-const HEADER_HEIGHT: u32 = 48;
-const ROW_HEIGHT: u32 = 16;
+const MIN_PANEL_WIDTH: u32 = 240;
+const HEADER_HEIGHT: u32 = 58;
+const BINDS_HEIGHT: u32 = 38;
 const BOTTOM_PADDING: u32 = 10;
+const SIDE_PADDING: f32 = 12.0;
+const CELL_GAP: f32 = 14.0;
+const CELL_PADDING: f32 = 10.0;
+const KEY_FONT_PX: f32 = 12.0;
+const LABEL_FONT_PX: f32 = 12.0;
 const MAX_BUFFER_SCALE: u32 = 4;
 
-fn panel_height(bind_count: usize) -> u32 {
-    HEADER_HEIGHT + bind_count as u32 * ROW_HEIGHT + BOTTOM_PADDING
+fn mono_width(text: &str, px: f32) -> f32 {
+    text.chars().count() as f32 * px * 0.6
+}
+
+fn bind_cell_width(keys: &str, label: &str) -> f32 {
+    mono_width(keys, KEY_FONT_PX).max(mono_width(label, LABEL_FONT_PX)) + CELL_PADDING
+}
+
+fn panel_width(binds: &[(String, String)]) -> u32 {
+    let cells: f32 = binds
+        .iter()
+        .map(|(keys, label)| bind_cell_width(keys, label))
+        .sum();
+    let gaps = CELL_GAP * binds.len().saturating_sub(1) as f32;
+    (SIDE_PADDING * 2.0 + cells + gaps)
+        .ceil()
+        .max(MIN_PANEL_WIDTH as f32) as u32
+}
+
+fn panel_height() -> u32 {
+    HEADER_HEIGHT + BINDS_HEIGHT + BOTTOM_PADDING
 }
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const METER_FRAME: Duration = Duration::from_millis(16);
@@ -136,12 +160,12 @@ impl LayerShellHandler for App {
         _serial: u32,
     ) {
         let (width, height) = configure.new_size;
-        self.width = if width == 0 { PANEL_WIDTH } else { width };
-        self.height = if height == 0 {
-            panel_height(self.binds.len())
+        self.width = if width == 0 {
+            panel_width(&self.binds)
         } else {
-            height
+            width
         };
+        self.height = if height == 0 { panel_height() } else { height };
         self.configured = true;
         self.needs_redraw = true;
     }
@@ -347,10 +371,10 @@ fn render_panel(
     let colors = palette(&view.style);
     draw_panel_frame(pixmap, width, height, scale);
 
-    let padding = 10.0_f32;
-    let dot_x = padding + 3.5;
-    let dot_y = padding + 6.0;
-    if let Some(circle) = PathBuilder::from_circle(dot_x, dot_y, 3.5) {
+    let padding = SIDE_PADDING;
+    let dot_x = padding + 4.0;
+    let dot_y = padding + 8.0;
+    if let Some(circle) = PathBuilder::from_circle(dot_x, dot_y, 4.0) {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(colors.dot.0, colors.dot.1, colors.dot.2, 255));
         pixmap.fill_path(
@@ -365,32 +389,32 @@ fn render_panel(
         pixmap,
         font,
         &view.headline,
-        padding + 14.0,
-        padding + 10.0,
-        12.0,
+        padding + 16.0,
+        padding + 13.0,
+        15.0,
         colors.headline,
         1.0,
         scale,
     );
 
-    let caption_baseline = 36.0;
+    let caption_baseline = 44.0;
     draw_text(
         pixmap,
         font,
         "INPUT",
         padding,
         caption_baseline,
-        9.0,
+        10.0,
         (143, 150, 163),
         1.0,
         scale,
     );
-    let bar_x = padding + 34.0;
-    let bar_y = 28.0;
+    let bar_x = padding + 40.0;
+    let bar_y = 35.0;
     let logical_width = width as f32 / scale;
     let bar_width = (logical_width - bar_x - padding).max(0.0);
-    let bar_height = 6.0_f32;
-    let bar_radius = 3.0_f32;
+    let bar_height = 7.0_f32;
+    let bar_radius = 3.5_f32;
     fill_rounded(
         pixmap,
         bar_x,
@@ -422,36 +446,34 @@ fn render_panel(
     }
 
     let rows_top = HEADER_HEIGHT as f32;
-    let row_height = ROW_HEIGHT as f32;
-    let action_x = padding + 108.0;
-    let logical_height = height as f32 / scale;
-    for (row, (keys, label)) in binds.iter().enumerate() {
-        let baseline = rows_top + row as f32 * row_height + 10.0;
-        if baseline + 4.0 > logical_height {
-            break;
-        }
+    let mut x = padding;
+    for (keys, label) in binds {
+        let cell_width = bind_cell_width(keys, label);
+        let key_width = mono_width(keys, KEY_FONT_PX);
         draw_text(
             pixmap,
             font,
             keys,
-            padding,
-            baseline,
-            11.0,
+            x + (cell_width - key_width) / 2.0,
+            rows_top + 14.0,
+            KEY_FONT_PX,
             (196, 181, 253),
             1.0,
             scale,
         );
+        let label_width = mono_width(label, LABEL_FONT_PX);
         draw_text(
             pixmap,
             font,
             label,
-            action_x,
-            baseline,
-            11.0,
+            x + (cell_width - label_width) / 2.0,
+            rows_top + 30.0,
+            LABEL_FONT_PX,
             (215, 218, 224),
             1.0,
             scale,
         );
+        x += cell_width + CELL_GAP;
     }
 }
 
@@ -551,10 +573,11 @@ pub fn run(config: &Config) -> Result<(), String> {
         Some("voice-bridge-overlay"),
         None,
     );
-    let height = panel_height(binds.len());
-    layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
-    layer.set_size(PANEL_WIDTH, height);
-    layer.set_margin(0, 24, 24, 0);
+    let width = panel_width(&binds);
+    let height = panel_height();
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+    layer.set_size(width, height);
+    layer.set_margin(12, 0, 0, 0);
     layer.set_exclusive_zone(0);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     let region = compositor.create_region(&qh, ());
@@ -564,7 +587,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     debug_log(debug, "layer surface created");
 
     let pool = SlotPool::new(
-        (PANEL_WIDTH as usize * height as usize * 4 * MAX_BUFFER_SCALE as usize) * 2,
+        (width as usize * height as usize * 4 * MAX_BUFFER_SCALE as usize) * 2,
         &shm,
     )
     .map_err(|error| format!("failed to allocate Wayland shared memory pool: {error}"))?;
@@ -585,7 +608,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         view,
         meter: 0.0,
         meter_target: 0.0,
-        width: PANEL_WIDTH,
+        width,
         height,
         configured: false,
         needs_redraw: false,

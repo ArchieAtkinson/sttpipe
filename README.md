@@ -102,7 +102,7 @@ Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, error 220. The 
 
 ## Floating overlay
 
-The overlay opens a small, read-only panel in the bottom-right corner. It shows the session state and active tag, a live microphone-level meter, and the keybinds configured for display. It is a native Wayland layer-shell surface built with smithay-client-toolkit and software rendering (tiny-skia/fontdue), with no GTK stack. The panel never takes keyboard focus, and passes pointer input through to the window below. It polls the daemon over the existing socket and shows `OFFLINE` when the daemon is not running. Text is rendered with embedded Liberation Mono (SIL Open Font License 1.1, `native/voice-bridge/assets/LiberationMono-LICENSE.txt`).
+The overlay opens a small, read-only panel at the top center of the output. It shows the session state and active tag, a live microphone-level meter, and the keybinds configured for display in a horizontal row. It is a native Wayland layer-shell surface built with smithay-client-toolkit and software rendering (tiny-skia/fontdue), with no GTK stack. The panel never takes keyboard focus, and passes pointer input through to the window below. It polls the daemon over the existing socket and shows `OFFLINE` when the daemon is not running. Text is rendered with embedded Liberation Mono (SIL Open Font License 1.1, `native/voice-bridge/assets/LiberationMono-LICENSE.txt`).
 
 ```sh
 native/target/release/voice-bridge serve --overlay
