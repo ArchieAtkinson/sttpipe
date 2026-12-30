@@ -8,7 +8,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 DEFAULT_PLAYER_CMD = ("pw-play",)
-DEFAULT_MODEL_NAME = "parakeet-unified-en-0.6b-Q8_0.gguf"
+DEFAULT_MODEL_NAME = "nemotron-speech-streaming-en-0.6b-Q8_0.gguf"
+STREAM_MODES = ("cache_aware", "buffered")
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,10 @@ class Config:
     capture_target: str | None
     stt_worker_bin: str
     model_path: Path
+    stt_stream_mode: str
+    stt_att_right: int
+    stt_feed_ms: int
+    stt_backend: str
     stt_left_ms: int
     stt_chunk_ms: int
     stt_right_ms: int
@@ -51,9 +56,13 @@ def _default_config(env: Mapping[str, str]) -> Config:
         capture_target=None,
         stt_worker_bin="voice-bridge-stt-worker",
         model_path=data_home / "com.pais.handy" / "models" / DEFAULT_MODEL_NAME,
+        stt_stream_mode="cache_aware",
+        stt_att_right=6,
+        stt_feed_ms=160,
+        stt_backend="auto",
         stt_left_ms=5600,
-        stt_chunk_ms=160,
-        stt_right_ms=160,
+        stt_chunk_ms=1040,
+        stt_right_ms=1040,
         live_typing=False,
     )
 
@@ -77,15 +86,26 @@ def load_config(path: Path | None = None, env: Mapping[str, str] | None = None) 
     for key in ("socket_path", "cue_dir", "markers_path", "model_path"):
         if key in data:
             overrides[key] = Path(str(data[key])).expanduser()
-    for key in ("wtype_bin", "capture_bin", "stt_worker_bin"):
+    for key in ("wtype_bin", "capture_bin", "stt_worker_bin", "stt_stream_mode", "stt_backend"):
         if key in data:
             overrides[key] = str(data[key])
+    if "stt_stream_mode" in overrides and overrides["stt_stream_mode"] not in STREAM_MODES:
+        raise ValueError(f"unknown stt_stream_mode: {overrides['stt_stream_mode']!r}")
+    if "stt_backend" in overrides and overrides["stt_backend"] not in ("auto", "cpu", "vulkan"):
+        raise ValueError(f"unknown stt_backend: {overrides['stt_backend']!r}")
     if "capture_target" in data:
         value = data["capture_target"]
         overrides["capture_target"] = None if value in (None, "") else str(value)
     if "player_cmd" in data:
         overrides["player_cmd"] = tuple(str(item) for item in data["player_cmd"])
-    for key in ("key_delay_ms", "stt_left_ms", "stt_chunk_ms", "stt_right_ms"):
+    for key in (
+        "key_delay_ms",
+        "stt_att_right",
+        "stt_feed_ms",
+        "stt_left_ms",
+        "stt_chunk_ms",
+        "stt_right_ms",
+    ):
         if key in data:
             overrides[key] = int(data[key])
     if "live_typing" in data:

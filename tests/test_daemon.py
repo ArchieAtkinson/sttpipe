@@ -99,8 +99,8 @@ class FakeStt:
         self.on_error = on_error
         self.on_ready = on_ready
 
-    def begin(self, segment, left_ms, chunk_ms, right_ms):
-        self.calls.append(("begin", segment, left_ms, chunk_ms, right_ms))
+    def begin(self, segment, stream):
+        self.calls.append(("begin", segment, dict(stream)))
         self.current = segment
         self.samples[segment] = 0
 
@@ -129,11 +129,13 @@ class FakeStt:
 
 @pytest.fixture
 def make(config, tmp_path):
-    def _make(live_typing=True):
+    def _make(live_typing=True, **overrides):
+        settings = {"stt_feed_ms": 20, **overrides}
         cfg = replace(
             config,
             live_typing=live_typing,
             markers_path=tmp_path / "markers.md",
+            **settings,
         )
         capture = FakeCapture()
         stt = FakeStt()
@@ -169,8 +171,30 @@ def test_session_start_opens_stream_and_capture(make):
     daemon, capture, stt, _, cues, _ = make()
     start(daemon, capture)
     assert daemon.status()["state"] == "recording"
-    assert stt.calls[0] == ("begin", 0, 5600, 160, 160)
+    assert stt.calls[0] == ("begin", 0, {"mode": "cache_aware", "att_right": 6})
     assert cues.played == ["prose"]
+
+
+def test_buffered_mode_sends_parakeet_geometry(make):
+    daemon, capture, stt, _, _, _ = make(stt_stream_mode="buffered")
+    start(daemon, capture)
+    assert stt.calls[0] == (
+        "begin",
+        0,
+        {"mode": "buffered", "left_ms": 5600, "chunk_ms": 1040, "right_ms": 1040},
+    )
+
+
+def test_audio_is_batched_to_configured_feed_size(make):
+    daemon, capture, stt, _, _, _ = make(stt_feed_ms=160)
+    start(daemon, capture)
+    capture.emit(1280)
+    assert stt.samples[0] == 0
+    capture.emit(1280)
+    assert stt.samples[0] == 2560
+    capture.emit(1280)
+    daemon.session_toggle()
+    assert stt.samples[0] == 3840
 
 
 def test_committed_text_is_typed_once_and_final_only_adds_suffix(make):

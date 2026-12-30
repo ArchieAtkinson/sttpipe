@@ -4,7 +4,7 @@ Status: replaces the Handy-hook v2 design. Approved in conversation, 2026-12-30.
 
 ## Intent
 
-Voice dictation into Helix should stream text while speaking, without stopping capture or reloading the model at tag and marker boundaries. voice-bridge owns the active session: it captures the microphone and runs the same Parakeet Unified English 0.6B GGUF through transcribe.cpp. Handy remains installed for ordinary dictation outside a voice-bridge session and is not called, hooked or restarted by the daemon.
+Voice dictation into Helix should stream text while speaking, without stopping capture or reloading the model at tag and marker boundaries. voice-bridge owns the active session: it captures the microphone and runs a streaming GGUF through transcribe.cpp. The default live engine is Nemotron Speech Streaming English 0.6B in cache-aware mode (480 ms lookahead); Parakeet Unified remains available in buffered mode. Handy remains installed for ordinary dictation outside a voice-bridge session and is not called, hooked or restarted by the daemon.
 
 No cloud service, spoken command mode, LLM or Helix keybind changes.
 
@@ -13,7 +13,7 @@ No cloud service, spoken command mode, LLM or Helix keybind changes.
 ```
 pw-record (16 kHz mono f32le) -> capture frames with sample positions
         -> Daemon (segment boundaries, typed prefix, wrapper state)
-        -> stt worker (transcribe.cpp, Parakeet buffered streaming)
+        -> stt worker (transcribe.cpp, cache-aware or buffered streaming)
         -> committed/tentative updates, final segment text
         -> wtype (insert preparation, formatted text, markers)
 ```
@@ -57,7 +57,7 @@ Markers persist in `$XDG_STATE_HOME/voice-bridge/markers.md`, numbering from the
 
 ## Config and keys
 
-Config keys: `socket_path`, `wtype_bin`, `key_delay_ms` (25), `player_cmd` (`["pw-play"]`), `cue_dir`, `markers_path`, `capture_bin` (`pw-record`), `capture_target` (unset), `stt_worker_bin`, `model_path`, `stt_left_ms`/`stt_chunk_ms`/`stt_right_ms` (5600/160/160), `live_typing` (false). Niri binds and cue tones are unchanged: prose 660/90, comment 520/90, thought 440/120, marker 880/60, error 220/220.
+Config keys: `socket_path`, `wtype_bin`, `key_delay_ms` (25), `player_cmd` (`["pw-play"]`), `cue_dir`, `markers_path`, `capture_bin` (`pw-record`), `capture_target` (unset), `stt_worker_bin`, `model_path` (Nemotron Speech Streaming English Q8), `stt_stream_mode` (`cache_aware`), `stt_att_right` (6), `stt_feed_ms` (160), `stt_backend` (`auto`), `stt_left_ms`/`stt_chunk_ms`/`stt_right_ms` (5600/1040/1040 for buffered Parakeet), `live_typing` (false). Niri binds and cue tones are unchanged: prose 660/90, comment 520/90, thought 440/120, marker 880/60, error 220/220.
 
 ## Removed from v2
 

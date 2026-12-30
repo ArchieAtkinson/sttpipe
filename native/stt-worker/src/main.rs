@@ -5,18 +5,31 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use transcribe_cpp::{
-    Model, ParakeetBufferedStreamOptions, RunOptions, Stream, StreamExtension, StreamOptions,
+    Backend, Model, ModelOptions, ParakeetBufferedStreamOptions, ParakeetStreamOptions, RunOptions,
+    Stream, StreamExtension, StreamOptions,
 };
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum StreamSpec {
+    Buffered {
+        left_ms: i32,
+        chunk_ms: i32,
+        right_ms: i32,
+    },
+    CacheAware {
+        att_right: i32,
+    },
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Command {
     Begin {
         segment: u64,
-        left_ms: i32,
-        chunk_ms: i32,
-        right_ms: i32,
+        stream: StreamSpec,
     },
     Audio {
         segment: u64,
@@ -70,18 +83,42 @@ fn protocol_stdout() -> Result<File, String> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn parse_model_path() -> Result<PathBuf, String> {
+struct WorkerArgs {
+    model: PathBuf,
+    backend: Backend,
+}
+
+fn parse_args() -> Result<WorkerArgs, String> {
+    let mut model: Option<PathBuf> = None;
+    let mut backend = Backend::Auto;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--model" {
-            return args
-                .next()
-                .map(PathBuf::from)
-                .ok_or_else(|| "--model needs a path".to_string());
+        match arg.as_str() {
+            "--model" => {
+                model = Some(
+                    args.next()
+                        .map(PathBuf::from)
+                        .ok_or_else(|| "--model needs a path".to_string())?,
+                );
+            }
+            "--backend" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--backend needs auto|cpu|vulkan".to_string())?;
+                backend = match value.as_str() {
+                    "auto" => Backend::Auto,
+                    "cpu" => Backend::Cpu,
+                    "vulkan" => Backend::Vulkan,
+                    other => return Err(format!("unknown backend: {other}")),
+                };
+            }
+            other => return Err(format!("unknown argument: {other}")),
         }
-        return Err(format!("unknown argument: {arg}"));
     }
-    Err("usage: voice-bridge-stt-worker --model <parakeet.gguf>".to_string())
+    let model = model.ok_or_else(|| {
+        "usage: voice-bridge-stt-worker --model <model.gguf> [--backend auto|cpu|vulkan]".to_string()
+    })?;
+    Ok(WorkerArgs { model, backend })
 }
 
 fn serve_stream(
@@ -90,6 +127,13 @@ fn serve_stream(
     reader: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<bool, String> {
+    let mut compute = Duration::ZERO;
+    let mut frames = 0u64;
+    let mut updates = 0u64;
+    let mut input_ms = 0i64;
+    let mut committed_ms = 0i64;
+    let mut buffered_ms = 0i64;
+    let mut last_log = Instant::now();
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -117,9 +161,16 @@ fn serve_stream(
                     .chunks_exact(4)
                     .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                     .collect();
+                let started = Instant::now();
                 let update = stream.feed(&samples).map_err(|e| e.to_string())?;
+                compute += started.elapsed();
+                frames += 1;
+                input_ms = update.input_received_ms;
+                committed_ms = update.audio_committed_ms;
+                buffered_ms = update.buffered_ms;
                 if update.committed_changed || update.tentative_changed {
                     let text = stream.text();
+                    updates += 1;
                     emit(
                         out,
                         &Event::Update {
@@ -128,6 +179,24 @@ fn serve_stream(
                             tentative: text.tentative,
                         },
                     )?;
+                }
+                if last_log.elapsed() >= Duration::from_secs(1) {
+                    eprintln!(
+                        "stream perf: input={:.2}s committed={:.2}s buffered={}ms \
+                         compute={:.2}s ({:.2}x realtime) frames={} updates={}",
+                        input_ms as f64 / 1000.0,
+                        committed_ms as f64 / 1000.0,
+                        buffered_ms,
+                        compute.as_secs_f64(),
+                        if input_ms > 0 {
+                            (input_ms as f64 / 1000.0) / compute.as_secs_f64().max(1e-6)
+                        } else {
+                            0.0
+                        },
+                        frames,
+                        updates,
+                    );
+                    last_log = Instant::now();
                 }
             }
             Command::End { segment } => {
@@ -165,11 +234,23 @@ fn serve_stream(
 }
 
 fn run(out: &mut impl Write) -> Result<(), String> {
-    let model_path = parse_model_path()?;
+    let args = parse_args()?;
     transcribe_cpp::init_backends_default()
         .map_err(|e| format!("failed to initialize transcribe.cpp backends: {e}"))?;
-    let model = Model::load(&model_path)
-        .map_err(|e| format!("failed to load {}: {e}", model_path.display()))?;
+    let model = Model::load_with(
+        &args.model,
+        &ModelOptions {
+            backend: args.backend,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("failed to load {}: {e}", args.model.display()))?;
+    eprintln!(
+        "worker model ready: {} (backend={}, arch={})",
+        args.model.display(),
+        model.backend(),
+        model.arch()
+    );
     let mut session = model
         .session()
         .map_err(|e| format!("failed to create session: {e}"))?;
@@ -188,20 +269,25 @@ fn run(out: &mut impl Write) -> Result<(), String> {
         }
         let command: Command = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         match command {
-            Command::Begin {
-                segment,
-                left_ms,
-                chunk_ms,
-                right_ms,
-            } => {
+            Command::Begin { segment, stream } => {
+                let family = match stream {
+                    StreamSpec::Buffered {
+                        left_ms,
+                        chunk_ms,
+                        right_ms,
+                    } => StreamExtension::ParakeetBuffered(ParakeetBufferedStreamOptions {
+                        left_ms: Some(left_ms),
+                        chunk_ms: Some(chunk_ms),
+                        right_ms: Some(right_ms),
+                    }),
+                    StreamSpec::CacheAware { att_right } => {
+                        StreamExtension::ParakeetStream(ParakeetStreamOptions {
+                            att_context_right: Some(att_right),
+                        })
+                    }
+                };
                 let options = StreamOptions {
-                    family: Some(StreamExtension::ParakeetBuffered(
-                        ParakeetBufferedStreamOptions {
-                            left_ms: Some(left_ms),
-                            chunk_ms: Some(chunk_ms),
-                            right_ms: Some(right_ms),
-                        },
-                    )),
+                    family: Some(family),
                     ..Default::default()
                 };
                 let mut stream = session

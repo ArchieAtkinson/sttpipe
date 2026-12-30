@@ -14,9 +14,13 @@ def test_defaults_without_config_file(config, tmp_path):
     assert config.stt_worker_bin == "voice-bridge-stt-worker"
     assert config.model_path == (
         tmp_path / "home" / ".local" / "share" / "com.pais.handy" / "models"
-        / "parakeet-unified-en-0.6b-Q8_0.gguf"
+        / "nemotron-speech-streaming-en-0.6b-Q8_0.gguf"
     )
-    assert (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms) == (5600, 160, 160)
+    assert config.stt_stream_mode == "cache_aware"
+    assert config.stt_att_right == 6
+    assert config.stt_feed_ms == 160
+    assert config.stt_backend == "auto"
+    assert (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms) == (5600, 1040, 1040)
     assert config.live_typing is False
 
 
@@ -28,6 +32,10 @@ def test_toml_overrides_and_tilde(config, tmp_path):
         'capture_target = "alsa_input.usb-mic"\n'
         'player_cmd = ["paplay"]\n'
         'live_typing = true\n'
+        'stt_stream_mode = "buffered"\n'
+        'stt_att_right = 13\n'
+        'stt_feed_ms = 80\n'
+        'stt_backend = "vulkan"\n'
         'stt_chunk_ms = 320\n'
         'stt_right_ms = 320\n'
         'stt_left_ms = 5600\n'
@@ -40,6 +48,10 @@ def test_toml_overrides_and_tilde(config, tmp_path):
     assert cfg.capture_target == "alsa_input.usb-mic"
     assert cfg.player_cmd == ("paplay",)
     assert cfg.live_typing is True
+    assert cfg.stt_stream_mode == "buffered"
+    assert cfg.stt_att_right == 13
+    assert cfg.stt_feed_ms == 80
+    assert cfg.stt_backend == "vulkan"
     assert (cfg.stt_left_ms, cfg.stt_chunk_ms, cfg.stt_right_ms) == (5600, 320, 320)
     assert cfg.stt_worker_bin == "voice-bridge-stt-worker"
 

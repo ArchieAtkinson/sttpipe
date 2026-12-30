@@ -1,12 +1,12 @@
 # voice-bridge
 
-A local streaming voice layer for tagged dictation into Helix. During a voice-bridge session the daemon captures the microphone, runs the same **Parakeet Unified English 0.6B** GGUF that Handy uses through transcribe.cpp, types committed text as you speak, and inserts **prose**, **thought**, **comment** and numbered markers. Handy remains installed for ordinary dictation outside a session.
+A local streaming voice layer for tagged dictation into Helix. During a voice-bridge session the daemon captures the microphone, runs **Nemotron Speech Streaming English 0.6B** through transcribe.cpp, types committed text as you speak, and inserts **prose**, **thought**, **comment** and numbered markers. Nemotron is cache-aware, so every chunk processes only new audio instead of re-encoding a long left window. Parakeet Unified remains available as a buffered mode. Handy stays installed for ordinary dictation outside a session.
 
 No cloud service, no LLM, no spoken command mode.
 
 ## How it works
 
-- **Continuous capture.** A session starts `pw-record` (16 kHz mono f32le) and a worker process that keeps Parakeet loaded. Tag changes, paragraph ends and markers do not stop the microphone or reload the model.
+- **Continuous capture.** A session starts `pw-record` (16 kHz mono f32le) and a worker process that keeps the model loaded. Tag changes, paragraph ends and markers do not stop the microphone or reload the model.
 - **Segments and barriers.** A tag change, `end-paragraph`, marker or session stop records a barrier at the current capture sample. Audio before it belongs to the old tag; audio after it belongs to the next segment. Capture continues while the old segment is finalised, so there is no gap.
 - **Live typing.** The worker streams append-only `committed` text and volatile `tentative` text. With `live_typing = true`, the daemon types only committed extensions; tentative text is never typed. At the barrier it types the remaining final suffix, closes the wrapper and adds the separator. With `live_typing = false` (the safe default), text is typed only as each segment ends.
 - **Insert preparation (no Helix keybinds).** Before the first typed text of each segment and every marker, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode that returns to the same caret; from normal/select mode it enters insert at the caret. Later committed deltas in the same segment are typed directly, without re-preparing.
@@ -35,7 +35,7 @@ Empty segments produce no text; their marker still logs `(no utterance)`. Number
 
 - Linux with Niri on Wayland, Helix in a terminal, PipeWire (`pw-record`, `pw-play`), `wtype`.
 - The Nix dev shell (or direnv) for Python, Rust/Cargo, CMake, libclang and Vulkan headers, plus `uv`.
-- The Parakeet Unified English 0.6B GGUF already downloaded by Handy, normally at `~/.local/share/com.pais.handy/models/parakeet-unified-en-0.6b-Q8_0.gguf`.
+- The Nemotron Speech Streaming English 0.6B GGUF, normally at `~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf`. Select it once in Handy's Models tab to download it, or fetch it from `handy-computer/nemotron-speech-streaming-en-0.6b-gguf`. The Parakeet Unified English 0.6B GGUF is still supported for buffered mode.
 - No Helix config changes.
 
 ## Setup
@@ -57,12 +57,26 @@ live_typing = true
 # capture_target = "alsa_input.usb-your-mic"
 ```
 
-The model streaming geometry is configurable. The default is the 320 ms lookahead preset; the same model also supports 160 ms, 480 ms, 1.12 s and 2.08 s:
+The default live model is Nemotron's cache-aware stream with 480 ms lookahead. Its settings are:
 
 ```toml
+stt_stream_mode = "cache_aware"
+stt_att_right = 6        # 6 -> 480 ms lookahead; 13 -> 1040 ms, 1 -> 80 ms
+stt_feed_ms = 160        # batch audio before feeding the worker
+stt_backend = "auto"     # or "vulkan" / "cpu"
+model_path = "~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf"
+```
+
+The worker prints `worker model ready: ... (backend=..., arch=...)` and `stream perf:` lines to stderr. Check that it reports `vulkan` when built with the Vulkan feature.
+
+Parakeet Unified uses the buffered stream instead. Its geometry is a throughput trade-off: a small chunk re-encodes the 5.6 s left window many times per second. The default is Handy's safe 1040/1040 ms geometry; 560/560 is the mild step-up if the GPU has headroom:
+
+```toml
+stt_stream_mode = "buffered"
+model_path = "~/.local/share/com.pais.handy/models/parakeet-unified-en-0.6b-Q8_0.gguf"
 stt_left_ms = 5600
-stt_chunk_ms = 160   # 80 for 160 ms, 560 for 1.12 s, 1040 for 2.08 s
-stt_right_ms = 160   # equal to chunk for the symmetric presets
+stt_chunk_ms = 1040
+stt_right_ms = 1040
 ```
 
 Then:
@@ -112,13 +126,18 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 | `capture_bin` | `pw-record` |
 | `capture_target` | unset (PipeWire default source) |
 | `stt_worker_bin` | `voice-bridge-stt-worker` |
-| `model_path` | `$XDG_DATA_HOME/com.pais.handy/models/parakeet-unified-en-0.6b-Q8_0.gguf` |
-| `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `160` / `160` |
+| `model_path` | `$XDG_DATA_HOME/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf` |
+| `stt_stream_mode` | `cache_aware` (`buffered` for Parakeet Unified) |
+| `stt_att_right` | `6` (480 ms lookahead for cache-aware) |
+| `stt_feed_ms` | `160` |
+| `stt_backend` | `auto` (`vulkan` or `cpu` to force) |
+| `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` (buffered mode) |
 | `live_typing` | `false` |
 
 ## Operating rules and caveats
 
 - Start sessions with the voice-bridge talk key. Do not also press Handy's own hotkey during a session; both would record and type independently.
+- The cache-aware live engine is English-only and has slightly lower accuracy than Parakeet Unified. Its text is the final text in Helix; it is not silently replaced by a later Parakeet pass.
 - All typing targets the focused window. Keep Helix focused and leave the caret where text should go. Streaming typing follows the caret continuously, so moving it mid-utterance moves subsequent text too.
 - Live typing is irreversible. Only the append-only committed prefix is typed. If the final segment text revises that prefix, the daemon does not repair Helix: it closes the tag wrapper, plays the error tone and logs the divergence. Keep `live_typing` off until you have checked this with your preset/backend.
 - A tag key affects audio captured after the key. Boundaries fall on 80 ms capture frames, so ownership has at most that quantisation plus PipeWire latency.

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from voice_bridge.capture import AudioFrame, frame_samples
+from voice_bridge.capture import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioFrame, frame_samples
 from voice_bridge.config import Config
 from voice_bridge.formatting import TAGS, IncrementalFormatter
 from voice_bridge.wtype import Key, Step, Text
@@ -103,6 +103,7 @@ class Daemon:
         self._next_boundary: Boundary | None = None
         self._pending_boundaries: deque[Boundary] = deque()
         self._queued_audio: deque[AudioFrame] = deque()
+        self._feed_buffer = bytearray()
         self._segment_sent_until = 0
         self._captured_samples = 0
         self._accepting_audio = False
@@ -136,6 +137,28 @@ class Daemon:
     def _write_marker(self, number: int, tag: str, text: str) -> None:
         self.injector.send(marker_steps(number))
         self.markers.log(number, tag, text, now=self._now())
+
+    def _stream_spec(self) -> dict[str, Any]:
+        if self.config.stt_stream_mode == "cache_aware":
+            return {"mode": "cache_aware", "att_right": self.config.stt_att_right}
+        return {
+            "mode": "buffered",
+            "left_ms": self.config.stt_left_ms,
+            "chunk_ms": self.config.stt_chunk_ms,
+            "right_ms": self.config.stt_right_ms,
+        }
+
+    def _buffer_audio(self, segment_id: int, data: bytes) -> None:
+        self._feed_buffer.extend(data)
+        feed_bytes = max(1, self.config.stt_feed_ms) * SAMPLE_RATE * BYTES_PER_SAMPLE // 1000
+        if len(self._feed_buffer) >= feed_bytes:
+            self.stt.feed(segment_id, bytes(self._feed_buffer))
+            self._feed_buffer.clear()
+
+    def _flush_audio(self, segment_id: int) -> None:
+        if self._feed_buffer:
+            self.stt.feed(segment_id, bytes(self._feed_buffer))
+            self._feed_buffer.clear()
 
     def _start_capture(self) -> None:
         self._accepting_audio = True
@@ -199,6 +222,7 @@ class Daemon:
                 except Exception:
                     pass
             self._stop_capture()
+            self._feed_buffer.clear()
             self._queued_audio.clear()
             self._pending_boundaries.clear()
             self._next_boundary = None
@@ -231,7 +255,7 @@ class Daemon:
                     break
                 data = frame_samples(frame, send_start, send_end)
                 if data:
-                    self.stt.feed(segment.id, data)
+                    self._buffer_audio(segment.id, data)
                 self._segment_sent_until = send_end
                 if send_end >= frame.end_sample:
                     self._queued_audio.popleft()
@@ -240,6 +264,7 @@ class Daemon:
                     self._queued_audio[0] = AudioFrame(send_end, frame.samples[offset:])
                     break
             if limit is not None and self._segment_sent_until >= limit:
+                self._flush_audio(segment.id)
                 segment.ending = True
                 self.stt.end(segment.id)
                 self._log(
@@ -355,6 +380,7 @@ class Daemon:
                     self._tag = "prose"
                     self._next_boundary = None
                     self._pending_boundaries.clear()
+                    self._feed_buffer.clear()
                     self._queued_audio.clear()
                     self._stopping = False
                     self._accepting_audio = False
@@ -364,12 +390,7 @@ class Daemon:
                 self._tag = boundary.next_tag
                 self._segment = self._new_segment(self._tag, boundary.at_sample)
                 self._segment_sent_until = boundary.at_sample
-                self.stt.begin(
-                    self._segment.id,
-                    self.config.stt_left_ms,
-                    self.config.stt_chunk_ms,
-                    self.config.stt_right_ms,
-                )
+                self.stt.begin(self._segment.id, self._stream_spec())
                 self._next_boundary = (
                     self._pending_boundaries.popleft() if self._pending_boundaries else None
                 )
@@ -392,6 +413,7 @@ class Daemon:
                 if self.state == IDLE:
                     self._ensure_stt()
                     self._queued_audio.clear()
+                    self._feed_buffer.clear()
                     self._pending_boundaries.clear()
                     self._next_boundary = None
                     self._stopping = False
@@ -400,12 +422,7 @@ class Daemon:
                     self._tag = self._tag if self._tag in TAGS else "prose"
                     self._segment = self._new_segment(self._tag, 0)
                     self.state = RECORDING
-                    self.stt.begin(
-                        self._segment.id,
-                        self.config.stt_left_ms,
-                        self.config.stt_chunk_ms,
-                        self.config.stt_right_ms,
-                    )
+                    self.stt.begin(self._segment.id, self._stream_spec())
                     self._start_capture()
                     self.cues.play(self._tag)
                     self._log(f"session started tag={self._tag}")

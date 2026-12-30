@@ -28,6 +28,8 @@ def _serve(config: Config) -> int:
                 config.stt_worker_bin,
                 "--model",
                 str(config.model_path),
+                "--backend",
+                config.stt_backend,
             ]
         ),
         injector=typing,

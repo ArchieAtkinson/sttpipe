@@ -48,7 +48,7 @@ def test_stt_process_roundtrip_and_base64_audio():
     worker.start(on_update=on_update, on_final=on_final, on_error=errors.append, on_ready=on_ready)
     try:
         assert ready.wait(2)
-        worker.begin(3, 5600, 560, 560)
+        worker.begin(3, {"mode": "cache_aware", "att_right": 6})
         worker.feed(3, b"\0" * (4 * 3))
         worker.feed(3, b"\0" * (4 * 2))
         worker.end(3)

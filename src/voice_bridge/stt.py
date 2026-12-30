@@ -20,7 +20,7 @@ class SttWorker(Protocol):
         on_ready: Callable[[], None] | None = None,
     ) -> None: ...
 
-    def begin(self, segment: int, left_ms: int, chunk_ms: int, right_ms: int) -> None: ...
+    def begin(self, segment: int, stream: dict[str, Any]) -> None: ...
 
     def feed(self, segment: int, samples: bytes) -> None: ...
 
@@ -96,16 +96,8 @@ class SttProcess:
             return
         self._out.put(message)
 
-    def begin(self, segment: int, left_ms: int, chunk_ms: int, right_ms: int) -> None:
-        self._send(
-            {
-                "cmd": "begin",
-                "segment": segment,
-                "left_ms": left_ms,
-                "chunk_ms": chunk_ms,
-                "right_ms": right_ms,
-            }
-        )
+    def begin(self, segment: int, stream: dict[str, Any]) -> None:
+        self._send({"cmd": "begin", "segment": segment, "stream": stream})
 
     def feed(self, segment: int, samples: bytes) -> None:
         self._send({"cmd": "audio", "segment": segment, "pcm": base64.b64encode(samples).decode("ascii")})
