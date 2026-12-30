@@ -1,3 +1,4 @@
+from array import array
 from dataclasses import replace
 from datetime import datetime
 
@@ -164,7 +165,49 @@ def start(daemon, capture):
 
 def test_initial_status(make):
     daemon, _, _, _, _, _ = make()
-    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose"}
+    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose", "input_level": 0.0}
+
+
+def emit_audio(capture, value, samples=1280):
+    data = array("f", [value] * samples).tobytes()
+    capture.on_frame(AudioFrame(capture.cursor, data))
+    capture.cursor += samples
+
+
+def test_input_level_rises_with_audio_and_resets_on_stop(make):
+    daemon, capture, _, _, _, _ = make()
+    start(daemon, capture)
+    assert daemon.status()["input_level"] == 0.0
+    emit_audio(capture, 0.1)
+    loud = daemon.status()["input_level"]
+    assert 0.3 < loud < 0.4
+    assert daemon.session_toggle()["ok"]
+    assert daemon.status()["input_level"] == 0.0
+
+
+def test_input_level_decays_after_silence(make):
+    daemon, capture, stt, _, _, _ = make()
+    start(daemon, capture)
+    emit_audio(capture, 0.1)
+    loud = daemon.status()["input_level"]
+    emit_audio(capture, 0.0)
+    quieter = daemon.status()["input_level"]
+    assert 0.0 < quieter < loud
+    for _ in range(20):
+        emit_audio(capture, 0.0)
+    assert daemon.status()["input_level"] == 0.0
+    stt.error(RuntimeError("worker died"))
+    assert daemon.status()["input_level"] == 0.0
+
+
+def test_input_level_resets_when_capture_fails(make):
+    daemon, capture, _, _, _, _ = make()
+    start(daemon, capture)
+    emit_audio(capture, 0.1)
+    assert daemon.status()["input_level"] > 0
+    capture.on_error(RuntimeError("capture died"))
+    assert daemon.status()["state"] == "idle"
+    assert daemon.status()["input_level"] == 0.0
 
 
 def test_session_start_opens_stream_and_capture(make):
@@ -361,7 +404,7 @@ def test_commands_ignored_while_stopping(make):
     daemon.marker()
     stt.final("bye")
     assert injector.text == "bye\n\n"
-    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose"}
+    assert daemon.status() == {"ok": True, "state": "idle", "tag": "prose", "input_level": 0.0}
     assert stt.calls[-1] == ("end", 0)
 
 
