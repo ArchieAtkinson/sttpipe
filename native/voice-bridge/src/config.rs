@@ -251,10 +251,10 @@ fn string_list(table: &toml::Table, key: &str) -> Result<Option<Vec<String>>, Co
         Some(toml::Value::Array(items)) => {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                match item {
-                    toml::Value::String(value) => values.push(value.clone()),
-                    other => values.push(other.to_string()),
-                }
+                let toml::Value::String(value) = item else {
+                    return Err(ConfigError(format!("{key} entries must be strings")));
+                };
+                values.push(value.clone());
             }
             Ok(Some(values))
         }
@@ -396,17 +396,27 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     if let Some(items) = string_list(data, "plugins")? {
         config.plugins = items;
     }
-    if let Some(toml::Value::Table(hooks)) = data.get("hooks") {
+    if let Some(value) = data.get("hooks") {
+        let toml::Value::Table(hooks) = value else {
+            return Err(ConfigError(
+                "hooks must be a table of lists of strings".to_string(),
+            ));
+        };
         let mut parsed = BTreeMap::new();
         for (name, commands) in hooks {
             let commands = match commands {
-                toml::Value::Array(items) => items
-                    .iter()
-                    .map(|item| match item {
-                        toml::Value::String(value) => value.clone(),
-                        other => other.to_string(),
-                    })
-                    .collect(),
+                toml::Value::Array(items) => {
+                    let mut values = Vec::with_capacity(items.len());
+                    for item in items {
+                        let toml::Value::String(value) = item else {
+                            return Err(ConfigError(format!(
+                                "hooks.{name} must be a list of strings"
+                            )));
+                        };
+                        values.push(value.clone());
+                    }
+                    values
+                }
                 _ => {
                     return Err(ConfigError(format!(
                         "hooks.{name} must be a list of strings"
@@ -914,6 +924,33 @@ mod tests {
         assert_eq!(view["player_cmd"], json!(["pw-play"]));
         assert_eq!(view["stt_stream_mode"], json!("cache_aware"));
         assert_eq!(view["live_typing"], json!(true));
+    }
+
+    #[test]
+    fn malformed_hooks_and_non_string_lists_rejected() {
+        let root = temp_dir("config-invalid");
+        let env = fixture(&root);
+        let cases = [
+            ("hooks = \"nope\"\n", "hooks must be a table of lists of strings"),
+            (
+                "[hooks]\nsegment_final = [1]\n",
+                "hooks.segment_final must be a list of strings",
+            ),
+            (
+                "[hooks]\nsegment_final = \"nope\"\n",
+                "hooks.segment_final must be a list of strings",
+            ),
+            (
+                "player_cmd = [\"pw-play\", 1]\n",
+                "player_cmd entries must be strings",
+            ),
+            ("plugins = [\"cues\", 2]\n", "plugins entries must be strings"),
+        ];
+        for (body, expected) in cases {
+            let path = write_config(&root, body);
+            let err = load_config(Some(&path), &env).unwrap_err();
+            assert_eq!(err.0, expected, "body: {body}");
+        }
     }
 
     #[test]

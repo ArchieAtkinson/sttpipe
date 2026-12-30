@@ -72,31 +72,52 @@ fn detect_roles(table: &Table) -> mlua::Result<PluginRoles> {
     })
 }
 
-/// Resolves, evaluates and validates one plugin in its own Lua host.
-pub fn load_plugin(
+struct EvaluatedPlugin {
+    host: LuaHost,
+    table: Table,
+    roles: PluginRoles,
+}
+
+fn evaluate_plugin(
     config: &JsonValue,
     name: &str,
     log: LogFn,
-) -> Result<LoadedPlugin, LoadError> {
+) -> Result<EvaluatedPlugin, LoadError> {
     let host = LuaHost::new(config.clone(), log).map_err(LoadError::Plugin)?;
     let source = resolve_source(host.plugin_dir(), name).map_err(LoadError::Plugin)?;
     let table = host
         .eval_plugin(name, &source)
         .map_err(|e| LoadError::Plugin(e.to_string()))?;
     let roles = detect_roles(&table).map_err(|e| LoadError::Plugin(e.to_string()))?;
+    Ok(EvaluatedPlugin { host, table, roles })
+}
 
+fn validate_table(host: &LuaHost, table: &Table) -> Result<(), LoadError> {
     if let Value::Function(validate) = table
         .get::<Value>("validate")
         .map_err(|e| LoadError::Plugin(e.to_string()))?
     {
-        validate_plugin(&host, validate).map_err(LoadError::Validate)?;
+        validate_plugin(host, validate).map_err(LoadError::Validate)?;
     }
+    Ok(())
+}
 
+/// Resolves, evaluates and validates one plugin in its own Lua host.
+///
+/// This returns a single host; use [`load_plugins`] for configured plugins,
+/// which loads dual-role plugins into separate hosts per role.
+pub fn load_plugin(
+    config: &JsonValue,
+    name: &str,
+    log: LogFn,
+) -> Result<LoadedPlugin, LoadError> {
+    let evaluated = evaluate_plugin(config, name, log)?;
+    validate_table(&evaluated.host, &evaluated.table)?;
     Ok(LoadedPlugin {
         name: name.to_string(),
-        table,
-        roles,
-        host,
+        table: evaluated.table,
+        roles: evaluated.roles,
+        host: evaluated.host,
     })
 }
 
@@ -151,14 +172,65 @@ pub fn load_plugins(config: &JsonValue, log: LogFn) -> Result<Vec<LoadedPlugin>,
 
     let mut loaded = Vec::new();
     for name in names {
-        match load_plugin(config, &name, log.clone()) {
-            Ok(plugin) => loaded.push(plugin),
+        let first = match evaluate_plugin(config, &name, log.clone()) {
+            Ok(plugin) => plugin,
             Err(LoadError::Plugin(err)) => {
                 log(&format!("plugin {name} failed: {err}"));
+                continue;
             }
             Err(LoadError::Validate(err)) => {
                 return Err(format!("plugin {name} validate failed: {err}"));
             }
+        };
+        if let Err(err) = validate_table(&first.host, &first.table) {
+            match err {
+                LoadError::Plugin(err) => {
+                    log(&format!("plugin {name} failed: {err}"));
+                    continue;
+                }
+                LoadError::Validate(err) => {
+                    return Err(format!("plugin {name} validate failed: {err}"));
+                }
+            }
+        }
+        if first.roles.transformer && first.roles.consumer {
+            // A dual-role plugin gets one independent Lua VM per role so the
+            // daemon thread and the consumer worker never share a Lua state.
+            let second = match evaluate_plugin(config, &name, log.clone()) {
+                Ok(plugin) => plugin,
+                Err(LoadError::Plugin(err)) => {
+                    log(&format!("plugin {name} failed: {err}"));
+                    continue;
+                }
+                Err(LoadError::Validate(err)) => {
+                    return Err(format!("plugin {name} validate failed: {err}"));
+                }
+            };
+            loaded.push(LoadedPlugin {
+                name: name.clone(),
+                table: first.table,
+                roles: PluginRoles {
+                    transformer: true,
+                    consumer: false,
+                },
+                host: first.host,
+            });
+            loaded.push(LoadedPlugin {
+                name,
+                table: second.table,
+                roles: PluginRoles {
+                    transformer: false,
+                    consumer: true,
+                },
+                host: second.host,
+            });
+        } else {
+            loaded.push(LoadedPlugin {
+                name,
+                table: first.table,
+                roles: first.roles,
+                host: first.host,
+            });
         }
     }
     Ok(loaded)

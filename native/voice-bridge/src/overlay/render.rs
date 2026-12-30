@@ -30,7 +30,7 @@ const PANEL_HEIGHT: u32 = 210;
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const METER_FRAME: Duration = Duration::from_millis(16);
 const METER_FRAME_S: f32 = 0.016;
-const FONT_BYTES: &[u8] = include_bytes!("../../assets/DejaVuSansMono.ttf");
+const FONT_BYTES: &[u8] = include_bytes!("../../assets/LiberationMono-Regular.ttf");
 
 struct App {
     shm: Shm,
@@ -478,7 +478,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     let layer = layer_shell.create_layer_surface(
         &qh,
         surface.clone(),
-        Layer::Background,
+        Layer::Overlay,
         Some("voice-bridge-overlay"),
         None,
     );

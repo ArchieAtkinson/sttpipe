@@ -111,7 +111,7 @@ Action tables (same shapes for transformer and consumer returns): `{ op = "appen
 
 Op tables passed to `on_ops`: `{ op = "append", segment = n|nil, text = "..." }`, `{ op = "replace", segment = n, count = n, text = "..." }`, `{ op = "marker", number = n }`, `{ op = "command", name = "...", args = { ... } }`.
 
-Event table: `{ name = "...", at_sample = n, state = "...", tag = "...", data = { ... }, timeline = { events = { ... }, tokens = { ... } } }`, identical content to the current hook payload. `error` events carry `{ message = "...", source = "stt"|"capture"|"plugin"|"stt-final" }`.
+Event table: `{ event = "...", at_sample = n, state = "...", tag = "...", data = { ... }, timeline = { events = { ... }, tokens = { ... } } }`, identical content to the current hook payload. `error` events carry `{ message = "...", source = "stt"|"capture"|"plugin"|"stt-final" }`.
 
 Consumer callbacks: `on_ops(ops)` and `on_event(event)` may return an action list or nil; `on_command(name, args)` returns boolean; `on_job(job, result)` may return an action list or nil.
 

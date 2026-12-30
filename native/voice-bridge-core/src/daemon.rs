@@ -94,6 +94,22 @@ impl SttBackend for SttProcess {
     }
 }
 
+struct ClosedStt;
+
+impl SttBackend for ClosedStt {
+    fn start(&mut self, _callbacks: SttCallbacks) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Other,
+            "daemon is closed",
+        ))
+    }
+    fn begin(&self, _segment: u64, _stream: Value) {}
+    fn feed(&self, _segment: u64, _samples: &[u8]) {}
+    fn end(&self, _segment: u64) {}
+    fn cancel(&self, _segment: u64) {}
+    fn close(&mut self) {}
+}
+
 #[derive(Clone)]
 struct Boundary {
     at_sample: i64,
@@ -238,7 +254,11 @@ impl Daemon {
         inner.closed = true;
         inner.stop_capture();
         inner.accepting_audio = false;
-        inner.stt.close();
+        // Close the STT process after releasing the daemon lock: its reader
+        // thread invokes callbacks that lock the daemon.
+        let mut stt = std::mem::replace(&mut inner.stt, Box::new(ClosedStt));
+        drop(inner);
+        stt.close();
     }
 
     pub fn status(&self) -> Value {

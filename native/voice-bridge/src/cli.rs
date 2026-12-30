@@ -1,7 +1,7 @@
 use crate::config::{load_config, resolve_worker_bin, Config, Env};
 use crate::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use crate::plugin::host::LogFn;
-use crate::plugin::loader::load_plugins;
+use crate::plugin::loader::{load_plugins, LoadedPlugin};
 use crate::plugin::transform::LuaTransformer;
 use serde_json::{Map, Value};
 use std::fs;
@@ -341,9 +341,46 @@ impl ActionSink for DaemonActions {
 
     fn fatal(&self, message: String) {
         if let Some(daemon) = self.upgrade() {
-            daemon.fatal_plugin_failure(message);
+            // A transformer callback runs while the daemon lock is held, so
+            // locking the daemon here would deadlock. Apply the fatal failure
+            // on a fresh thread after the callback unwinds.
+            let _ = std::thread::Builder::new()
+                .name("plugin-fatal".to_string())
+                .spawn(move || daemon.fatal_plugin_failure(message));
         }
     }
+}
+
+fn build_plugins(
+    loaded: Vec<LoadedPlugin>,
+    actions: Arc<dyn ActionSink>,
+    log: LogFn,
+) -> (Vec<Box<dyn Transformer>>, Vec<LuaConsumer>) {
+    let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
+    let mut consumers: Vec<LuaConsumer> = Vec::new();
+    for plugin in loaded {
+        if plugin.roles.transformer && plugin.roles.consumer {
+            log(&format!(
+                "plugin {} failed: dual-role plugin was not split into separate Lua hosts",
+                plugin.name
+            ));
+            continue;
+        }
+        let fatal_actions = actions.clone();
+        plugin.host.set_fatal_handler(Arc::new(move |message| {
+            fatal_actions.fatal(message.to_string());
+        }));
+        if plugin.roles.transformer {
+            match LuaTransformer::from_plugin(&plugin) {
+                Ok(transformer) => transformers.push(Box::new(transformer)),
+                Err(error) => log(&format!("plugin {} failed: {error}", plugin.name)),
+            }
+        }
+        if plugin.roles.consumer {
+            consumers.push(LuaConsumer::from_plugin(plugin));
+        }
+    }
+    (transformers, consumers)
 }
 
 struct BinaryCapture(PwRecordCapture);
@@ -386,21 +423,8 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
             return 1;
         }
     };
-    let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
-    let mut consumers: Vec<LuaConsumer> = Vec::new();
-    for plugin in loaded {
-        if plugin.roles.transformer {
-            match LuaTransformer::from_plugin(&plugin) {
-                Ok(transformer) => transformers.push(Box::new(transformer)),
-                Err(error) => log(&format!("plugin {} failed: {error}", plugin.name)),
-            }
-        }
-        if plugin.roles.consumer {
-            consumers.push(LuaConsumer::from_plugin(plugin));
-        }
-    }
-
     let actions = Arc::new(DaemonActions::new());
+    let (transformers, consumers) = build_plugins(loaded, actions.clone(), log.clone());
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
     let pipeline = TextPipeline::new(transformers, log.clone());
 
@@ -659,6 +683,171 @@ mod tests {
         stop_overlay(&mut proc);
         assert!(!proc.terminated);
         assert!(proc.wait_calls.is_empty());
+    }
+
+    struct FatalSink {
+        fatals: Mutex<Vec<String>>,
+    }
+
+    impl ActionSink for FatalSink {
+        fn apply(&self, _actions: Vec<Action>) {}
+        fn fatal(&self, message: String) {
+            self.fatals.lock().unwrap().push(message);
+        }
+    }
+
+    fn plugin_temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "voice-bridge-cli-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plugin_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let captured = logs.clone();
+        let log: LogFn = Arc::new(move |line: &str| {
+            captured.lock().unwrap().push(line.to_string());
+        });
+        (log, logs)
+    }
+
+    #[test]
+    fn transformer_only_fatal_reaches_action_sink() {
+        let dir = plugin_temp_dir("transformer-fatal");
+        let (log, _logs) = plugin_logs();
+        fs::write(
+            dir.join("boom.lua"),
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              feed = function(token)
+                vb.fail("transformer exploded")
+                return { tokens = { token } }
+              end,
+            }
+            "#,
+        )
+        .unwrap();
+        let config = serde_json::json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": ["boom"],
+        });
+        let loaded = load_plugins(&config, log.clone()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let sink = Arc::new(FatalSink {
+            fatals: Mutex::new(Vec::new()),
+        });
+        let (transformers, consumers) =
+            build_plugins(loaded, sink.clone(), log.clone());
+        assert!(consumers.is_empty());
+        let mut pipeline = TextPipeline::new(transformers, log.clone());
+        let token = voice_bridge_core::tokens::Token {
+            text: "a".to_string(),
+            segment: 0,
+            tag: voice_bridge_core::formatting::Tag::Prose,
+            t0_sample: None,
+            t1_sample: None,
+        };
+        let _ = pipeline.feed(token);
+        assert_eq!(
+            *sink.fatals.lock().unwrap(),
+            vec!["transformer exploded".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_role_plugin_gets_separate_vms_and_both_roles_work() {
+        let dir = plugin_temp_dir("dual-role");
+        let (log, logs) = plugin_logs();
+        fs::write(
+            dir.join("dual.lua"),
+            r#"
+            local vb = require("voice_bridge")
+            local count = 0
+            return {
+              feed = function(token)
+                count = count + 1
+                token.text = token.text .. ":" .. count
+                return { tokens = { token } }
+              end,
+              on_event = function(event)
+                count = count + 1
+                vb.log("dual-event:" .. event.event .. ":" .. count)
+              end,
+            }
+            "#,
+        )
+        .unwrap();
+        let config = serde_json::json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": ["dual"],
+        });
+        let loaded = load_plugins(&config, log.clone()).unwrap();
+        assert_eq!(loaded.len(), 2, "dual-role plugin must load per role");
+        let sink = Arc::new(FatalSink {
+            fatals: Mutex::new(Vec::new()),
+        });
+        let (transformers, consumers) =
+            build_plugins(loaded, sink.clone(), log.clone());
+        assert_eq!(transformers.len(), 1);
+        assert_eq!(consumers.len(), 1);
+        let mut pipeline = TextPipeline::new(transformers, log.clone());
+        let dispatcher = Dispatcher::new(consumers, sink, log.clone());
+
+        let event = voice_bridge_core::stream::Event::lifecycle(
+            "ping",
+            0,
+            "recording",
+            voice_bridge_core::formatting::Tag::Prose,
+            Map::new(),
+            serde_json::json!({}),
+        );
+        dispatcher.event(event.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line == "dual-event:ping:1")
+        {
+            assert!(Instant::now() < deadline, "consumer event timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let token = |text: &str| voice_bridge_core::tokens::Token {
+            text: text.to_string(),
+            segment: 0,
+            tag: voice_bridge_core::formatting::Tag::Prose,
+            t0_sample: None,
+            t1_sample: None,
+        };
+        let (tokens, _) = pipeline.feed(token("a"));
+        assert_eq!(tokens[0].text, "a:1");
+        dispatcher.event(event);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line == "dual-event:ping:2")
+        {
+            assert!(Instant::now() < deadline, "second consumer event timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (tokens, _) = pipeline.feed(token("b"));
+        assert_eq!(tokens[0].text, "b:2");
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        dispatcher.close();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

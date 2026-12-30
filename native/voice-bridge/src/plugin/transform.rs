@@ -243,7 +243,7 @@ impl LuaTransformer {
     fn disable(&mut self, err: &str) {
         if !self.disabled {
             self.disabled = true;
-            (self.log)(&format!("plugin {} disabled: {err}", self.name));
+            (self.log)(&format!("text plugin {} disabled: {err}", self.name));
         }
     }
 
@@ -591,8 +591,10 @@ mod tests {
             let logs = logs.lock().unwrap();
             assert!(logs
                 .iter()
-                .any(|line| line.starts_with("plugin bad disabled:") && line.contains("boom")));
-            assert!(!logs.iter().any(|line| line.contains("plugin upper disabled")));
+                .any(|line| line.starts_with("text plugin bad disabled:") && line.contains("boom")));
+            assert!(!logs
+                .iter()
+                .any(|line| line.contains("text plugin upper disabled")));
         }
         // The failed plugin is bypassed on subsequent calls as well.
         let (tokens, _) = pipeline.feed(tok("b"));
@@ -602,7 +604,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|line| line.starts_with("plugin bad disabled:"))
+            .filter(|line| line.starts_with("text plugin bad disabled:"))
             .count();
         assert_eq!(disabled_logs, 1);
     }
@@ -634,7 +636,7 @@ mod tests {
         let logs = logs.lock().unwrap();
         assert!(logs
             .iter()
-            .any(|line| line.contains("plugin looper disabled:") && line.contains("budget")), "logs: {logs:?}");
+            .any(|line| line.contains("text plugin looper disabled:") && line.contains("budget")), "logs: {logs:?}");
     }
 
     #[test]

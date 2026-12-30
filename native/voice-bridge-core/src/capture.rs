@@ -167,7 +167,12 @@ impl PwRecordCapture {
                     let _ = child.wait();
                 }
             }
-            let _ = running.thread.join();
+            // Never join the pump thread here: stop() is called while the
+            // daemon lock is held, and the pump's callbacks take that same
+            // lock. It can also be called from the pump thread itself (via
+            // on_error), where joining would self-deadlock. Detach the thread;
+            // the stop flag and closed pipe make it exit promptly.
+            drop(running.thread);
         }
     }
 }
@@ -273,6 +278,146 @@ pub fn frame_level(samples: &[u8]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
+
+    static FAKE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct FakePwRecord {
+        dir: PathBuf,
+        path: String,
+    }
+
+    impl FakePwRecord {
+        fn new(tag: &str, body: &str) -> Self {
+            let n = FAKE_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "voice-bridge-capture-{}-{}-{}",
+                std::process::id(),
+                tag,
+                n
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("pw-record");
+            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            Self {
+                dir,
+                path: path.to_string_lossy().into_owned(),
+            }
+        }
+    }
+
+    impl Drop for FakePwRecord {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct LiveState {
+        capture: Option<PwRecordCapture>,
+        frames: usize,
+        errors: usize,
+    }
+
+    #[test]
+    fn stop_while_lock_held_and_pump_in_callback_does_not_deadlock() {
+        let fake = FakePwRecord::new(
+            "stop",
+            "while true; do\n  dd if=/dev/zero bs=1280 count=1 2>/dev/null\n  sleep 0.01\ndone\n",
+        );
+        let state = Arc::new(Mutex::new(LiveState {
+            capture: None,
+            frames: 0,
+            errors: 0,
+        }));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let callback_state = Arc::clone(&state);
+        let first = AtomicBool::new(true);
+        let mut capture = PwRecordCapture::new(fake.path.clone(), None, 20);
+        capture
+            .start(
+                Box::new(move |_frame| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        let _ = ready_tx.send(());
+                        let _ = go_rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    callback_state.lock().unwrap().frames += 1;
+                }),
+                Box::new(|_| {}),
+            )
+            .unwrap();
+        state.lock().unwrap().capture = Some(capture);
+        assert!(ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok());
+
+        let stopper_state = Arc::clone(&state);
+        let (done_tx, done_rx) = mpsc::channel();
+        let stopper = thread::spawn(move || {
+            let mut guard = stopper_state.lock().unwrap();
+            go_tx.send(()).unwrap();
+            // Give the pump time to enter its callback and block on the lock
+            // this thread holds.
+            thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            if let Some(capture) = guard.capture.as_mut() {
+                capture.stop();
+            }
+            let elapsed = started.elapsed();
+            let _ = done_tx.send(elapsed);
+        });
+        let elapsed = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop deadlocked waiting for the capture thread");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "stop took too long: {elapsed:?}"
+        );
+        stopper.join().unwrap();
+    }
+
+    #[test]
+    fn on_error_can_stop_capture_from_pump_thread_without_self_join() {
+        let fake = FakePwRecord::new(
+            "error",
+            "sleep 0.2\n\
+             dd if=/dev/zero bs=1280 count=1 2>/dev/null\n\
+             exit 0\n",
+        );
+        let state = Arc::new(Mutex::new(LiveState {
+            capture: None,
+            frames: 0,
+            errors: 0,
+        }));
+        let (done_tx, done_rx) = mpsc::channel();
+        let callback_state = Arc::clone(&state);
+        let mut capture = PwRecordCapture::new(fake.path.clone(), None, 20);
+        capture
+            .start(
+                Box::new(|_| {}),
+                Box::new(move |_message| {
+                    let mut guard = callback_state.lock().unwrap();
+                    if let Some(capture) = guard.capture.as_mut() {
+                        capture.stop();
+                    }
+                    guard.errors += 1;
+                    drop(guard);
+                    let _ = done_tx.send(());
+                }),
+            )
+            .unwrap();
+        state.lock().unwrap().capture = Some(capture);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on_error stop deadlocked");
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.errors, 1);
+    }
 
     fn f32le(values: &[f32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
