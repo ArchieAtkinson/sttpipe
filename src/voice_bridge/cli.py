@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -20,16 +21,20 @@ from voice_bridge.wtype import WtypeInjector
 _ACTIONS = ("serve", "mode-toggle", "talk-press", "talk-release", "status")
 
 
+def _new_capture_dir() -> Path:
+    return Path(tempfile.mkdtemp(prefix="voice-bridge-"))
+
+
 def _serve(config: Config) -> int:
     ensure_pad(config)
     handy = HandyClient(config.handy_bin)
     injector = WtypeInjector(config.wtype_bin, config.key_delay_ms / 1000)
     cues = CuePlayer(config.player_cmd, config.cue_dir)
     transcriber = SherpaTranscriber(config.model_dir)
+    capture_dir = _new_capture_dir()
 
     def capture_factory() -> PwCatCapture:
-        name = f"voice-bridge-{os.getpid()}-{uuid4().hex}.wav"
-        return PwCatCapture(config.capture_cmd, Path(tempfile.gettempdir()) / name)
+        return PwCatCapture(config.capture_cmd, capture_dir / f"{uuid4().hex}.wav")
 
     daemon = Daemon(config, handy, injector, capture_factory, transcriber, cues)
     server = Server(config.socket_path, daemon)
@@ -40,6 +45,7 @@ def _serve(config: Config) -> int:
     finally:
         server.server_close()
         config.socket_path.unlink(missing_ok=True)
+        shutil.rmtree(capture_dir, ignore_errors=True)
     return 0
 
 

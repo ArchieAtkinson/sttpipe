@@ -82,7 +82,7 @@ def render_action(action: Action, config: Config) -> list[Step]:
             Text("i"),
         ]
     if name == "new_paragraph":
-        return [Key("Escape"), Text("o"), Key("Return")]
+        return [Key("Escape"), Text("o")]
     if name == "undo":
         return [Key("Escape"), Text("u"), Text("i")]
     if name == "redo":
@@ -90,5 +90,13 @@ def render_action(action: Action, config: Config) -> list[Step]:
     if name == "save":
         return [Key("Escape"), Text(":w"), Key("Return"), Text("i")]
     if name == "open_pad":
-        return [Key("Escape"), Text(f":open {_quote_path(config.pad_path)}"), Key("Return"), Text("ge"), Text("gl"), Text("a")]
+        return [
+            Key("Escape"),
+            Text(f":open {_quote_path(config.pad_path)}"),
+            Key("Return"),
+            Key("Escape"),
+            Text("ge"),
+            Text("gl"),
+            Text("a"),
+        ]
     raise ValueError(f"unknown action: {name}")

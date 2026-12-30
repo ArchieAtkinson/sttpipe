@@ -36,8 +36,7 @@ class _Handler(socketserver.StreamRequestHandler):
         self.wfile.write((json.dumps(reply) + "\n").encode("utf-8"))
 
 
-class Server(socketserver.ThreadingUnixStreamServer):
-    daemon_threads = True
+class Server(socketserver.UnixStreamServer):
     allow_reuse_address = True
 
     def __init__(self, socket_path: Path, daemon: Any) -> None:

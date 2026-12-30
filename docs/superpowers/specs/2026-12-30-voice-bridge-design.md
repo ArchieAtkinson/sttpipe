@@ -59,18 +59,18 @@ Templates are matched case-insensitively against the normalised transcript (whit
 
 | Spoken template | Action | Initial Helix sequence (tuned against fixtures) | Ends in insert mode at |
 |---|---|---|---|
-| `delete paragraph` (also remove/kill) | delete paragraph | `Esc` `mip` `d` `i` | deletion point |
-| `move selection to top/bottom [of the file/page/document]` | move selection | top: `Esc` `d` `gg` `P` `a`; bottom: `Esc` `d` `ge` `p` `a` | after the moved block |
+| `delete paragraph` (also remove/kill) | delete paragraph | `Esc` `map` `d` `i` | deletion point |
+| `move selection to top/bottom [of the file/page/document]` | move selection | top: `Esc` `d` `gg` `P` `k` `o`; bottom: `Esc` `d` `ge` `o` `Esc` `p` `k` `o` | new line after the moved block |
 | `go to heading <target>` (also jump) | jump to heading | `Esc` `/` `(?i)<target>` `Return`, then line end, `a` | end of heading line |
 | `insert at heading <target>` (also type/write/add) | jump then open line | same search, then `o` | new line under the heading |
 | `go to top/start of file` / `go to bottom/end of file` | jump | `Esc` `gg` `i` / `Esc` `ge`, line end, `a` | start / end of file |
-| `replace <old> with <new>` | replace all | `Esc`, save cursor, `%` `:s/<old>/<new>/g` `Return`, restore cursor, `i` | original cursor position |
-| `new paragraph` | blank line below | `Esc` `o` `Return` | the new line |
+| `replace <old> with <new>` | replace every match | `Esc`, save cursor to jumplist, `%`, `s<pattern>` `Return`, `c`, replacement text, `Esc`, jump back twice, `i` | original cursor position |
+| `new paragraph` | blank line below | `Esc` `o` | the new line |
 | `undo [that]` / `redo [that]` | undo / redo | `Esc` `u` `i` / `Esc` `U` `i` | cursor where the command left it |
 | `save [file]` | write | `Esc` `:w` `Return` `i` | cursor where the command left it |
-| `open pad` / `show pad` | open configured pad | `Esc` `:open <pad path>` `Return`, end of file, `a` | end of pad |
+| `open pad` / `show pad` | open configured pad | `Esc` `:open <quoted pad path>` `Return` `Esc`, end of file, `a` | end of pad |
 
-Arguments are literal. In search/replace patterns, regex metacharacters **and `/`** are backslash-escaped; in replacement text, `\` becomes `\\`, `/` becomes `\/`, and `$` becomes `$$`. `replace` splits at the first ` with `. The table's sequences are starting points; fixture tests driving a real Helix in a PTY define correct behaviour, including the end state.
+Helix has no `:s` substitution command; `replace` selects every regex match with `s` and changes them with multi-cursor insert (`c`), then restores the saved cursor. Search patterns are regexes, so regex metacharacters are backslash-escaped; `/` is literal. Replacement text is typed literally (no escaping). `replace` splits at the first ` with `. These sequences are pinned by fixture tests driving a real Helix in a PTY; the fixtures define correct behaviour, including the end state.
 
 ## Goals
 
@@ -99,6 +99,8 @@ Streaming or live-insertion dictation, any LLM or inference mode, other applicat
 - Modal conventions: Command works from any mode because of the leading `Escape`, and every Command ends in insert mode. Prose at session start assumes the user is already in insert mode; the controller never sends a bare `i` before dictating because it cannot tell insert mode from a literal `i` keystroke.
 - Command recognition is batch (sub-second) in v1. There is no hard cap on command recording length; utterances are expected to be short, and `talk-release` is handled serially. Documented.
 - Handy must be running before the first Prose press.
+- Requests are handled serially by the daemon (single-threaded socket server).
+- A Command recording is deleted after transcription (success, no match, or failure) and lives in a private `0700` directory.
 - Two ASR models may be resident (Handy's and the command model); the command model is loaded lazily.
 - `wtype` only; no extra input permissions.
 - Known hazard: Handy pastes asynchronously after release; issuing a command before the pasted text appears can interleave. Documented, not solved in v1.
@@ -155,7 +157,7 @@ Replies are dictionaries: `{"ok": true, "mode": "<mode>"}` or `{"ok": false, "mo
 - Daemon tests: every row of the state table, plus double press, release without press, and component failures.
 - Socket/CLI test against a real server thread on a temporary socket.
 - Helpers called by the player/capture tested without real audio hardware; captures/transcriber are behind protocols and faked in daemon tests.
-- Integration: fixture Markdown files driven through a real `helix` in a PTY, skipped when `helix` is not on PATH. These tune and pin the macro sequences.
+- Integration: fixture Markdown files driven through a real `helix` in a PTY, skipped when `helix` is not on PATH. Every macro has a fixture that starts from insert or selected text and types a literal character after the macro to prove the end state; `replace` is covered with multiple matches and metacharacters, `open pad` with a path containing spaces. These tune and pin the macro sequences.
 - Manual smoke: Niri binds, real Handy press/release into Helix, real microphone command, mode and error cues.
 
 ## Phase 2 (not now)

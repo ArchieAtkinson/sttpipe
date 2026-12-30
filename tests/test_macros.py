@@ -45,7 +45,7 @@ def test_simple_macros(config):
     assert render_action(Action("goto_top"), config) == [Key("Escape"), Text("gg"), Text("i")]
     assert render_action(Action("goto_bottom"), config) == [Key("Escape"), Text("ge"), Text("gl"), Text("a")]
     assert render_action(Action("save"), config) == [Key("Escape"), Text(":w"), Key("Return"), Text("i")]
-    assert render_action(Action("new_paragraph"), config) == [Key("Escape"), Text("o"), Key("Return")]
+    assert render_action(Action("new_paragraph"), config) == [Key("Escape"), Text("o")]
     assert render_action(Action("undo"), config) == [Key("Escape"), Text("u"), Text("i")]
     assert render_action(Action("redo"), config) == [Key("Escape"), Text("U"), Text("i")]
 

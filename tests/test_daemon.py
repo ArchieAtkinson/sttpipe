@@ -182,6 +182,63 @@ def test_transcriber_failure_errors_and_recovers(make, config):
     assert p["injector"].sent == [render_action(Action("delete_paragraph"), config)]
 
 
+def test_capture_stop_failure_cancels_and_recovers(make, config):
+    daemon, p = make("delete paragraph")
+
+    def boom():
+        p["capture"].calls.append("stop")
+        raise RuntimeError("stop failed")
+
+    p["capture"].stop = boom
+    daemon.mode_toggle()
+    daemon.talk_press()
+    assert daemon.talk_release() == {"ok": False, "mode": "command", "error": "stop failed"}
+    assert p["capture"].calls == ["start", "stop", "cancel"]
+    assert p["cues"].played == ["command", "error"]
+    p["capture"].stop = lambda: (p["capture"].calls.append("stop") or p["capture"].path)
+    daemon.talk_press()
+    daemon.talk_release()
+    assert p["injector"].sent == [render_action(Action("delete_paragraph"), config)]
+
+
+def test_command_recording_is_deleted_on_success(make, tmp_path):
+    daemon, p = make("delete paragraph")
+    wav = tmp_path / "cmd.wav"
+    wav.write_bytes(b"audio")
+    p["capture"].path = wav
+    daemon.mode_toggle()
+    daemon.talk_press()
+    daemon.talk_release()
+    assert not wav.exists()
+
+
+def test_command_recording_is_deleted_on_no_match(make, tmp_path):
+    daemon, p = make("not a command")
+    wav = tmp_path / "cmd.wav"
+    wav.write_bytes(b"audio")
+    p["capture"].path = wav
+    daemon.mode_toggle()
+    daemon.talk_press()
+    daemon.talk_release()
+    assert not wav.exists()
+
+
+def test_command_recording_is_deleted_on_asr_failure(make, tmp_path):
+    daemon, p = make("delete paragraph")
+    wav = tmp_path / "cmd.wav"
+    wav.write_bytes(b"audio")
+    p["capture"].path = wav
+
+    def boom(_):
+        raise RuntimeError("asr exploded")
+
+    p["transcriber"].transcribe = boom
+    daemon.mode_toggle()
+    daemon.talk_press()
+    assert daemon.talk_release() == {"ok": False, "mode": "command", "error": "asr exploded"}
+    assert not wav.exists()
+
+
 def test_injector_failure_errors_and_recovers(make, config):
     daemon, p = make()
 

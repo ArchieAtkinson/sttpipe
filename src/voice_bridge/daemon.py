@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from voice_bridge.config import Config
@@ -101,12 +102,16 @@ class Daemon:
                 self._active = None
                 return self._reply(True)
 
-            capture, self._capture = self._capture, None
+            capture = self._capture
             self._active = None
             if capture is None:
                 raise RuntimeError("no active capture")
             wav = capture.stop()
-            text = self.transcriber.transcribe(wav)
+            self._capture = None
+            try:
+                text = self.transcriber.transcribe(wav)
+            finally:
+                Path(wav).unlink(missing_ok=True)
             action = parse_command(text)
             if action is None:
                 self.cues.play("error")
