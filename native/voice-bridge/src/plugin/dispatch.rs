@@ -1,0 +1,963 @@
+use crate::plugin::host::{
+    job_to_lua, result_to_lua_table, InstructionBudget, Job, JobResult, LogFn, LuaHost,
+};
+use crate::plugin::loader::LoadedPlugin;
+use crate::plugin::transform::parse_actions;
+use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
+use serde_json::Value as JsonValue;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use voice_bridge_core::stream::{Action, CoreSink, Event, OutputOp};
+
+pub enum Message {
+    Ops(Vec<OutputOp>),
+    Event(Event),
+    Command { name: String, args: JsonValue },
+    JobDone { job: Job, result: JobResult },
+    Shutdown,
+}
+
+pub trait ActionSink: Send + Sync {
+    fn apply(&self, actions: Vec<Action>);
+    fn fatal(&self, message: String);
+}
+
+/// One consumer plugin and its Lua host, moved to a worker thread by the
+/// dispatcher.
+pub struct LuaConsumer {
+    pub name: String,
+    pub table: Table,
+    pub host: LuaHost,
+}
+
+impl LuaConsumer {
+    pub fn from_plugin(plugin: LoadedPlugin) -> Self {
+        Self {
+            name: plugin.name,
+            table: plugin.table,
+            host: plugin.host,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+#[derive(Default)]
+struct QueueState {
+    deque: VecDeque<Message>,
+    in_flight: usize,
+}
+
+struct WorkerQueue {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+}
+
+impl WorkerQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&self, message: Message) {
+        let mut state = self.state.lock().unwrap();
+        state.deque.push_back(message);
+        self.cv.notify_one();
+    }
+
+    fn pop_wait(&self) -> Message {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(message) = state.deque.pop_front() {
+                state.in_flight += 1;
+                return message;
+            }
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    fn drain_consecutive_ops(&self, first: Vec<OutputOp>) -> Vec<OutputOp> {
+        let mut ops = first;
+        let mut state = self.state.lock().unwrap();
+        while matches!(state.deque.front(), Some(Message::Ops(_))) {
+            if let Some(Message::Ops(more)) = state.deque.pop_front() {
+                ops.extend(more);
+            }
+        }
+        ops
+    }
+
+    fn complete(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.deque.is_empty() && state.in_flight == 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_idle(&self, deadline: Instant) -> bool {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.deque.is_empty() && state.in_flight == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, timed_out) = self.cv.wait_timeout(state, deadline - now).unwrap();
+            state = guard;
+            if timed_out.timed_out() && state.deque.is_empty() && state.in_flight == 0 {
+                return true;
+            }
+        }
+    }
+}
+
+/// Serial consumer worker: owns one consumer's queue and thread.
+pub struct ConsumerWorker {
+    queue: Arc<WorkerQueue>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ConsumerWorker {
+    fn spawn(consumer: LuaConsumer, actions: Arc<dyn ActionSink>, log: LogFn) -> Self {
+        let worker_name = consumer.name.clone();
+        let queue = Arc::new(WorkerQueue::new());
+        let job_queue = queue.clone();
+        let thread_queue = queue.clone();
+        let handle = thread::Builder::new()
+            .name(format!("plugin-consumer-{worker_name}"))
+            .spawn(move || {
+                let LuaConsumer { name, table, host } = consumer;
+                let lua = host.lua().clone();
+                let budget = host.budget();
+                host.set_job_handler(Arc::new(move |job, result| {
+                    job_queue.enqueue(Message::JobDone { job, result });
+                }));
+                let fatal_actions = actions.clone();
+                host.set_fatal_handler(Arc::new(move |message| {
+                    fatal_actions.fatal(message.to_string());
+                }));
+                let on_ops = table.get::<Option<Function>>("on_ops").ok().flatten();
+                let on_event = table.get::<Option<Function>>("on_event").ok().flatten();
+                let on_command = table.get::<Option<Function>>("on_command").ok().flatten();
+                let on_job = table.get::<Option<Function>>("on_job").ok().flatten();
+                let mut ctx = WorkerCtx {
+                    _host: host,
+                    lua,
+                    on_ops,
+                    on_event,
+                    on_command,
+                    on_job,
+                    budget,
+                    log: log.clone(),
+                    actions,
+                    disabled: false,
+                };
+                loop {
+                    let message = thread_queue.pop_wait();
+                    let shutdown = matches!(message, Message::Shutdown);
+                    let message = match message {
+                        Message::Ops(first) => {
+                            Message::Ops(thread_queue.drain_consecutive_ops(first))
+                        }
+                        other => other,
+                    };
+                    let result = if ctx.disabled {
+                        Ok(())
+                    } else {
+                        ctx.process_message(message)
+                    };
+                    if let Err(err) = result {
+                        if !ctx.disabled {
+                            ctx.disabled = true;
+                            (log)(&format!("plugin {name} disabled: {err}"));
+                        }
+                    }
+                    thread_queue.complete();
+                    if shutdown {
+                        break;
+                    }
+                }
+            })
+            .expect("failed to spawn consumer worker thread");
+        Self {
+            queue,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+}
+
+struct WorkerCtx {
+    _host: LuaHost,
+    lua: Lua,
+    on_ops: Option<Function>,
+    on_event: Option<Function>,
+    on_command: Option<Function>,
+    on_job: Option<Function>,
+    budget: InstructionBudget,
+    log: LogFn,
+    actions: Arc<dyn ActionSink>,
+    disabled: bool,
+}
+
+impl WorkerCtx {
+    fn process_message(&mut self, message: Message) -> Result<(), String> {
+        match message {
+            Message::Shutdown => Ok(()),
+            Message::Ops(ops) => {
+                let Some(callback) = self.on_ops.clone() else {
+                    return Ok(());
+                };
+                let lua_ops = ops_to_lua(&self.lua, &ops).map_err(|e| e.to_string())?;
+                self.budget.reset();
+                let value = callback
+                    .call::<Value>(Value::Table(lua_ops))
+                    .map_err(|e| e.to_string())?;
+                self.apply_returned_actions(value);
+                Ok(())
+            }
+            Message::Event(event) => {
+                let Some(callback) = self.on_event.clone() else {
+                    return Ok(());
+                };
+                let lua_event = event_to_lua(&self.lua, &event).map_err(|e| e.to_string())?;
+                self.budget.reset();
+                let value = callback
+                    .call::<Value>(Value::Table(lua_event))
+                    .map_err(|e| e.to_string())?;
+                self.apply_returned_actions(value);
+                Ok(())
+            }
+            Message::Command { name, args } => {
+                let Some(callback) = self.on_command.clone() else {
+                    return Ok(());
+                };
+                let lua_args = self.lua.to_value(&args).map_err(|e| e.to_string())?;
+                self.budget.reset();
+                // false/nil is ignored; the consumer owns any unsupported log.
+                let _ = callback
+                    .call::<Value>((name, lua_args))
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            Message::JobDone { job, result } => {
+                let Some(callback) = self.on_job.clone() else {
+                    return Ok(());
+                };
+                let lua_job = job_to_lua(&self.lua, &job).map_err(|e| e.to_string())?;
+                let lua_result =
+                    result_to_lua_table(&self.lua, &result).map_err(|e| e.to_string())?;
+                self.budget.reset();
+                let value = callback
+                    .call::<Value>((lua_job, lua_result))
+                    .map_err(|e| e.to_string())?;
+                self.apply_returned_actions(value);
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_returned_actions(&self, value: Value) {
+        let actions = parse_actions(&self.lua, value, &self.log);
+        if !actions.is_empty() {
+            self.actions.apply(actions);
+        }
+    }
+}
+
+fn ops_to_lua(lua: &Lua, ops: &[OutputOp]) -> mlua::Result<Table> {
+    let list = lua.create_table()?;
+    for (index, op) in ops.iter().enumerate() {
+        list.set(index + 1, op_to_lua(lua, op)?)?;
+    }
+    Ok(list)
+}
+
+fn op_to_lua(lua: &Lua, op: &OutputOp) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    match op {
+        OutputOp::Append { segment, text } => {
+            table.set("op", "append")?;
+            match segment {
+                Some(segment) => table.set("segment", *segment as i64)?,
+                None => table.set("segment", Value::Nil)?,
+            }
+            table.set("text", text.as_str())?;
+        }
+        OutputOp::Replace {
+            segment,
+            count,
+            text,
+        } => {
+            table.set("op", "replace")?;
+            table.set("segment", *segment as i64)?;
+            table.set("count", *count as i64)?;
+            table.set("text", text.as_str())?;
+        }
+        OutputOp::Marker { number } => {
+            table.set("op", "marker")?;
+            table.set("number", i64::from(*number))?;
+        }
+        OutputOp::Command { name, args } => {
+            table.set("op", "command")?;
+            table.set("name", name.as_str())?;
+            table.set("args", lua.to_value(args)?)?;
+        }
+    }
+    Ok(table)
+}
+
+fn event_to_lua(lua: &Lua, event: &Event) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("event", event.name.as_str())?;
+    table.set("at_sample", event.at_sample)?;
+    table.set("at_ms", event.at_sample as f64 / 16.0)?;
+    table.set("state", event.state.as_str())?;
+    table.set("tag", event.tag.as_str())?;
+    table.set("data", lua.to_value(&event.data)?)?;
+    table.set("timeline", lua.to_value(&event.timeline)?)?;
+    Ok(table)
+}
+
+pub struct Dispatcher {
+    workers: Vec<ConsumerWorker>,
+}
+
+impl Dispatcher {
+    pub fn new(workers: Vec<LuaConsumer>, actions: Arc<dyn ActionSink>, log: LogFn) -> Self {
+        let workers = workers
+            .into_iter()
+            .map(|consumer| ConsumerWorker::spawn(consumer, actions.clone(), log.clone()))
+            .collect();
+        Self { workers }
+    }
+
+    pub fn command(&self, name: &str, args: JsonValue) {
+        for worker in &self.workers {
+            worker.queue.enqueue(Message::Command {
+                name: name.to_string(),
+                args: args.clone(),
+            });
+        }
+    }
+
+    /// Waits up to `timeout` for all queued and in-flight work to finish.
+    pub fn drain(&self, timeout: Duration) -> bool {
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(timeout)
+            .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 3600));
+        for worker in &self.workers {
+            if !worker.queue.wait_idle(deadline) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn close(&self) {
+        for worker in &self.workers {
+            worker.queue.enqueue(Message::Shutdown);
+        }
+        for worker in &self.workers {
+            let handle = worker.handle.lock().unwrap().take();
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl CoreSink for Dispatcher {
+    fn output(&self, op: OutputOp) {
+        match op {
+            OutputOp::Command { name, args } => self.command(&name, args),
+            other => {
+                for worker in &self.workers {
+                    worker.queue.enqueue(Message::Ops(vec![other.clone()]));
+                }
+            }
+        }
+    }
+
+    fn event(&self, event: Event) {
+        for worker in &self.workers {
+            worker.queue.enqueue(Message::Event(event.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::host::LogFn;
+    use crate::plugin::loader::load_plugin;
+    use serde_json::{json, Map as JsonMap};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use voice_bridge_core::formatting::Tag;
+    use voice_bridge_core::stream::{Action, CoreSink, Event, OutputOp};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "voice-bridge-dispatch-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config_for(dir: &Path) -> JsonValue {
+        json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": [],
+        })
+    }
+
+    fn capture_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let captured = logs.clone();
+        let log: LogFn = Arc::new(move |line: &str| {
+            captured.lock().unwrap().push(line.to_string());
+        });
+        (log, logs)
+    }
+
+    fn load_consumer(dir: &Path, name: &str, body: &str, log: LogFn) -> LuaConsumer {
+        std::fs::write(dir.join(format!("{name}.lua")), body).unwrap();
+        let plugin = load_plugin(&config_for(dir), name, log).unwrap();
+        LuaConsumer::from_plugin(plugin)
+    }
+
+    fn wait_until(timeout: Duration, cond: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_log(logs: &Arc<Mutex<Vec<String>>>, needle: &str, timeout: Duration) -> bool {
+        wait_until(timeout, || {
+            logs.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains(needle))
+        })
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        actions: Mutex<Vec<Action>>,
+        fatals: Mutex<Vec<String>>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn actions(&self) -> Vec<Action> {
+            self.actions.lock().unwrap().clone()
+        }
+
+        fn fatals(&self) -> Vec<String> {
+            self.fatals.lock().unwrap().clone()
+        }
+    }
+
+    impl ActionSink for RecordingSink {
+        fn apply(&self, actions: Vec<Action>) {
+            self.actions.lock().unwrap().extend(actions);
+        }
+
+        fn fatal(&self, message: String) {
+            self.fatals.lock().unwrap().push(message);
+        }
+    }
+
+    #[test]
+    fn dispatcher_batches_consecutive_ops_preserving_order() {
+        let dir = temp_dir("batch");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "batcher",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_event = function(event)
+                if event.event == "block" then
+                  vb.log("blocking")
+                  vb.sleep(0.2)
+                end
+              end,
+              on_ops = function(ops)
+                local parts = {}
+                for _, op in ipairs(ops) do
+                  if op.op == "append" then
+                    table.insert(parts, op.text)
+                  elseif op.op == "marker" then
+                    table.insert(parts, "m" .. tostring(op.number))
+                  else
+                    table.insert(parts, op.op)
+                  end
+                end
+                vb.log("batch:" .. table.concat(parts, ",") .. ":" .. tostring(#ops))
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+
+        dispatcher.event(Event::lifecycle(
+            "block",
+            0,
+            "recording",
+            Tag::Prose,
+            JsonMap::new(),
+            json!({}),
+        ));
+        assert!(wait_log(&logs, "blocking", Duration::from_secs(2)));
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "a".to_string(),
+        });
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "b".to_string(),
+        });
+        dispatcher.output(OutputOp::Marker { number: 1 });
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "c".to_string(),
+        });
+
+        assert!(wait_log(&logs, "batch:a,b,m1,c:4", Duration::from_secs(2)));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        {
+            let captured = logs.lock().unwrap();
+            let batches: Vec<&String> = captured
+                .iter()
+                .filter(|line| line.starts_with("batch:"))
+                .collect();
+            assert_eq!(batches, vec![&"batch:a,b,m1,c:4".to_string()]);
+        }
+        dispatcher.close();
+    }
+
+    #[test]
+    fn event_delivered_alone_with_event_key_and_at_ms() {
+        let dir = temp_dir("event");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "events",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_event = function(event)
+                if event.event == "block" then
+                  vb.log("blocking")
+                  vb.sleep(0.2)
+                  return nil
+                end
+                assert(event.name == nil)
+                assert(event.at_ms == 10.0)
+                vb.log(
+                  "event:" .. tostring(event.event)
+                    .. ":" .. string.format("%.3f", event.at_ms)
+                    .. ":" .. tostring(event.name)
+                    .. ":" .. event.state
+                    .. ":" .. event.tag
+                    .. ":" .. tostring(event.data.name)
+                )
+                return { { op = "append", text = "ev-action" } }
+              end,
+              on_ops = function(ops)
+                local parts = {}
+                for _, op in ipairs(ops) do
+                  table.insert(parts, op.text or op.op)
+                end
+                local joined = table.concat(parts, ",")
+                vb.log("ops:" .. joined)
+                return { { op = "append", text = "act:" .. joined } }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+
+        dispatcher.event(Event::lifecycle(
+            "block",
+            0,
+            "recording",
+            Tag::Prose,
+            JsonMap::new(),
+            json!({}),
+        ));
+        assert!(wait_log(&logs, "blocking", Duration::from_secs(2)));
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "a".to_string(),
+        });
+        let mut data = JsonMap::new();
+        data.insert("name".to_string(), json!("thought"));
+        dispatcher.event(Event::lifecycle(
+            "tag",
+            160,
+            "recording",
+            Tag::Prose,
+            data,
+            json!({"events": [], "tokens": []}),
+        ));
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "b".to_string(),
+        });
+
+        assert!(wait_log(&logs, "event:tag:10.000:nil:recording:prose:thought", Duration::from_secs(2)));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        {
+            let captured = logs.lock().unwrap();
+            let lines: Vec<&String> = captured
+                .iter()
+                .filter(|line| {
+                    line.starts_with("ops:") || line.starts_with("event:tag")
+                })
+                .collect();
+            assert_eq!(
+                lines,
+                vec![
+                    &"ops:a".to_string(),
+                    &"event:tag:10.000:nil:recording:prose:thought".to_string(),
+                    &"ops:b".to_string(),
+                ]
+            );
+        }
+        let actions = sink.actions();
+        assert!(actions.contains(&Action::Append {
+            text: "ev-action".to_string(),
+        }));
+        assert!(actions.contains(&Action::Append {
+            text: "act:a".to_string(),
+        }));
+        assert!(actions.contains(&Action::Append {
+            text: "act:b".to_string(),
+        }));
+        dispatcher.close();
+    }
+
+    #[test]
+    fn command_returns_handled_and_dispatcher_logs_nothing() {
+        let dir = temp_dir("command");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "commander",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_command = function(name, args)
+                vb.log("cmd:" .. name .. ":" .. tostring(args and args.x))
+                if name == "jumplist" then
+                  return true
+                end
+                if name == "nilret" then
+                  return nil
+                end
+                vb.log("unsupported plugin command: " .. name)
+                return false
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+
+        dispatcher.command("jumplist", json!({"x": 1}));
+        dispatcher.command("bogus", json!({}));
+        dispatcher.command("nilret", json!({"x": 2}));
+        dispatcher.output(OutputOp::Command {
+            name: "jumplist".to_string(),
+            args: json!({"x": 9}),
+        });
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+
+        let captured = logs.lock().unwrap().clone();
+        assert_eq!(
+            captured,
+            vec![
+                "cmd:jumplist:1".to_string(),
+                "cmd:bogus:nil".to_string(),
+                "unsupported plugin command: bogus".to_string(),
+                "cmd:nilret:2".to_string(),
+                "cmd:jumplist:9".to_string(),
+            ]
+        );
+        dispatcher.close();
+    }
+
+    #[test]
+    fn slow_consumer_does_not_block_enqueue() {
+        let dir = temp_dir("slow");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "slow",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                local op = ops[1]
+                vb.log("start:" .. (op.text or op.op))
+                vb.sleep(0.25)
+                vb.log("end:" .. (op.text or op.op))
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Arc::new(Dispatcher::new(vec![consumer], sink, log.clone()));
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "first".to_string(),
+        });
+        assert!(wait_log(&logs, "start:first", Duration::from_secs(2)));
+
+        let started = Instant::now();
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "second".to_string(),
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "enqueue blocked for {elapsed:?}"
+        );
+        dispatcher.close();
+        assert!(wait_log(&logs, "end:first", Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn consumer_callback_error_disables_only_that_consumer() {
+        let dir = temp_dir("disable");
+        let (log, logs) = capture_logs();
+        let bad = load_consumer(
+            &dir,
+            "bad",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.log("bad-called:" .. (ops[1].text or ops[1].op))
+                error("bad boom")
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let good = load_consumer(
+            &dir,
+            "good",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.log("good-called:" .. (ops[1].text or ops[1].op))
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![bad, good], sink, log.clone());
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "one".to_string(),
+        });
+        assert!(wait_log(&logs, "good-called:one", Duration::from_secs(2)));
+        assert!(wait_log(&logs, "plugin bad disabled:", Duration::from_secs(2)));
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "two".to_string(),
+        });
+        assert!(wait_log(&logs, "good-called:two", Duration::from_secs(2)));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+
+        {
+            let captured = logs.lock().unwrap();
+            assert_eq!(
+                captured
+                    .iter()
+                    .filter(|line| line.starts_with("bad-called:"))
+                    .count(),
+                1,
+                "logs: {captured:?}"
+            );
+            assert_eq!(
+                captured
+                    .iter()
+                    .filter(|line| line.starts_with("good-called:"))
+                    .count(),
+                2,
+                "logs: {captured:?}"
+            );
+            let disabled: Vec<&String> = captured
+                .iter()
+                .filter(|line| line.contains("disabled:"))
+                .collect();
+            assert_eq!(disabled.len(), 1, "logs: {captured:?}");
+            assert!(disabled[0].starts_with("plugin bad disabled:"));
+            assert!(disabled[0].contains("boom"));
+        }
+        dispatcher.close();
+    }
+
+    #[test]
+    fn job_result_delivered_to_on_job_and_actions_applied() {
+        let dir = temp_dir("job");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "jobs",
+            r#"
+            local vb = require("voice_bridge")
+            local started = false
+            return {
+              on_ops = function(ops)
+                if not started then
+                  started = true
+                  local id = vb.spawn({"/bin/sh", "-c", "printf jobout"}, {})
+                  vb.log("spawn:" .. tostring(id))
+                end
+              end,
+              on_job = function(job, result)
+                vb.log(
+                  "job:" .. tostring(job.id)
+                    .. ":" .. tostring(job.argv[1])
+                    .. ":" .. tostring(result.stdout)
+                    .. ":" .. tostring(result.code)
+                    .. ":" .. tostring(result.error)
+                    .. ":" .. tostring(result.timed_out)
+                )
+                return {
+                  { op = "append", text = "from-job" },
+                  { op = "command", name = "done", args = { k = "v" } },
+                }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "go".to_string(),
+        });
+        assert!(wait_log(&logs, "spawn:1", Duration::from_secs(2)));
+        assert!(wait_until(Duration::from_secs(5), || {
+            sink.actions().len() >= 2
+        }));
+        assert!(wait_log(
+            &logs,
+            "job:1:/bin/sh:jobout:0:nil:false",
+            Duration::from_secs(2)
+        ));
+
+        let mut expected_args = JsonMap::new();
+        expected_args.insert("k".to_string(), json!("v"));
+        let actions = sink.actions();
+        assert_eq!(
+            actions,
+            vec![
+                Action::Append {
+                    text: "from-job".to_string()
+                },
+                Action::Command {
+                    name: "done".to_string(),
+                    args: expected_args,
+                },
+            ]
+        );
+        assert!(sink.fatals().is_empty());
+        dispatcher.close();
+    }
+
+    #[test]
+    fn drain_waits_for_pending_then_closes() {
+        let dir = temp_dir("drain");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "drainer",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.sleep(0.15)
+                local parts = {}
+                for _, op in ipairs(ops) do
+                  table.insert(parts, op.text or op.op)
+                end
+                vb.log("processed:" .. table.concat(parts, ","))
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink, log.clone());
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "x".to_string(),
+        });
+        assert!(!logs.lock().unwrap().iter().any(|line| line == "processed:x"));
+        let drained = dispatcher.drain(Duration::from_secs(2));
+        assert!(drained, "drain timed out waiting for pending ops");
+        assert!(logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line == "processed:x"));
+
+        let before = logs.lock().unwrap().len();
+        dispatcher.close();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(logs.lock().unwrap().len(), before);
+    }
+}
