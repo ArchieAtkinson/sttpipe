@@ -12,7 +12,10 @@ No own speech model, no spoken command mode, no LLM.
 - `end-paragraph` commits the current chunk with a blank line, restarts Handy, and resets the tag to prose.
 - The talk key toggles a **session**: idle → start Handy recording (plays the current tag's tone); recording → stop, commit the paragraph, end session.
 - While no session is active the hook returns Handy's text untouched, so normal Handy use in other apps is unaffected.
-- `end-paragraph` and tag switches auto-restart Handy after `restart_delay_ms` (default 500 ms) once the hook has committed. If no hook arrives within `finish_timeout_s` (default 15 s) the state falls back to idle with an error tone.
+- **Insert guard:** before every marker and before returning every non-empty formatted chunk (i.e. just before Handy pastes), the daemon sends Helix a `C-q` key. With the Helix mapping below, `C-q` enters insert mode from normal/select mode and is a no-op in insert mode — so text and markers are never typed as normal-mode commands.
+- `end-paragraph` and tag switches auto-restart Handy `restart_delay_ms` (default 150 ms) after the hook commits.
+- **Empty transcripts:** Handy skips the hook when the transcript is empty. If no hook arrives within `empty_restart_ms` (default 2.5 s, or 1.5× the last stop→hook latency), the daemon assumes empty, restarts Handy anyway, and keeps the undelivered chunk (tag, boundary, pending markers) as a *late slot* for `late_hook_window_s` (default 10 s). A slow hook arriving later is still formatted and pasted; recording continues.
+- `serve` logs stop, hook-commit latency, restart and fallback events to stderr so you can see where the gap is spent.
 
 ### Output formats
 
@@ -32,7 +35,7 @@ Empty transcript → empty output (state transitions still happen).
 
 ### Markers
 
-- Marker key injects `[M<n>]` at the cursor with `wtype`, then `Escape`, `Ctrl-s` (saves that selection to Helix's jumplist), `i` (re-enters insert at the same caret). **Use it in Helix insert mode**, same rule as dictation.
+- Marker key first sends the `C-q` insert guard, then injects `[M<n>]` at the cursor with `wtype`, then `Escape`, `Ctrl-s` (saves that selection to Helix's jumplist), `i` (re-enters insert at the same caret). It works from normal or insert mode (the Helix mapping below is required).
 - Numbers persist in `$XDG_STATE_HOME/voice-bridge/markers.md` (continuing from the highest `[Mn]` there). A marker pressed while a chunk is in flight is logged when the chunk commits with that chunk's text and tag; otherwise it is logged immediately with `(no utterance)`.
 - Entry format: `- [M3] 2026-12-30 12:34:56 [thought] — the utterance text`
 
@@ -40,8 +43,24 @@ Empty transcript → empty output (state transitions still happen).
 
 - Linux with Niri on Wayland; Helix in a terminal (Ghostty first); Handy already running with **post-processing off**; PipeWire (`pw-play`) for cue tones; `wtype` for markers.
 - `uv` and the repository's Nix dev shell (`nix develop` or `direnv allow`).
+- Handy tips for the shortest restart gap: enable **always-on microphone**, keep the model unload timeout on its default (not `Immediately`), and use a streaming model so Live Preview is available.
 
 ## Setup
+
+Add the insert-guard mapping to `~/.config/helix/config.toml` (merge with your existing keys):
+
+```toml
+[keys.normal]
+C-q = "insert_mode"
+
+[keys.select]
+C-q = "insert_mode"
+
+[keys.insert]
+C-q = "no_op"
+```
+
+Then:
 
 ```sh
 uv sync
@@ -92,16 +111,18 @@ voice-bridge install-hook [--force]
 | `player_cmd` | `["pw-play"]` |
 | `cue_dir` | `$XDG_CACHE_HOME/voice-bridge/cues` |
 | `markers_path` | `$XDG_STATE_HOME/voice-bridge/markers.md` |
-| `restart_delay_ms` | `500` |
-| `finish_timeout_s` | `15.0` |
+| `restart_delay_ms` | `150` |
+| `empty_restart_ms` | `2500` |
+| `late_hook_window_s` | `10.0` |
 
 ## Operating rules and caveats
 
 - Start dictation sessions with our talk key; do not mix in Handy's own hotkey while a session is active. If Handy is stopped by another route mid-session, the next hook commit is still formatted as a paragraph-ending chunk and resets the session.
 - A tag key changes the tag for the chunk that starts next; the chunk spoken before the key is committed under the old tag.
 - Tag keys and `end-paragraph` are ignored while the daemon is `finishing` (waiting for Handy's hook), and `end-paragraph` does nothing while idle.
-- The marker key types into the focused window and assumes Helix insert mode.
+- Markers, the insert guard and Handy's paste all target the focused window; keep Helix focused. The `C-q` mapping is required for the guard to be idempotent — without it `C-q` is unbound in Helix and normal-mode text can still be misread.
 - Cue playback failures are non-fatal. The first `session-toggle` needs Handy already running.
+- Late-slot limitation: if a slow hook is still outstanding when the *next* chunk finishes, the late slot is flushed (assumed empty); the old text would then be misattributed. Very unlikely with normal short utterances.
 
 ## Manual smoke checklist
 

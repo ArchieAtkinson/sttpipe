@@ -10,20 +10,22 @@ def test_defaults_without_config_file(config, tmp_path):
     assert config.player_cmd == ("pw-play",)
     assert config.cue_dir == tmp_path / "cache" / "voice-bridge" / "cues"
     assert config.markers_path == tmp_path / "state" / "voice-bridge" / "markers.md"
-    assert config.restart_delay_ms == 500
-    assert config.finish_timeout_s == 15.0
+    assert config.restart_delay_ms == 150
+    assert config.empty_restart_ms == 2500
+    assert config.late_hook_window_s == 10.0
 
 
 def test_toml_overrides_and_tilde(config, tmp_path):
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(
-        'markers_path = "~/markers.md"\nrestart_delay_ms = 250\nfinish_timeout_s = 6.5\nplayer_cmd = ["paplay"]\nignored = 1\n',
+        'markers_path = "~/markers.md"\nrestart_delay_ms = 250\nempty_restart_ms = 1800\nlate_hook_window_s = 4.5\nplayer_cmd = ["paplay"]\nignored = 1\n',
         encoding="utf-8",
     )
     cfg = load_config(cfg_file)
     assert cfg.markers_path == tmp_path / "home" / "markers.md"
     assert cfg.restart_delay_ms == 250
-    assert cfg.finish_timeout_s == 6.5
+    assert cfg.empty_restart_ms == 1800
+    assert cfg.late_hook_window_s == 4.5
     assert cfg.player_cmd == ("paplay",)
     assert cfg.handy_bin == "handy"
 

@@ -20,7 +20,8 @@ class Config:
     cue_dir: Path
     markers_path: Path
     restart_delay_ms: int
-    finish_timeout_s: float
+    empty_restart_ms: int
+    late_hook_window_s: float
 
 
 def _default_config(env: Mapping[str, str]) -> Config:
@@ -41,8 +42,9 @@ def _default_config(env: Mapping[str, str]) -> Config:
         player_cmd=DEFAULT_PLAYER_CMD,
         cue_dir=cache_home / "voice-bridge" / "cues",
         markers_path=state_home / "voice-bridge" / "markers.md",
-        restart_delay_ms=500,
-        finish_timeout_s=15.0,
+        restart_delay_ms=150,
+        empty_restart_ms=2500,
+        late_hook_window_s=10.0,
     )
 
 
@@ -74,6 +76,8 @@ def load_config(path: Path | None = None, env: Mapping[str, str] | None = None) 
         overrides["key_delay_ms"] = int(data["key_delay_ms"])
     if "restart_delay_ms" in data:
         overrides["restart_delay_ms"] = int(data["restart_delay_ms"])
-    if "finish_timeout_s" in data:
-        overrides["finish_timeout_s"] = float(data["finish_timeout_s"])
+    if "empty_restart_ms" in data:
+        overrides["empty_restart_ms"] = int(data["empty_restart_ms"])
+    if "late_hook_window_s" in data:
+        overrides["late_hook_window_s"] = float(data["late_hook_window_s"])
     return replace(config, **overrides)

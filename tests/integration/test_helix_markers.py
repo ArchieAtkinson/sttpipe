@@ -12,7 +12,18 @@ pytestmark = [
     pytest.mark.skipif(shutil.which("helix") is None, reason="helix is not on PATH"),
 ]
 
-MARKER_STEPS = [Text("[M1]"), Key("Escape"), Key("s", ("ctrl",)), Text("i")]
+HELIX_CONFIG = """[keys.normal]
+C-q = "insert_mode"
+
+[keys.select]
+C-q = "insert_mode"
+
+[keys.insert]
+C-q = "no_op"
+"""
+
+GUARD = Key("q", ("ctrl",))
+MARKER_STEPS = [GUARD, Text("[M1]"), Key("Escape"), Key("s", ("ctrl",)), Text("i")]
 
 
 def _drain(child):
@@ -41,11 +52,13 @@ def _send(child, step):
     _drain(child)
 
 
-def run_helix_marker(tmp_path, initial, pre, steps, post):
+def run_helix(tmp_path, initial, pre, steps, post):
     doc = tmp_path / "doc.md"
     doc.write_text(initial, encoding="utf-8")
     for name in ("home", "xdg", "data", "cache", "state"):
         (tmp_path / name).mkdir(exist_ok=True)
+    (tmp_path / "xdg" / "helix").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "xdg" / "helix" / "config.toml").write_text(HELIX_CONFIG, encoding="utf-8")
     env = os.environ.copy()
     env.update(
         {
@@ -62,9 +75,10 @@ def run_helix_marker(tmp_path, initial, pre, steps, post):
         child.expect("doc.md")
         time.sleep(0.4)
         _drain(child)
-        child.send(pre)
-        time.sleep(0.3)
-        _drain(child)
+        if pre:
+            child.send(pre)
+            time.sleep(0.3)
+            _drain(child)
         for step in steps:
             _send(child, step)
         child.send(post)
@@ -80,6 +94,16 @@ def run_helix_marker(tmp_path, initial, pre, steps, post):
     return doc.read_text(encoding="utf-8")
 
 
-def test_marker_macro_inserts_token_and_keeps_insert_position(tmp_path):
-    result = run_helix_marker(tmp_path, "Hello\n", pre="A", steps=MARKER_STEPS, post="Z")
+def test_guard_enters_insert_from_normal_mode_and_keeps_insert_mode(tmp_path):
+    result = run_helix(tmp_path, "Hello\n", pre="", steps=[GUARD, Text("X")], post="Y")
+    assert result == "XYHello\n"
+
+
+def test_marker_from_normal_mode_uses_guard(tmp_path):
+    result = run_helix(tmp_path, "Hello\n", pre="", steps=MARKER_STEPS, post="Z")
+    assert result == "[M1]ZHello\n"
+
+
+def test_marker_in_insert_mode_preserves_caret_position(tmp_path):
+    result = run_helix(tmp_path, "Hello\n", pre="A", steps=MARKER_STEPS, post="Z")
     assert result == "Hello[M1]Z\n"
