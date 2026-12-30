@@ -1,0 +1,693 @@
+use crate::config::{load_config, resolve_worker_bin, Config, Env};
+use crate::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use crate::plugin::host::LogFn;
+use crate::plugin::loader::load_plugins;
+use crate::plugin::transform::LuaTransformer;
+use serde_json::{Map, Value};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as ProcessCommand};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use voice_bridge_core::capture::{AudioFrame, Capture, PwRecordCapture};
+use voice_bridge_core::daemon::Daemon;
+use voice_bridge_core::markers::MarkerStore;
+use voice_bridge_core::pipeline::TextPipeline;
+use voice_bridge_core::server::{send_command, Server};
+use voice_bridge_core::stream::{Action, CoreSink, Transformer};
+use voice_bridge_core::stt::SttProcess;
+
+const USAGE: &str = "usage: voice-bridge [--config PATH] {serve,overlay,session-toggle,end-paragraph,marker,status,tag} ...";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Serve { overlay: bool },
+    Overlay,
+    SessionToggle,
+    EndParagraph,
+    Marker,
+    Status,
+    Tag(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ParsedArgs {
+    pub config: Option<PathBuf>,
+    pub command: Command,
+}
+
+pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
+    let mut index = 0;
+    let mut config = None;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--config" {
+            index += 1;
+            if index >= args.len() {
+                return Err("--config requires a path".to_string());
+            }
+            config = Some(PathBuf::from(&args[index]));
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--config=") {
+            if value.is_empty() {
+                return Err("--config requires a path".to_string());
+            }
+            config = Some(PathBuf::from(value));
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if index >= args.len() {
+        return Err("a command is required".to_string());
+    }
+    let name = args[index].as_str();
+    let rest = &args[index + 1..];
+    let command = match name {
+        "serve" => match rest {
+            [] => Command::Serve { overlay: false },
+            [flag] if flag == "--overlay" => Command::Serve { overlay: true },
+            _ => return Err("invalid arguments for serve".to_string()),
+        },
+        "overlay" => {
+            if rest.is_empty() {
+                Command::Overlay
+            } else {
+                return Err("invalid arguments for overlay".to_string());
+            }
+        }
+        "session-toggle" => {
+            if rest.is_empty() {
+                Command::SessionToggle
+            } else {
+                return Err("invalid arguments for session-toggle".to_string());
+            }
+        }
+        "end-paragraph" => {
+            if rest.is_empty() {
+                Command::EndParagraph
+            } else {
+                return Err("invalid arguments for end-paragraph".to_string());
+            }
+        }
+        "marker" => {
+            if rest.is_empty() {
+                Command::Marker
+            } else {
+                return Err("invalid arguments for marker".to_string());
+            }
+        }
+        "status" => {
+            if rest.is_empty() {
+                Command::Status
+            } else {
+                return Err("invalid arguments for status".to_string());
+            }
+        }
+        "tag" => match rest {
+            [tag] => match tag.as_str() {
+                "prose" | "comment" | "thought" => Command::Tag(tag.clone()),
+                other => return Err(format!("invalid tag: {other}")),
+            },
+            _ => return Err("tag requires one of prose, comment, thought".to_string()),
+        },
+        other => return Err(format!("unknown command: {other}")),
+    };
+    Ok(ParsedArgs { config, command })
+}
+
+pub fn overlay_command(exe: &Path, config_path: Option<&Path>) -> Vec<String> {
+    let mut command = vec![exe.to_string_lossy().into_owned()];
+    if let Some(path) = config_path {
+        command.push("--config".to_string());
+        command.push(path.to_string_lossy().into_owned());
+    }
+    command.push("overlay".to_string());
+    command
+}
+
+trait OverlayProcess {
+    fn poll(&mut self) -> Option<i32>;
+    fn terminate(&mut self);
+    fn wait_timeout(&mut self, timeout: Duration) -> bool;
+    fn kill(&mut self);
+    fn wait(&mut self);
+}
+
+impl OverlayProcess for Child {
+    fn poll(&mut self) -> Option<i32> {
+        match self.try_wait() {
+            Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+            Ok(None) => None,
+            Err(_) => Some(-1),
+        }
+    }
+
+    fn terminate(&mut self) {
+        unsafe {
+            libc::kill(self.id() as i32, libc::SIGTERM);
+        }
+    }
+
+    fn wait_timeout(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) => {}
+                Err(_) => return true,
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn kill(&mut self) {
+        let _ = Child::kill(self);
+    }
+
+    fn wait(&mut self) {
+        let _ = Child::wait(self);
+    }
+}
+
+fn stop_overlay(process: &mut dyn OverlayProcess) {
+    if process.poll().is_some() {
+        return;
+    }
+    process.terminate();
+    if !process.wait_timeout(Duration::from_secs(2)) {
+        process.kill();
+        process.wait();
+    }
+}
+
+fn spawn_overlay_child(argv: &[String]) -> io::Result<Child> {
+    if argv.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty overlay command",
+        ));
+    }
+    ProcessCommand::new(&argv[0]).args(&argv[1..]).spawn()
+}
+
+fn start_overlay_with<F, L>(
+    exe: &Path,
+    config_path: Option<&Path>,
+    spawn: F,
+    log: L,
+) -> Option<Child>
+where
+    F: FnOnce(&[String]) -> io::Result<Child>,
+    L: FnOnce(&str),
+{
+    let argv = overlay_command(exe, config_path);
+    match spawn(&argv) {
+        Ok(child) => Some(child),
+        Err(error) => {
+            log(&format!("voice-bridge: overlay failed to start: {error}"));
+            None
+        }
+    }
+}
+
+fn start_overlay(config_path: Option<&Path>) -> Option<Child> {
+    match std::env::current_exe() {
+        Ok(exe) => start_overlay_with(&exe, config_path, spawn_overlay_child, |line| {
+            eprintln!("{line}");
+        }),
+        Err(error) => {
+            eprintln!("voice-bridge: overlay failed to start: {error}");
+            None
+        }
+    }
+}
+
+pub fn run(argv: Vec<String>, env: &Env) -> i32 {
+    if argv.len() == 1 && (argv[0] == "--help" || argv[0] == "-h") {
+        println!("{USAGE}");
+        return 0;
+    }
+    let parsed = match parse_args(&argv) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{USAGE}");
+            eprintln!("voice-bridge: {message}");
+            return 2;
+        }
+    };
+    let config = match load_config(parsed.config.as_deref(), env) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("voice-bridge: {error}");
+            return 1;
+        }
+    };
+    match parsed.command {
+        Command::Serve { overlay } => {
+            serve(&config, env, overlay, parsed.config.as_deref())
+        }
+        Command::Overlay => {
+            eprintln!("voice-bridge: overlay unavailable");
+            1
+        }
+        Command::SessionToggle => send_simple(&config, "session-toggle", Map::new()),
+        Command::EndParagraph => send_simple(&config, "end-paragraph", Map::new()),
+        Command::Marker => send_simple(&config, "marker", Map::new()),
+        Command::Status => send_simple(&config, "status", Map::new()),
+        Command::Tag(name) => {
+            let mut fields = Map::new();
+            fields.insert("tag".to_string(), Value::String(name));
+            send_simple(&config, "tag", fields)
+        }
+    }
+}
+
+fn send_simple(config: &Config, command: &str, fields: Map<String, Value>) -> i32 {
+    match send_command(
+        &config.socket_path,
+        command,
+        Duration::from_secs(15),
+        fields,
+    ) {
+        Ok(reply) => {
+            let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if !ok {
+                let error = match reply.get("error") {
+                    Some(Value::String(message)) => message.clone(),
+                    Some(other) => other.to_string(),
+                    None => "command failed".to_string(),
+                };
+                eprintln!("voice-bridge: {error}");
+                return 1;
+            }
+            let state = reply.get("state").and_then(Value::as_str).unwrap_or("");
+            let tag = reply.get("tag").and_then(Value::as_str).unwrap_or("");
+            let line = format!("{state} {tag}");
+            let line = line.trim();
+            if !line.is_empty() {
+                println!("{line}");
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("voice-bridge: {error}");
+            1
+        }
+    }
+}
+
+struct DaemonActions {
+    daemon: Mutex<Option<Weak<Daemon>>>,
+}
+
+impl DaemonActions {
+    fn new() -> Self {
+        Self {
+            daemon: Mutex::new(None),
+        }
+    }
+
+    fn attach(&self, daemon: &Arc<Daemon>) {
+        *self
+            .daemon
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(daemon));
+    }
+
+    fn upgrade(&self) -> Option<Arc<Daemon>> {
+        self.daemon
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+}
+
+impl ActionSink for DaemonActions {
+    fn apply(&self, actions: Vec<Action>) {
+        if let Some(daemon) = self.upgrade() {
+            daemon.apply_actions(actions);
+        }
+    }
+
+    fn fatal(&self, message: String) {
+        if let Some(daemon) = self.upgrade() {
+            daemon.fatal_plugin_failure(message);
+        }
+    }
+}
+
+struct BinaryCapture(PwRecordCapture);
+
+impl Capture for BinaryCapture {
+    fn start(
+        &mut self,
+        on_frame: Box<dyn Fn(AudioFrame) + Send>,
+        on_error: Box<dyn Fn(String) + Send>,
+    ) -> io::Result<()> {
+        self.0.start(on_frame, on_error)
+    }
+
+    fn stop(&mut self) {
+        self.0.stop();
+    }
+}
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_signal: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    unsafe {
+        libc::signal(libc::SIGINT, handle_shutdown_signal as usize);
+        libc::signal(libc::SIGTERM, handle_shutdown_signal as usize);
+    }
+}
+
+fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) -> i32 {
+    let log: LogFn = Arc::new(|message: &str| eprintln!("voice-bridge: {message}"));
+    let view = config.config_view(env);
+    let loaded = match load_plugins(&view, log.clone()) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("voice-bridge: {error}");
+            return 1;
+        }
+    };
+    let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
+    let mut consumers: Vec<LuaConsumer> = Vec::new();
+    for plugin in loaded {
+        if plugin.roles.transformer {
+            match LuaTransformer::from_plugin(&plugin) {
+                Ok(transformer) => transformers.push(Box::new(transformer)),
+                Err(error) => log(&format!("plugin {} failed: {error}", plugin.name)),
+            }
+        }
+        if plugin.roles.consumer {
+            consumers.push(LuaConsumer::from_plugin(plugin));
+        }
+    }
+
+    let actions = Arc::new(DaemonActions::new());
+    let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
+    let pipeline = TextPipeline::new(transformers, log.clone());
+
+    let worker_bin = resolve_worker_bin(&config.stt_worker_bin);
+    let mut stt_command = vec![
+        worker_bin,
+        "--model".to_string(),
+        config.model_path.to_string_lossy().into_owned(),
+        "--backend".to_string(),
+        config.stt_backend.clone(),
+    ];
+    if config.stt_perf_log {
+        stt_command.push("--perf-log".to_string());
+    }
+    let make_stt = {
+        let command = stt_command.clone();
+        let log = log.clone();
+        move || SttProcess::new(command.clone(), log.clone())
+    };
+    let stt = make_stt();
+    let markers = match MarkerStore::new(&config.markers_path) {
+        Ok(markers) => markers,
+        Err(error) => {
+            eprintln!("voice-bridge: {error}");
+            dispatcher.close();
+            return 1;
+        }
+    };
+    let capture = BinaryCapture(PwRecordCapture::new(
+        config.capture_bin.clone(),
+        config.capture_target.clone(),
+        80,
+    ));
+    let core_config = config.core_config();
+    let daemon = Daemon::new(
+        core_config,
+        Box::new(capture),
+        stt,
+        Box::new(make_stt),
+        pipeline,
+        dispatcher.clone() as Arc<dyn CoreSink>,
+        markers,
+        Arc::new(crate::now_timestamp),
+        log.clone(),
+    );
+    actions.attach(&daemon);
+    daemon.prepare();
+
+    let handler_daemon = Arc::clone(&daemon);
+    let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> =
+        Arc::new(move |request| dispatch_request(&handler_daemon, request));
+    let socket_path = config.socket_path.clone();
+    let server = match Server::bind(&socket_path, handler) {
+        Ok(server) => Arc::new(server),
+        Err(error) => {
+            eprintln!("voice-bridge: {error}");
+            daemon.close();
+            dispatcher.close();
+            return 1;
+        }
+    };
+
+    let mut overlay_child = if overlay {
+        start_overlay(config_path)
+    } else {
+        None
+    };
+
+    install_signal_handlers();
+    let serve_server = Arc::clone(&server);
+    let server_thread = std::thread::spawn(move || serve_server.serve_forever());
+    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.shutdown();
+    let _ = server_thread.join();
+    if let Some(mut child) = overlay_child.take() {
+        stop_overlay(&mut child);
+    }
+    daemon.close();
+    dispatcher.close();
+    let _ = fs::remove_file(&socket_path);
+    0
+}
+
+fn dispatch_request(daemon: &Daemon, request: Value) -> Value {
+    let Some(object) = request.as_object() else {
+        return error_reply("unknown command: null".to_string());
+    };
+    let Some(command) = object.get("cmd").and_then(Value::as_str) else {
+        let display = match object.get("cmd") {
+            Some(Value::String(value)) => value.clone(),
+            Some(Value::Null) | None => "null".to_string(),
+            Some(other) => other.to_string(),
+        };
+        return error_reply(format!("unknown command: {display}"));
+    };
+    match command {
+        "tag" => {
+            let name = match object.get("tag") {
+                Some(Value::String(value)) => value.clone(),
+                Some(Value::Null) | None => String::new(),
+                Some(other) => other.to_string(),
+            };
+            daemon.tag(&name)
+        }
+        "session-toggle" => daemon.session_toggle(),
+        "end-paragraph" => daemon.end_paragraph(),
+        "marker" => daemon.marker(),
+        "status" => daemon.status(),
+        other => error_reply(format!("unknown command: {other}")),
+    }
+}
+
+fn error_reply(message: String) -> Value {
+    serde_json::json!({"ok": false, "error": message})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeProcess {
+        returncode: Option<i32>,
+        hang: bool,
+        terminated: bool,
+        killed: bool,
+        wait_calls: Vec<Option<Duration>>,
+    }
+
+    impl FakeProcess {
+        fn new(hang: bool) -> Self {
+            Self {
+                returncode: None,
+                hang,
+                terminated: false,
+                killed: false,
+                wait_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl OverlayProcess for FakeProcess {
+        fn poll(&mut self) -> Option<i32> {
+            self.returncode
+        }
+
+        fn terminate(&mut self) {
+            self.terminated = true;
+        }
+
+        fn wait_timeout(&mut self, timeout: Duration) -> bool {
+            self.wait_calls.push(Some(timeout));
+            if self.hang && self.returncode.is_none() {
+                false
+            } else {
+                self.returncode = Some(0);
+                true
+            }
+        }
+
+        fn kill(&mut self) {
+            self.killed = true;
+            self.returncode = Some(-9);
+        }
+
+        fn wait(&mut self) {
+            self.wait_calls.push(None);
+        }
+    }
+
+    #[test]
+    fn serve_overlay_flag_launches_child_with_config() {
+        let exe = Path::new("/opt/voice-bridge");
+        assert_eq!(
+            overlay_command(exe, None),
+            vec!["/opt/voice-bridge".to_string(), "overlay".to_string()]
+        );
+        assert_eq!(
+            overlay_command(exe, Some(Path::new("/tmp/vb.toml"))),
+            vec![
+                "/opt/voice-bridge".to_string(),
+                "--config".to_string(),
+                "/tmp/vb.toml".to_string(),
+                "overlay".to_string(),
+            ]
+        );
+        let parsed = parse_args(&[
+            "--config".to_string(),
+            "/tmp/vb.toml".to_string(),
+            "serve".to_string(),
+            "--overlay".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.config, Some(PathBuf::from("/tmp/vb.toml")));
+        assert_eq!(parsed.command, Command::Serve { overlay: true });
+    }
+
+    #[test]
+    fn overlay_start_failure_does_not_stop_serve() {
+        let mut seen = Vec::new();
+        let mut logs = Vec::new();
+        let child = start_overlay_with(
+            Path::new("/opt/voice-bridge"),
+            Some(Path::new("/tmp/vb.toml")),
+            |argv| {
+                seen = argv.to_vec();
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no such executable",
+                ))
+            },
+            |line| logs.push(line.to_string()),
+        );
+        assert!(child.is_none());
+        assert_eq!(
+            seen,
+            vec![
+                "/opt/voice-bridge".to_string(),
+                "--config".to_string(),
+                "/tmp/vb.toml".to_string(),
+                "overlay".to_string(),
+            ]
+        );
+        assert_eq!(logs.len(), 1);
+        assert!(
+            logs[0].starts_with("voice-bridge: overlay failed to start:"),
+            "{:?}",
+            logs
+        );
+        assert!(logs[0].contains("no such executable"), "{:?}", logs);
+    }
+
+    #[test]
+    fn stop_overlay_terminates_and_kills_after_timeout() {
+        let mut proc = FakeProcess::new(false);
+        stop_overlay(&mut proc);
+        assert!(proc.terminated);
+        assert!(!proc.killed);
+        assert_eq!(proc.wait_calls, vec![Some(Duration::from_secs(2))]);
+
+        let mut hanging = FakeProcess::new(true);
+        stop_overlay(&mut hanging);
+        assert!(hanging.terminated);
+        assert!(hanging.killed);
+        assert_eq!(
+            hanging.wait_calls,
+            vec![Some(Duration::from_secs(2)), None]
+        );
+    }
+
+    #[test]
+    fn stop_overlay_leaves_exited_process_alone() {
+        let mut proc = FakeProcess::new(false);
+        proc.returncode = Some(0);
+        stop_overlay(&mut proc);
+        assert!(!proc.terminated);
+        assert!(proc.wait_calls.is_empty());
+    }
+
+    #[test]
+    fn unknown_subcommand_exits_with_usage_error() {
+        let err = parse_args(&["hook".to_string()]).unwrap_err();
+        assert!(err.contains("unknown command"), "{err}");
+        let err = parse_args(&["install-hook".to_string()]).unwrap_err();
+        assert!(err.contains("unknown command"), "{err}");
+        let err = parse_args(&["tag".to_string(), "bogus".to_string()]).unwrap_err();
+        assert!(err.contains("tag"), "{err}");
+        let err = parse_args(&[]).unwrap_err();
+        assert!(err.contains("command"), "{err}");
+    }
+
+    #[test]
+    fn parse_global_config_and_simple_commands() {
+        let parsed = parse_args(&[
+            "--config=/tmp/a.toml".to_string(),
+            "tag".to_string(),
+            "thought".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.config, Some(PathBuf::from("/tmp/a.toml")));
+        assert_eq!(parsed.command, Command::Tag("thought".to_string()));
+        for (arg, expected) in [
+            ("session-toggle", Command::SessionToggle),
+            ("end-paragraph", Command::EndParagraph),
+            ("marker", Command::Marker),
+            ("status", Command::Status),
+        ] {
+            let parsed = parse_args(&[arg.to_string()]).unwrap();
+            assert_eq!(parsed.command, expected);
+        }
+    }
+}
