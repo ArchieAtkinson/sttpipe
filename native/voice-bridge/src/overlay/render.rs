@@ -5,13 +5,15 @@ use crate::overlay::model::{
 };
 use fontdue::{Font, FontSettings};
 use smithay_client_toolkit::delegate_layer;
+use smithay_client_toolkit::delegate_output;
 use smithay_client_toolkit::delegate_shm;
 use smithay_client_toolkit::globals::GlobalData;
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
-    wl_compositor, wl_region, wl_registry, wl_shm, wl_surface,
+    wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_surface,
 };
-use smithay_client_toolkit::reexports::client::{Connection, Dispatch, QueueHandle};
+use smithay_client_toolkit::reexports::client::{Connection, Dispatch, Proxy, QueueHandle};
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
@@ -27,6 +29,7 @@ use tiny_skia::{
 
 const PANEL_WIDTH: u32 = 300;
 const PANEL_HEIGHT: u32 = 210;
+const MAX_BUFFER_SCALE: u32 = 4;
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const METER_FRAME: Duration = Duration::from_millis(16);
 const METER_FRAME_S: f32 = 0.016;
@@ -35,6 +38,7 @@ const FONT_BYTES: &[u8] = include_bytes!("../../assets/LiberationMono-Regular.tt
 struct App {
     shm: Shm,
     _layer_shell: LayerShell,
+    output_state: OutputState,
     pool: SlotPool,
     surface: wl_surface::WlSurface,
     _layer: LayerSurface,
@@ -135,6 +139,34 @@ impl LayerShellHandler for App {
 
 delegate_shm!(App);
 delegate_layer!(App);
+delegate_output!(App);
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {
+        self.needs_redraw = true;
+    }
+
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+        self.needs_redraw = true;
+    }
+
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+}
 
 fn debug_log(enabled: bool, message: &str) {
     if enabled {
@@ -174,6 +206,7 @@ fn fill_rounded(
     height: f32,
     radius: f32,
     color: Color,
+    scale: f32,
 ) {
     if width <= 0.0 || height <= 0.0 {
         return;
@@ -187,33 +220,28 @@ fn fill_rounded(
         &path,
         &paint,
         FillRule::Winding,
-        Transform::identity(),
+        Transform::from_scale(scale, scale),
         None,
     );
 }
 
-fn draw_panel_frame(pixmap: &mut Pixmap, width: u32, height: u32) {
-    let w = width as f32;
-    let h = height as f32;
+fn draw_panel_frame(pixmap: &mut Pixmap, width: u32, height: u32, scale: f32) {
+    let w = width as f32 / scale;
+    let h = height as f32 / scale;
     let Some(path) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, 12.0) else {
         return;
     };
+    let transform = Transform::from_scale(scale, scale);
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(21, 23, 29, 235));
-    pixmap.fill_path(
-        &path,
-        &paint,
-        FillRule::Winding,
-        Transform::identity(),
-        None,
-    );
+    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
     let mut border = Paint::default();
     border.set_color(Color::from_rgba8(255, 255, 255, 26));
     let stroke = Stroke {
         width: 1.0,
         ..Default::default()
     };
-    pixmap.stroke_path(&path, &border, &stroke, Transform::identity(), None);
+    pixmap.stroke_path(&path, &border, &stroke, transform, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,14 +254,17 @@ fn draw_text(
     px: f32,
     color: (u8, u8, u8),
     alpha: f32,
+    scale: f32,
 ) {
     let width = pixmap.width() as i32;
     let height = pixmap.height() as i32;
-    let mut pen = x;
+    let mut pen = x * scale;
+    let baseline_px = baseline * scale;
+    let font_px = px * scale;
     for ch in text.chars() {
-        let (metrics, bitmap) = font.rasterize(ch, px);
+        let (metrics, bitmap) = font.rasterize(ch, font_px);
         let gx = pen + metrics.xmin as f32;
-        let gy = baseline - metrics.height as f32 - metrics.ymin as f32;
+        let gy = baseline_px - metrics.height as f32 - metrics.ymin as f32;
         for row in 0..metrics.height {
             let py = gy.round() as i32 + row as i32;
             if py < 0 || py >= height {
@@ -299,11 +330,12 @@ fn render_panel(
     view: &ViewState,
     meter: f32,
     binds: &[(String, String)],
+    scale: f32,
 ) {
     let width = pixmap.width();
     let height = pixmap.height();
     let colors = palette(&view.style);
-    draw_panel_frame(pixmap, width, height);
+    draw_panel_frame(pixmap, width, height, scale);
 
     let padding = 14.0_f32;
     let dot_x = padding + 4.0;
@@ -328,6 +360,7 @@ fn render_panel(
         13.0,
         colors.headline,
         1.0,
+        scale,
     );
 
     let caption_baseline = 48.0;
@@ -340,10 +373,12 @@ fn render_panel(
         10.0,
         (143, 150, 163),
         1.0,
+        scale,
     );
     let bar_x = padding + 40.0;
     let bar_y = 39.0;
-    let bar_width = (width as f32 - bar_x - padding).max(0.0);
+    let logical_width = width as f32 / scale;
+    let bar_width = (logical_width - bar_x - padding).max(0.0);
     let bar_height = 8.0_f32;
     fill_rounded(
         pixmap,
@@ -353,6 +388,7 @@ fn render_panel(
         bar_height,
         4.0,
         Color::from_rgba8(255, 255, 255, 20),
+        scale,
     );
     let fraction = meter.clamp(0.0, 1.0);
     let progress_width = bar_width * fraction;
@@ -370,15 +406,17 @@ fn render_panel(
                 colors.progress.2,
                 255,
             ),
+            scale,
         );
     }
 
     let rows_top = 68.0_f32;
     let row_height = 20.0_f32;
     let action_x = 160.0_f32;
+    let logical_height = height as f32 / scale;
     for (row, (keys, label)) in binds.iter().enumerate() {
         let baseline = rows_top + row as f32 * row_height + 10.0;
-        if baseline + 4.0 > height as f32 {
+        if baseline + 4.0 > logical_height {
             break;
         }
         draw_text(
@@ -390,6 +428,7 @@ fn render_panel(
             12.0,
             (196, 181, 253),
             1.0,
+            scale,
         );
         draw_text(
             pixmap,
@@ -400,14 +439,31 @@ fn render_panel(
             12.0,
             (215, 218, 224),
             1.0,
+            scale,
         );
     }
 }
 
 impl App {
+    fn output_scale(&self) -> u32 {
+        let outputs: Vec<_> = self.output_state.outputs().collect();
+        outputs
+            .iter()
+            .filter_map(|output| self.output_state.info(output))
+            .map(|info| info.scale_factor.max(1) as u32)
+            .max()
+            .unwrap_or(1)
+            .clamp(1, MAX_BUFFER_SCALE)
+    }
+
     fn draw(&mut self, _qh: &QueueHandle<Self>) -> Result<(), String> {
-        let width = self.width.max(1);
-        let height = self.height.max(1);
+        let scale = self.output_scale();
+        if self.surface.version() >= 3 {
+            self.surface.set_buffer_scale(scale as i32);
+        }
+        let scale_f = scale as f32;
+        let width = self.width.max(1) * scale;
+        let height = self.height.max(1) * scale;
         let mut pixmap =
             Pixmap::new(width, height).ok_or_else(|| "failed to allocate overlay pixmap".to_string())?;
         render_panel(
@@ -416,6 +472,7 @@ impl App {
             &self.view,
             self.meter,
             &self.binds,
+            scale_f,
         );
         let stride = (width * 4) as i32;
         let (buffer, canvas) = self
@@ -472,6 +529,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         .map_err(|error| format!("Wayland shared memory is unavailable: {error}"))?;
     let layer_shell = LayerShell::bind(&globals, &qh)
         .map_err(|error| format!("Wayland layer shell (wlr-layer-shell) is unavailable: {error}"))?;
+    let output_state = OutputState::new(&globals, &qh);
     debug_log(debug, "Wayland globals bound");
 
     let surface = compositor.create_surface(&qh, ());
@@ -494,7 +552,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     debug_log(debug, "layer surface created");
 
     let pool = SlotPool::new(
-        (PANEL_WIDTH as usize * PANEL_HEIGHT as usize * 4) * 2,
+        (PANEL_WIDTH as usize * PANEL_HEIGHT as usize * 4 * MAX_BUFFER_SCALE as usize) * 2,
         &shm,
     )
     .map_err(|error| format!("failed to allocate Wayland shared memory pool: {error}"))?;
@@ -505,6 +563,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     let mut app = App {
         shm,
         _layer_shell: layer_shell,
+        output_state,
         pool,
         surface,
         _layer: layer,
