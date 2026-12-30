@@ -49,3 +49,15 @@ class EditorPlugin(Protocol):
     def marker(self, number: int) -> None: ...
 
     def command(self, name: str, args: dict[str, Any]) -> bool: ...
+
+
+@dataclass
+class PluginRegistry:
+    texts: list[TextPlugin] = field(default_factory=list)
+    editors: dict[str, EditorPlugin] = field(default_factory=dict)
+
+    def text(self, plugin: TextPlugin) -> None:
+        self.texts.append(plugin)
+
+    def editor(self, name: str, plugin: EditorPlugin) -> None:
+        self.editors[name] = plugin

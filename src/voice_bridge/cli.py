@@ -10,8 +10,8 @@ from voice_bridge.config import Config, load_config, resolve_worker_bin
 from voice_bridge.cues import CuePlayer
 from voice_bridge.daemon import Daemon
 from voice_bridge.formatting import TAGS
-from voice_bridge.helix import HelixEditor
 from voice_bridge.markers import MarkerStore
+from voice_bridge.plugins import load_plugins
 from voice_bridge.server import Server, send_command
 from voice_bridge.stt import SttProcess
 from voice_bridge.wtype import AsyncInjector, WtypeInjector
@@ -21,6 +21,7 @@ _SIMPLE_COMMANDS = ("session-toggle", "end-paragraph", "marker", "status")
 
 def _serve(config: Config) -> int:
     typing = AsyncInjector(WtypeInjector(config.wtype_bin, config.key_delay_ms / 1000))
+    plugins, editor = load_plugins(config, typing)
     worker_command = [
         resolve_worker_bin(config.stt_worker_bin),
         "--model",
@@ -38,7 +39,8 @@ def _serve(config: Config) -> int:
         capture=PwRecordCapture(config.capture_bin, config.capture_target),
         stt=make_stt(),
         stt_factory=make_stt,
-        editor=HelixEditor(typing),
+        editor=editor,
+        plugins=plugins,
         cues=CuePlayer(config.player_cmd, config.cue_dir),
         markers=MarkerStore(config.markers_path),
     )
