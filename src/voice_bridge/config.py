@@ -11,6 +11,15 @@ from pathlib import Path
 DEFAULT_PLAYER_CMD = ("pw-play",)
 DEFAULT_MODEL_NAME = "nemotron-speech-streaming-en-0.6b-Q8_0.gguf"
 STREAM_MODES = ("cache_aware", "buffered")
+HOOK_EVENTS: tuple[str, ...] = (
+    "session_start",
+    "session_stop",
+    "segment_final",
+    "tag",
+    "marker",
+    "end_paragraph",
+    "session_toggle",
+)
 WORKER_RELATIVE_PATH = Path("native/stt-worker/target/release/voice-bridge-stt-worker")
 
 
@@ -45,6 +54,11 @@ class Config:
     stt_chunk_ms: int
     stt_right_ms: int
     live_typing: bool
+    plugin_dir: Path
+    plugins: tuple[str, ...]
+    editor: str
+    hook_timeout_ms: int
+    hooks: dict[str, tuple[str, ...]]
 
 
 def _default_config(env: Mapping[str, str]) -> Config:
@@ -58,6 +72,7 @@ def _default_config(env: Mapping[str, str]) -> Config:
     state_home = Path(env.get("XDG_STATE_HOME", str(home / ".local" / "state")))
     cache_home = Path(env.get("XDG_CACHE_HOME", str(home / ".cache")))
     data_home = Path(env.get("XDG_DATA_HOME", str(home / ".local" / "share")))
+    config_home = Path(env.get("XDG_CONFIG_HOME", str(home / ".config")))
     return Config(
         socket_path=socket_path,
         wtype_bin="wtype",
@@ -78,6 +93,11 @@ def _default_config(env: Mapping[str, str]) -> Config:
         stt_chunk_ms=1040,
         stt_right_ms=1040,
         live_typing=True,
+        plugin_dir=config_home / "voice-bridge" / "plugins",
+        plugins=(),
+        editor="helix",
+        hook_timeout_ms=2000,
+        hooks={},
     )
 
 
@@ -97,10 +117,17 @@ def load_config(path: Path | None = None, env: Mapping[str, str] | None = None) 
         data = tomllib.load(fh)
 
     overrides: dict[str, object] = {}
-    for key in ("socket_path", "cue_dir", "markers_path", "model_path"):
+    for key in ("socket_path", "cue_dir", "markers_path", "model_path", "plugin_dir"):
         if key in data:
             overrides[key] = Path(str(data[key])).expanduser()
-    for key in ("wtype_bin", "capture_bin", "stt_worker_bin", "stt_stream_mode", "stt_backend"):
+    for key in (
+        "wtype_bin",
+        "capture_bin",
+        "stt_worker_bin",
+        "stt_stream_mode",
+        "stt_backend",
+        "editor",
+    ):
         if key in data:
             overrides[key] = str(data[key])
     if "stt_stream_mode" in overrides and overrides["stt_stream_mode"] not in STREAM_MODES:
@@ -112,8 +139,18 @@ def load_config(path: Path | None = None, env: Mapping[str, str] | None = None) 
         overrides["capture_target"] = None if value in (None, "") else str(value)
     if "player_cmd" in data:
         overrides["player_cmd"] = tuple(str(item) for item in data["player_cmd"])
+    if "plugins" in data:
+        overrides["plugins"] = tuple(str(item) for item in data["plugins"])
+    if "hooks" in data:
+        hooks: dict[str, tuple[str, ...]] = {}
+        for name, commands in data["hooks"].items():
+            if name not in HOOK_EVENTS:
+                raise ValueError(f"unknown hook event: {name!r}")
+            hooks[name] = tuple(str(item) for item in commands)
+        overrides["hooks"] = hooks
     for key in (
         "key_delay_ms",
+        "hook_timeout_ms",
         "stt_att_right",
         "stt_feed_ms",
         "stt_left_ms",

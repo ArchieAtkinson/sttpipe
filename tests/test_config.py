@@ -1,4 +1,5 @@
 import os
+import pytest
 from voice_bridge.config import load_config
 
 
@@ -64,3 +65,41 @@ def test_socket_fallback_without_xdg_runtime_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     cfg = load_config(tmp_path / "missing.toml")
     assert cfg.socket_path.name == f"voice-bridge-{os.getuid()}.sock"
+
+
+def test_plugin_and_hook_defaults(config, tmp_path):
+    assert config.plugin_dir == tmp_path / "home" / ".config" / "voice-bridge" / "plugins"
+    assert config.plugins == ()
+    assert config.editor == "helix"
+    assert config.hook_timeout_ms == 2000
+    assert config.hooks == {}
+
+
+def test_plugin_and_hook_overrides(config, tmp_path):
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        'plugin_dir = "~/plugins"\n'
+        'plugins = ["commands", "cleanup"]\n'
+        'editor = "myeditor"\n'
+        'hook_timeout_ms = 500\n'
+        '[hooks]\n'
+        'segment_final = ["~/bin/notify"]\n'
+        'marker = ["~/bin/mark --flag"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    assert cfg.plugin_dir == tmp_path / "home" / "plugins"
+    assert cfg.plugins == ("commands", "cleanup")
+    assert cfg.editor == "myeditor"
+    assert cfg.hook_timeout_ms == 500
+    assert cfg.hooks == {
+        "segment_final": ("~/bin/notify",),
+        "marker": ("~/bin/mark --flag",),
+    }
+
+
+def test_unknown_hook_event_is_rejected(config, tmp_path):
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('[hooks]\nnope = ["/bin/true"]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown hook event"):
+        load_config(cfg_file)
