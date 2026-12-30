@@ -1,0 +1,279 @@
+use crate::plugin::host::{LuaHost, LogFn};
+use mlua::{Function, Table, Value};
+use serde_json::Value as JsonValue;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PluginRoles {
+    pub transformer: bool,
+    pub consumer: bool,
+}
+
+pub struct LoadedPlugin {
+    pub name: String,
+    pub table: Table,
+    pub roles: PluginRoles,
+    pub host: LuaHost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    /// Resolution, compile or load-time error: logged and skipped by the loader.
+    Plugin(String),
+    /// `validate(config)` raised: aborts startup.
+    Validate(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Plugin(message) | LoadError::Validate(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Returns the bundled Lua source for a known plugin name.
+pub fn embedded_source(name: &str) -> Option<&'static str> {
+    match name {
+        "helix" => Some(include_str!("../../../../plugins/helix.lua")),
+        "hooks" => Some(include_str!("../../../../plugins/hooks.lua")),
+        "cues" => Some(include_str!("../../../../plugins/cues.lua")),
+        _ => None,
+    }
+}
+
+/// Resolves `<plugin_dir>/<name>.lua` first, then the embedded bundle.
+pub fn resolve_source(plugin_dir: &Path, name: &str) -> Result<String, String> {
+    let path = plugin_dir.join(format!("{name}.lua"));
+    if path.is_file() {
+        return std::fs::read_to_string(&path).map_err(|e| e.to_string());
+    }
+    embedded_source(name)
+        .map(str::to_string)
+        .ok_or_else(|| format!("plugin not found: {name}"))
+}
+
+fn table_has_function(table: &Table, name: &str) -> mlua::Result<bool> {
+    Ok(matches!(table.get::<Value>(name)?, Value::Function(_)))
+}
+
+fn detect_roles(table: &Table) -> mlua::Result<PluginRoles> {
+    let has_feed = table_has_function(table, "feed")?;
+    let has_flush = table_has_function(table, "flush")?;
+    let has_consumer = table_has_function(table, "on_ops")?
+        || table_has_function(table, "on_event")?
+        || table_has_function(table, "on_command")?
+        || table_has_function(table, "on_job")?;
+    Ok(PluginRoles {
+        transformer: has_feed || has_flush,
+        consumer: has_consumer,
+    })
+}
+
+/// Resolves, evaluates and validates one plugin in its own Lua host.
+pub fn load_plugin(
+    config: &JsonValue,
+    name: &str,
+    log: LogFn,
+) -> Result<LoadedPlugin, LoadError> {
+    let host = LuaHost::new(config.clone(), log).map_err(LoadError::Plugin)?;
+    let source = resolve_source(host.plugin_dir(), name).map_err(LoadError::Plugin)?;
+    let table = host
+        .eval_plugin(name, &source)
+        .map_err(|e| LoadError::Plugin(e.to_string()))?;
+    let roles = detect_roles(&table).map_err(|e| LoadError::Plugin(e.to_string()))?;
+
+    if let Value::Function(validate) = table
+        .get::<Value>("validate")
+        .map_err(|e| LoadError::Plugin(e.to_string()))?
+    {
+        validate_plugin(&host, validate).map_err(LoadError::Validate)?;
+    }
+
+    Ok(LoadedPlugin {
+        name: name.to_string(),
+        table,
+        roles,
+        host,
+    })
+}
+
+fn validate_plugin(host: &LuaHost, validate: Function) -> Result<(), String> {
+    host.with_budget(|| validate.call::<()>(host.config_table()))
+        .map_err(|e| e.to_string())
+}
+
+/// Loads every plugin named in `config["plugins"]`, each in its own Lua host.
+///
+/// Resolution/load errors are logged as `plugin {name} failed: {err}` and
+/// skipped. A failing `validate(config)` aborts startup with
+/// `plugin {name} validate failed: {err}`.
+pub fn load_plugins(config: &JsonValue, log: LogFn) -> Result<Vec<LoadedPlugin>, String> {
+    let names = match config.get("plugins") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(JsonValue::Array(items)) => {
+            let mut names = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err("config.plugins entries must be strings".to_string());
+                };
+                names.push(name.to_string());
+            }
+            names
+        }
+        Some(_) => return Err("config.plugins must be a list".to_string()),
+    };
+
+    let mut loaded = Vec::new();
+    for name in names {
+        match load_plugin(config, &name, log.clone()) {
+            Ok(plugin) => loaded.push(plugin),
+            Err(LoadError::Plugin(err)) => {
+                log(&format!("plugin {name} failed: {err}"));
+            }
+            Err(LoadError::Validate(err)) => {
+                return Err(format!("plugin {name} validate failed: {err}"));
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "voice-bridge-loader-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config_for(dir: &Path, plugins: &[&str]) -> JsonValue {
+        json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": plugins,
+        })
+    }
+
+    fn capture_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let captured = logs.clone();
+        let log: LogFn = Arc::new(move |line: &str| {
+            captured.lock().unwrap().push(line.to_string());
+        });
+        (log, logs)
+    }
+
+    fn write_plugin(dir: &Path, name: &str, body: &str) {
+        std::fs::write(dir.join(format!("{name}.lua")), body).unwrap();
+    }
+
+    #[test]
+    fn loader_prefers_plugin_dir_then_embedded() {
+        let dir = temp_dir("prefer");
+        let (log, _) = capture_logs();
+        write_plugin(
+            &dir,
+            "helix",
+            r#"
+            return {
+              feed = function(token) return { tokens = { token } } end,
+              flush = function() return {} end,
+            }
+            "#,
+        );
+        let config = config_for(&dir, &["helix"]);
+        let loaded = load_plugins(&config, log.clone()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "helix");
+        assert!(loaded[0].roles.transformer);
+        assert!(!loaded[0].roles.consumer);
+
+        let empty_dir = temp_dir("prefer-embedded");
+        let config = config_for(&empty_dir, &["helix"]);
+        let loaded = load_plugins(&config, log).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "helix");
+        assert_eq!(loaded[0].roles, PluginRoles::default());
+        assert!(embedded_source("helix").unwrap().contains("return"));
+        assert!(embedded_source("unknown").is_none());
+        assert!(resolve_source(&empty_dir, "missing").is_err());
+    }
+
+    #[test]
+    fn missing_plugin_logged_and_skipped() {
+        let dir = temp_dir("missing");
+        let (log, logs) = capture_logs();
+        let config = config_for(&dir, &["missing"]);
+        let loaded = load_plugins(&config, log).unwrap();
+        assert!(loaded.is_empty());
+        let logs = logs.lock().unwrap();
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("plugin missing failed:") && line.contains("not found")));
+    }
+
+    #[test]
+    fn validate_error_aborts_startup() {
+        let dir = temp_dir("validate");
+        let (log, _) = capture_logs();
+        write_plugin(
+            &dir,
+            "bad",
+            r#"
+            return {
+              validate = function(config) error("bad config") end,
+            }
+            "#,
+        );
+        let config = config_for(&dir, &["bad"]);
+        let err = match load_plugins(&config, log) {
+            Ok(_) => panic!("validate error should abort startup"),
+            Err(err) => err,
+        };
+        assert!(err.starts_with("plugin bad validate failed:"), "{err}");
+        assert!(err.contains("bad config"), "{err}");
+    }
+
+    #[test]
+    fn validate_receives_readonly_config() {
+        let dir = temp_dir("validate-ok");
+        let (log, _) = capture_logs();
+        write_plugin(
+            &dir,
+            "checker",
+            r#"
+            return {
+              validate = function(config)
+                assert(config.plugins[1] == "checker")
+                assert(config.wtype_bin == "wtype-ok")
+                local ok = pcall(function() config.wtype_bin = "nope" end)
+                assert(not ok)
+              end,
+              on_event = function(event) end,
+            }
+            "#,
+        );
+        let mut config = config_for(&dir, &["checker"]);
+        config["wtype_bin"] = json!("wtype-ok");
+        let loaded = load_plugins(&config, log).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].roles.consumer);
+        assert!(!loaded[0].roles.transformer);
+    }
+}

@@ -1,0 +1,645 @@
+use crate::plugin::host::{InstructionBudget, LogFn};
+use crate::plugin::loader::LoadedPlugin;
+use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use voice_bridge_core::formatting::Tag;
+use voice_bridge_core::stream::{Action, TransformResult, Transformer};
+use voice_bridge_core::tokens::Token;
+
+/// Validates one Lua action table using the neutral action vocabulary.
+pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
+    let op_value: Value = table.get("op").map_err(|e| e.to_string())?;
+    let Value::String(op_string) = op_value else {
+        return Err("action field 'op' must be a string".to_string());
+    };
+    let op = op_string.to_str().map_err(|e| e.to_string())?.to_string();
+    match op.as_str() {
+        "append" => Ok(Action::Append {
+            text: require_string(table, "text")?,
+        }),
+        "remove" => Ok(Action::Remove {
+            count: require_count(table, "count")?,
+        }),
+        "replace" => Ok(Action::Replace {
+            count: require_count(table, "count")?,
+            text: require_string(table, "text")?,
+        }),
+        "trigger" => Ok(Action::Trigger {
+            command: require_string(table, "command")?,
+            args: require_args(lua, table, "args")?,
+        }),
+        "command" => Ok(Action::Command {
+            name: require_string(table, "name")?,
+            args: require_args(lua, table, "args")?,
+        }),
+        other => Err(format!("unknown action op: {other}")),
+    }
+}
+
+/// Validates a Lua value as an action table.
+pub fn parse_action_value(lua: &Lua, value: Value) -> Result<Action, String> {
+    match value {
+        Value::Table(table) => parse_action_table(lua, &table),
+        _ => Err("action must be an object".to_string()),
+    }
+}
+
+/// Parses a returned Lua action list, logging and ignoring invalid entries.
+pub fn parse_actions(lua: &Lua, value: Value, log: &LogFn) -> Vec<Action> {
+    let mut actions = Vec::new();
+    match value {
+        Value::Nil => {}
+        Value::Table(table) => {
+            for item in table.sequence_values::<Value>() {
+                match item {
+                    Ok(item) => match parse_action_value(lua, item) {
+                        Ok(action) => actions.push(action),
+                        Err(err) => log(&format!("invalid plugin action: {err}")),
+                    },
+                    Err(err) => log(&format!("invalid plugin action: {err}")),
+                }
+            }
+        }
+        other => log(&format!(
+            "invalid plugin action: action list must be a table, got {}",
+            other.type_name()
+        )),
+    }
+    actions
+}
+
+fn require_string(table: &Table, key: &str) -> Result<String, String> {
+    match table.get::<Value>(key) {
+        Ok(Value::String(value)) => value
+            .to_str()
+            .map(|s| s.to_string())
+            .map_err(|e| e.to_string()),
+        _ => Err(format!("action field '{key}' must be a string")),
+    }
+}
+
+fn require_count(table: &Table, key: &str) -> Result<usize, String> {
+    match table.get::<Value>(key) {
+        Ok(Value::Integer(value)) if value >= 0 => {
+            usize::try_from(value).map_err(|_| format!("action field '{key}' is too large"))
+        }
+        Ok(Value::Number(value)) if value >= 0.0 && value.fract() == 0.0 => {
+            usize::try_from(value as u64).map_err(|_| format!("action field '{key}' is too large"))
+        }
+        _ => Err(format!("action field '{key}' must be a non-negative integer")),
+    }
+}
+
+fn require_args(lua: &Lua, table: &Table, key: &str) -> Result<JsonMap<String, JsonValue>, String> {
+    match table.get::<Value>(key) {
+        Ok(Value::Table(value)) => lua
+            .from_value::<JsonMap<String, JsonValue>>(Value::Table(value))
+            .map_err(|e| format!("action field '{key}' must be an object: {e}")),
+        _ => Err(format!("action field '{key}' must be an object")),
+    }
+}
+
+fn token_to_lua(lua: &Lua, token: &Token) -> mlua::Result<Value> {
+    let table = lua.create_table()?;
+    table.set("text", token.text.as_str())?;
+    table.set("segment", token.segment)?;
+    table.set("tag", token.tag.as_str())?;
+    table.set("t0_sample", token.t0_sample)?;
+    table.set("t1_sample", token.t1_sample)?;
+    Ok(Value::Table(table))
+}
+
+fn token_from_table(table: &Table) -> Result<Token, String> {
+    let text = token_string(table, "text")?;
+    let segment = match table.get::<Value>("segment").map_err(|e| e.to_string())? {
+        Value::Integer(value) if value >= 0 => value as u64,
+        Value::Number(value) if value >= 0.0 && value.fract() == 0.0 => value as u64,
+        _ => return Err("token field 'segment' must be a non-negative integer".to_string()),
+    };
+    let tag_name = token_string(table, "tag")?;
+    let tag = Tag::parse(&tag_name).ok_or_else(|| format!("unknown tag: {tag_name}"))?;
+    let t0_sample = optional_i64(table, "t0_sample")?;
+    let t1_sample = optional_i64(table, "t1_sample")?;
+    Ok(Token {
+        text,
+        segment,
+        tag,
+        t0_sample,
+        t1_sample,
+    })
+}
+
+fn token_string(table: &Table, key: &str) -> Result<String, String> {
+    match table.get::<Value>(key) {
+        Ok(Value::String(value)) => value
+            .to_str()
+            .map(|s| s.to_string())
+            .map_err(|e| e.to_string()),
+        _ => Err(format!("token field '{key}' must be a string")),
+    }
+}
+
+fn optional_i64(table: &Table, key: &str) -> Result<Option<i64>, String> {
+    match table.get::<Value>(key).map_err(|e| e.to_string())? {
+        Value::Nil => Ok(None),
+        Value::Integer(value) => Ok(Some(value)),
+        Value::Number(value) if value.fract() == 0.0 => Ok(Some(value as i64)),
+        _ => Err(format!("token field '{key}' must be an integer or nil")),
+    }
+}
+
+fn parse_result_value(lua: &Lua, value: Value, log: &LogFn) -> Result<TransformResult, String> {
+    let table = match value {
+        Value::Nil => return Ok(TransformResult::default()),
+        Value::Table(table) => table,
+        other => {
+            return Err(format!(
+                "plugin result must be a table, got {}",
+                other.type_name()
+            ))
+        }
+    };
+
+    let mut tokens = Vec::new();
+    match table.get::<Value>("tokens").map_err(|e| e.to_string())? {
+        Value::Nil => {}
+        Value::Table(list) => {
+            for item in list.sequence_values::<Value>() {
+                let item = item.map_err(|e| e.to_string())?;
+                match item {
+                    Value::Table(token_table) => tokens.push(token_from_table(&token_table)?),
+                    other => {
+                        return Err(format!(
+                            "token must be a table, got {}",
+                            other.type_name()
+                        ))
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "tokens must be a table, got {}",
+                other.type_name()
+            ))
+        }
+    }
+
+    let actions = match table.get::<Value>("actions").map_err(|e| e.to_string())? {
+        Value::Nil => Vec::new(),
+        Value::Table(_) => {
+            parse_actions(lua, table.get::<Value>("actions").map_err(|e| e.to_string())?, log)
+        }
+        other => {
+            return Err(format!(
+                "actions must be a table, got {}",
+                other.type_name()
+            ))
+        }
+    };
+
+    Ok(TransformResult { tokens, actions })
+}
+
+pub struct LuaTransformer {
+    name: String,
+    lua: Lua,
+    feed_fn: Option<Function>,
+    flush_fn: Option<Function>,
+    budget: InstructionBudget,
+    log: LogFn,
+    disabled: bool,
+}
+
+impl LuaTransformer {
+    pub fn new(
+        name: &str,
+        lua: &Lua,
+        table: &Table,
+        budget: InstructionBudget,
+        log: LogFn,
+    ) -> Result<Self, String> {
+        let feed_fn = table
+            .get::<Option<Function>>("feed")
+            .map_err(|e| e.to_string())?;
+        let flush_fn = table
+            .get::<Option<Function>>("flush")
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            name: name.to_string(),
+            lua: lua.clone(),
+            feed_fn,
+            flush_fn,
+            budget,
+            log,
+            disabled: false,
+        })
+    }
+
+    pub fn from_plugin(plugin: &LoadedPlugin) -> Result<Self, String> {
+        Self::new(
+            &plugin.name,
+            plugin.host.lua(),
+            &plugin.table,
+            plugin.host.budget(),
+            plugin.host.log_fn(),
+        )
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    fn disable(&mut self, err: &str) {
+        if !self.disabled {
+            self.disabled = true;
+            (self.log)(&format!("plugin {} disabled: {err}", self.name));
+        }
+    }
+
+    fn passthrough(token: Token) -> TransformResult {
+        TransformResult {
+            tokens: vec![token],
+            actions: Vec::new(),
+        }
+    }
+}
+
+impl Transformer for LuaTransformer {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn feed(&mut self, token: Token) -> Result<TransformResult, String> {
+        if self.disabled {
+            return Ok(Self::passthrough(token));
+        }
+        let Some(function) = self.feed_fn.clone() else {
+            return Ok(Self::passthrough(token));
+        };
+        let lua_token = match token_to_lua(&self.lua, &token) {
+            Ok(value) => value,
+            Err(err) => {
+                self.disable(&err.to_string());
+                return Ok(Self::passthrough(token));
+            }
+        };
+        self.budget.reset();
+        let value = match function.call::<Value>(lua_token) {
+            Ok(value) => value,
+            Err(err) => {
+                self.disable(&err.to_string());
+                return Ok(Self::passthrough(token));
+            }
+        };
+        match parse_result_value(&self.lua, value, &self.log) {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                self.disable(&err);
+                Ok(Self::passthrough(token))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<TransformResult, String> {
+        if self.disabled {
+            return Ok(TransformResult::default());
+        }
+        let Some(function) = self.flush_fn.clone() else {
+            return Ok(TransformResult::default());
+        };
+        self.budget.reset();
+        let value = match function.call::<Value>(()) {
+            Ok(value) => value,
+            Err(err) => {
+                self.disable(&err.to_string());
+                return Ok(TransformResult::default());
+            }
+        };
+        match parse_result_value(&self.lua, value, &self.log) {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                self.disable(&err);
+                Ok(TransformResult::default())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::loader::{load_plugin, LoadedPlugin};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use voice_bridge_core::pipeline::TextPipeline;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "voice-bridge-transform-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config_for(dir: &Path) -> JsonValue {
+        json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": [],
+        })
+    }
+
+    fn capture_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let captured = logs.clone();
+        let log: LogFn = Arc::new(move |line: &str| {
+            captured.lock().unwrap().push(line.to_string());
+        });
+        (log, logs)
+    }
+
+    fn plugin_from_source(dir: &Path, name: &str, body: &str, log: LogFn) -> LoadedPlugin {
+        std::fs::write(dir.join(format!("{name}.lua")), body).unwrap();
+        load_plugin(&config_for(dir), name, log).unwrap()
+    }
+
+    fn tok(text: &str) -> Token {
+        Token {
+            text: text.to_string(),
+            segment: 0,
+            tag: Tag::Prose,
+            t0_sample: Some(10),
+            t1_sample: Some(20),
+        }
+    }
+
+    #[test]
+    fn transformer_feed_rewrites_tokens() {
+        let dir = temp_dir("feed");
+        let (log, _) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "upper",
+            r#"
+            return {
+              feed = function(token)
+                return {
+                  tokens = {
+                    {
+                      text = string.upper(token.text),
+                      segment = token.segment,
+                      tag = token.tag,
+                      t0_sample = token.t0_sample,
+                      t1_sample = token.t1_sample,
+                    },
+                  },
+                }
+              end,
+              flush = function() return {} end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let result = transformer.feed(tok("hi")).unwrap();
+        assert_eq!(result.tokens.len(), 1);
+        assert_eq!(result.tokens[0].text, "HI");
+        assert_eq!(result.tokens[0].segment, 0);
+        assert_eq!(result.tokens[0].tag, Tag::Prose);
+        assert_eq!(result.tokens[0].t0_sample, Some(10));
+        assert_eq!(result.tokens[0].t1_sample, Some(20));
+    }
+
+    #[test]
+    fn transformer_flush_releases_held_token() {
+        let dir = temp_dir("flush");
+        let (log, _) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "hold",
+            r#"
+            local held = nil
+            return {
+              feed = function(token)
+                if held == nil then
+                  held = token
+                  return {}
+                end
+                local out = { held, token }
+                held = nil
+                return { tokens = out }
+              end,
+              flush = function()
+                if held == nil then return {} end
+                local out = { held }
+                held = nil
+                return { tokens = out }
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let first = transformer.feed(tok("a")).unwrap();
+        assert!(first.tokens.is_empty());
+        let flushed = transformer.flush().unwrap();
+        assert_eq!(flushed.tokens.len(), 1);
+        assert_eq!(flushed.tokens[0].text, "a");
+        let second = transformer.feed(tok("b")).unwrap();
+        assert!(second.tokens.is_empty());
+        let flushed = transformer.flush().unwrap();
+        assert_eq!(flushed.tokens[0].text, "b");
+    }
+
+    #[test]
+    fn invalid_action_tables_logged_and_ignored() {
+        let dir = temp_dir("actions");
+        let (log, logs) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "actions",
+            r#"
+            return {
+              feed = function(token)
+                return {
+                  tokens = { token },
+                  actions = {
+                    { op = "append", text = "x" },
+                    { op = "remove", count = 2 },
+                    { op = "replace", count = 1, text = "y" },
+                    { op = "trigger", command = "marker", args = {} },
+                    { op = "command", name = "jumplist", args = {} },
+                    "not a table",
+                    { op = "append" },
+                    { op = "remove", count = -1 },
+                    { op = "replace", count = "nope", text = "y" },
+                    { op = "trigger", command = "marker", args = "nope" },
+                    { op = "command", name = 7, args = {} },
+                    { op = "bogus" },
+                  },
+                }
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let result = transformer.feed(tok("a")).unwrap();
+        assert_eq!(result.tokens.len(), 1);
+        let empty_args = JsonMap::new();
+        assert_eq!(
+            result.actions,
+            vec![
+                Action::Append { text: "x".to_string() },
+                Action::Remove { count: 2 },
+                Action::Replace {
+                    count: 1,
+                    text: "y".to_string(),
+                },
+                Action::Trigger {
+                    command: "marker".to_string(),
+                    args: empty_args.clone(),
+                },
+                Action::Command {
+                    name: "jumplist".to_string(),
+                    args: empty_args,
+                },
+            ]
+        );
+        let logs = logs.lock().unwrap();
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.starts_with("invalid plugin action: "))
+                .count(),
+            7,
+            "logs: {logs:?}"
+        );
+        assert!(!transformer.is_disabled());
+    }
+
+    #[test]
+    fn callback_error_disables_plugin_only() {
+        let dir = temp_dir("disabled");
+        let (log, logs) = capture_logs();
+        let bad = plugin_from_source(
+            &dir,
+            "bad",
+            r#"
+            return {
+              feed = function(token) error("boom") end,
+              flush = function() error("boom flush") end,
+            }
+            "#,
+            log.clone(),
+        );
+        let upper = plugin_from_source(
+            &dir,
+            "upper",
+            r#"
+            return {
+              feed = function(token)
+                return { tokens = { {
+                  text = string.upper(token.text),
+                  segment = token.segment,
+                  tag = token.tag,
+                  t0_sample = token.t0_sample,
+                  t1_sample = token.t1_sample,
+                } } }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let bad_t = LuaTransformer::from_plugin(&bad).unwrap();
+        let upper_t = LuaTransformer::from_plugin(&upper).unwrap();
+        let mut pipeline = TextPipeline::new(
+            vec![Box::new(bad_t), Box::new(upper_t)],
+            log.clone(),
+        );
+        let (tokens, _) = pipeline.feed(tok("a"));
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].text, "A");
+        {
+            let logs = logs.lock().unwrap();
+            assert!(logs
+                .iter()
+                .any(|line| line.starts_with("plugin bad disabled:") && line.contains("boom")));
+            assert!(!logs.iter().any(|line| line.contains("plugin upper disabled")));
+        }
+        // The failed plugin is bypassed on subsequent calls as well.
+        let (tokens, _) = pipeline.feed(tok("b"));
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].text, "B");
+        let disabled_logs = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("plugin bad disabled:"))
+            .count();
+        assert_eq!(disabled_logs, 1);
+    }
+
+    #[test]
+    fn instruction_budget_stops_infinite_loop() {
+        let dir = temp_dir("budget");
+        let (log, logs) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "looper",
+            r#"
+            return {
+              feed = function(token)
+                local x = 0
+                while true do x = x + 1 end
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let started = std::time::Instant::now();
+        let result = transformer.feed(tok("a")).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(result.tokens.len(), 1);
+        assert_eq!(result.tokens[0].text, "a");
+        assert!(transformer.is_disabled());
+        let logs = logs.lock().unwrap();
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("plugin looper disabled:") && line.contains("budget")), "logs: {logs:?}");
+    }
+
+    #[test]
+    fn host_run_and_instruction_budget_are_available_to_plugins() {
+        // Guard that the host functions are reachable through the module in a
+        // loaded plugin (and that load/validate also use the budget path).
+        let dir = temp_dir("host-in-plugin");
+        let (log, _) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "runner",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              feed = function(token)
+                local r = vb.run({"/bin/sh", "-c", "printf yes"})
+                token.text = r.stdout
+                return { tokens = { token } }
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let result = transformer.feed(tok("a")).unwrap();
+        assert_eq!(result.tokens[0].text, "yes");
+    }
+}
