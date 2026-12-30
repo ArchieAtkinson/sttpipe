@@ -1,9 +1,22 @@
 from __future__ import annotations
 
+import array
+import wave
 from pathlib import Path
 from typing import Any, Protocol
 
 _MODEL_FILES = ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")
+
+
+def _read_wave(path: Path) -> tuple[list[float], int]:
+    with wave.open(str(path), "rb") as w:
+        if w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise ValueError(f"expected 16-bit mono WAV: {path}")
+        sample_rate = w.getframerate()
+        frames = w.readframes(w.getnframes())
+    pcm = array.array("h")
+    pcm.frombytes(frames)
+    return [sample / 32768.0 for sample in pcm], sample_rate
 
 
 class Transcriber(Protocol):
@@ -38,9 +51,7 @@ class SherpaTranscriber:
 
     def transcribe(self, wav_path: Path) -> str:
         recognizer = self._load()
-        import sherpa_onnx
-
-        samples, sample_rate = sherpa_onnx.read_wave(str(wav_path))
+        samples, sample_rate = _read_wave(Path(wav_path))
         stream = recognizer.create_stream()
         stream.accept_waveform(sample_rate, samples)
         recognizer.decode_stream(stream)

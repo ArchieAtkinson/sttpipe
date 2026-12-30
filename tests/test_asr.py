@@ -1,5 +1,7 @@
+import array
 import sys
 import types
+import wave
 
 import pytest
 from voice_bridge.asr import SherpaTranscriber
@@ -30,8 +32,15 @@ def _fake_sherpa_onnx(captured):
 
     fake = types.ModuleType("sherpa_onnx")
     fake.OfflineRecognizer = types.SimpleNamespace(from_transducer=staticmethod(from_transducer))
-    fake.read_wave = lambda path: ([0.0], 16000)
     return fake
+
+
+def _write_wav(path, samples, sample_rate=16000):
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(sample_rate)
+        out.writeframes(array.array("h", samples).tobytes())
 
 
 def test_transcribe_uses_nemo_transducer_recognizer(tmp_path, monkeypatch):
@@ -39,10 +48,12 @@ def test_transcribe_uses_nemo_transducer_recognizer(tmp_path, monkeypatch):
     model_dir.mkdir()
     for name in MODEL_FILES:
         (model_dir / name).write_bytes(b"")
+    wav_path = tmp_path / "x.wav"
+    _write_wav(wav_path, [0, 16384, -16384])
     captured = {}
     monkeypatch.setitem(sys.modules, "sherpa_onnx", _fake_sherpa_onnx(captured))
 
-    text = SherpaTranscriber(model_dir).transcribe(tmp_path / "x.wav")
+    text = SherpaTranscriber(model_dir).transcribe(wav_path)
 
     assert text == "hello world"
     assert captured["model_type"] == "nemo_transducer"
