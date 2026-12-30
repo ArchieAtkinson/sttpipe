@@ -116,7 +116,7 @@ impl Drop for Harness {
 }
 
 fn event(name: &str, data: JsonMap<String, JsonValue>) -> Event {
-    Event::lifecycle(name, 16, "recording", Tag::Prose, data, json!({}))
+    Event::lifecycle(name, 16, "recording", Tag::prose(), data, json!({}))
 }
 
 fn wait_until(timeout: Duration, cond: impl Fn() -> bool) -> bool {

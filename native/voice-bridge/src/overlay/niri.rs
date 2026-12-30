@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-const TAGS: &[&str] = &["prose", "comment", "thought"];
+
 
 fn strip_comments(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
@@ -425,9 +425,16 @@ fn label(arguments: &[String]) -> Option<String> {
     let command = args.first()?.as_str();
     match command {
         "session-toggle" => Some("talk".to_string()),
-        "tag" if args.len() >= 2 && TAGS.contains(&args[1].as_str()) => Some(args[1].clone()),
+        "tag" if args.len() >= 2 && !args[1].is_empty() => Some(args[1].clone()),
         "end-paragraph" => Some("paragraph".to_string()),
         "marker" => Some("marker".to_string()),
+        "command" if args.len() >= 2 && !args[1].is_empty() => {
+            if args[1] == "marker" {
+                Some("marker".to_string())
+            } else {
+                Some(args[1].clone())
+            }
+        }
         _ => None,
     }
 }
@@ -660,7 +667,26 @@ binds {
             Mod+Alt+S { spawn-sh "true"; }
         }
         "#;
-        assert!(parse_niri_binds(text).is_empty());
+        assert_eq!(parse_niri_binds(text), pairs(&[("Mod+Alt+E", "bogus")]));
+    }
+
+    #[test]
+    fn niri_labels_command_binds() {
+        let text = r#"
+        binds {
+            Mod+Alt+M { spawn "voice-bridge" "command" "marker"; }
+            Mod+Alt+N { spawn "voice-bridge" "command" "note" "k=v"; }
+            Mod+Alt+T { spawn "voice-bridge" "tag" "custom"; }
+        }
+        "#;
+        assert_eq!(
+            parse_niri_binds(text),
+            pairs(&[
+                ("Mod+Alt+M", "marker"),
+                ("Mod+Alt+N", "note"),
+                ("Mod+Alt+T", "custom"),
+            ])
+        );
     }
 
     #[test]

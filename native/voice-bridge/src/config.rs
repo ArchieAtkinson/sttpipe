@@ -12,6 +12,7 @@ pub const HOOK_EVENTS: &[&str] = &[
     "segment_final",
     "tag",
     "marker",
+    "command",
     "end_paragraph",
     "session_toggle",
 ];
@@ -25,7 +26,7 @@ pub const DEFAULT_OVERLAY_BINDS: &[(&str, &str)] = &[
     ("Mod+Alt+Return", "paragraph"),
     ("Mod+Alt+M", "marker"),
 ];
-pub const DEFAULT_PLUGINS: &[&str] = &["helix", "hooks", "cues"];
+pub const DEFAULT_PLUGINS: &[&str] = &["markdown", "helix", "hooks", "cues"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayBind {
@@ -533,7 +534,6 @@ impl Config {
             stt_backend: self.stt_backend.clone(),
             stt_perf_log: self.stt_perf_log,
             live_typing: self.live_typing,
-            markers_path: self.markers_path.clone(),
         }
     }
 }
@@ -783,6 +783,7 @@ mod tests {
         assert_eq!(
             config.plugins,
             vec![
+                "markdown".to_string(),
                 "helix".to_string(),
                 "hooks".to_string(),
                 "cues".to_string()
@@ -792,7 +793,7 @@ mod tests {
         assert!(config.hooks.is_empty());
         let view = config.config_view(&env);
         assert_eq!(view["state_dir"], json!(root.join("state").join("voice-bridge").to_string_lossy()));
-        assert_eq!(view["plugins"], json!(["helix", "hooks", "cues"]));
+        assert_eq!(view["plugins"], json!(["markdown", "helix", "hooks", "cues"]));
     }
 
     #[test]
@@ -920,7 +921,7 @@ mod tests {
         assert!(view.get("editor").is_none());
         assert_eq!(view["capture_target"], json!("mic"));
         assert_eq!(view["overlay_binds"][0]["keys"], json!("Ctrl+O"));
-        assert_eq!(view["plugins"], json!(["helix", "hooks", "cues"]));
+        assert_eq!(view["plugins"], json!(["markdown", "helix", "hooks", "cues"]));
         assert_eq!(view["player_cmd"], json!(["pw-play"]));
         assert_eq!(view["stt_stream_mode"], json!("cache_aware"));
         assert_eq!(view["live_typing"], json!(true));

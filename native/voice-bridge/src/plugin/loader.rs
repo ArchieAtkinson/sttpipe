@@ -6,6 +6,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PluginRoles {
     pub transformer: bool,
+    pub formatter: bool,
     pub consumer: bool,
 }
 
@@ -37,6 +38,7 @@ impl std::error::Error for LoadError {}
 /// Returns the bundled Lua source for a known plugin name.
 pub fn embedded_source(name: &str) -> Option<&'static str> {
     match name {
+        "markdown" => Some(include_str!("../../../../plugins/markdown.lua")),
         "helix" => Some(include_str!("../../../../plugins/helix.lua")),
         "hooks" => Some(include_str!("../../../../plugins/hooks.lua")),
         "cues" => Some(include_str!("../../../../plugins/cues.lua")),
@@ -62,12 +64,14 @@ fn table_has_function(table: &Table, name: &str) -> mlua::Result<bool> {
 fn detect_roles(table: &Table) -> mlua::Result<PluginRoles> {
     let has_feed = table_has_function(table, "feed")?;
     let has_flush = table_has_function(table, "flush")?;
+    let has_formatter = table_has_function(table, "format")?;
     let has_consumer = table_has_function(table, "on_ops")?
         || table_has_function(table, "on_event")?
         || table_has_function(table, "on_command")?
         || table_has_function(table, "on_job")?;
     Ok(PluginRoles {
         transformer: has_feed || has_flush,
+        formatter: has_formatter,
         consumer: has_consumer,
     })
 }
@@ -193,43 +197,64 @@ pub fn load_plugins(config: &JsonValue, log: LogFn) -> Result<Vec<LoadedPlugin>,
                 }
             }
         }
-        if first.roles.transformer && first.roles.consumer {
-            // A dual-role plugin gets one independent Lua VM per role so the
-            // daemon thread and the consumer worker never share a Lua state.
-            let second = match evaluate_plugin(config, &name, log.clone()) {
-                Ok(plugin) => plugin,
-                Err(LoadError::Plugin(err)) => {
-                    log(&format!("plugin {name} failed: {err}"));
-                    continue;
-                }
-                Err(LoadError::Validate(err)) => {
-                    return Err(format!("plugin {name} validate failed: {err}"));
-                }
-            };
-            loaded.push(LoadedPlugin {
-                name: name.clone(),
-                table: first.table,
-                roles: PluginRoles {
-                    transformer: true,
-                    consumer: false,
-                },
-                host: first.host,
-            });
-            loaded.push(LoadedPlugin {
-                name,
-                table: second.table,
-                roles: PluginRoles {
-                    transformer: false,
-                    consumer: true,
-                },
-                host: second.host,
-            });
-        } else {
+        let active_roles = [
+            PluginRoles {
+                transformer: true,
+                formatter: false,
+                consumer: false,
+            },
+            PluginRoles {
+                transformer: false,
+                formatter: true,
+                consumer: false,
+            },
+            PluginRoles {
+                transformer: false,
+                formatter: false,
+                consumer: true,
+            },
+        ];
+        let selected: Vec<PluginRoles> = active_roles
+            .iter()
+            .copied()
+            .filter(|role| {
+                (role.transformer && first.roles.transformer)
+                    || (role.formatter && first.roles.formatter)
+                    || (role.consumer && first.roles.consumer)
+            })
+            .collect();
+        if selected.len() <= 1 {
             loaded.push(LoadedPlugin {
                 name,
                 table: first.table,
                 roles: first.roles,
                 host: first.host,
+            });
+            continue;
+        }
+        // A multi-role plugin gets one independent Lua VM per role so the
+        // daemon thread and consumer worker never share a Lua state.
+        let mut first = Some(first);
+        for (index, roles) in selected.into_iter().enumerate() {
+            let evaluated = if index == 0 {
+                first.take().unwrap()
+            } else {
+                match evaluate_plugin(config, &name, log.clone()) {
+                    Ok(plugin) => plugin,
+                    Err(LoadError::Plugin(err)) => {
+                        log(&format!("plugin {name} failed: {err}"));
+                        continue;
+                    }
+                    Err(LoadError::Validate(err)) => {
+                        return Err(format!("plugin {name} validate failed: {err}"));
+                    }
+                }
+            };
+            loaded.push(LoadedPlugin {
+                name: name.clone(),
+                table: evaluated.table,
+                roles,
+                host: evaluated.host,
             });
         }
     }
@@ -306,6 +331,7 @@ mod tests {
         assert_eq!(loaded[0].name, "helix");
         assert_eq!(loaded[0].roles, PluginRoles {
             transformer: false,
+            formatter: false,
             consumer: true,
         });
         assert!(embedded_source("helix").unwrap().contains("return"));

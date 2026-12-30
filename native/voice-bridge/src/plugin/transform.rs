@@ -32,6 +32,39 @@ pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
             name: require_string(table, "name")?,
             args: require_args(lua, table, "args")?,
         }),
+        "boundary" => {
+            let paragraph_end = match table.get::<Value>("paragraph_end").map_err(|e| e.to_string())? {
+                Value::Nil => false,
+                Value::Boolean(value) => value,
+                _ => return Err("action field 'paragraph_end' must be a boolean".to_string()),
+            };
+            let next_tag = match table.get::<Value>("next_tag").map_err(|e| e.to_string())? {
+                Value::Nil => None,
+                Value::String(value) => Some(
+                    value
+                        .to_str()
+                        .map_err(|e| e.to_string())?
+                        .to_string(),
+                ),
+                _ => return Err("action field 'next_tag' must be a string".to_string()),
+            };
+            let mut after = Vec::new();
+            match table.get::<Value>("after").map_err(|e| e.to_string())? {
+                Value::Nil => {}
+                Value::Table(list) => {
+                    for item in list.sequence_values::<Value>() {
+                        let item = item.map_err(|e| e.to_string())?;
+                        after.push(parse_action_value(lua, item)?);
+                    }
+                }
+                _ => return Err("action field 'after' must be a table".to_string()),
+            }
+            Ok(Action::Boundary {
+                paragraph_end,
+                next_tag,
+                after,
+            })
+        }
         other => Err(format!("unknown action op: {other}")),
     }
 }
@@ -117,7 +150,10 @@ fn token_from_table(table: &Table) -> Result<Token, String> {
         _ => return Err("token field 'segment' must be a non-negative integer".to_string()),
     };
     let tag_name = token_string(table, "tag")?;
-    let tag = Tag::parse(&tag_name).ok_or_else(|| format!("unknown tag: {tag_name}"))?;
+    if tag_name.is_empty() {
+        return Err("token field 'tag' must not be empty".to_string());
+    }
+    let tag = Tag::new(tag_name);
     let t0_sample = optional_i64(table, "t0_sample")?;
     let t1_sample = optional_i64(table, "t1_sample")?;
     Ok(Token {
@@ -365,7 +401,7 @@ mod tests {
         Token {
             text: text.to_string(),
             segment: 0,
-            tag: Tag::Prose,
+            tag: Tag::prose(),
             t0_sample: Some(10),
             t1_sample: Some(20),
         }
@@ -403,7 +439,7 @@ mod tests {
         assert_eq!(result.tokens.len(), 1);
         assert_eq!(result.tokens[0].text, "HI");
         assert_eq!(result.tokens[0].segment, 0);
-        assert_eq!(result.tokens[0].tag, Tag::Prose);
+        assert_eq!(result.tokens[0].tag, Tag::prose());
         assert_eq!(result.tokens[0].t0_sample, Some(10));
         assert_eq!(result.tokens[0].t1_sample, Some(20));
     }

@@ -232,12 +232,12 @@ def test_typed_chunks_append_mid_line_in_insert_mode(tmp_path):
 
 
 def test_marker_in_insert_mode(tmp_path):
-    steps = [{"op": "marker", "number": 1}]
+    steps = [{"op": "command", "name": "type_marker", "args": {"number": 1}}]
     assert run_helix(tmp_path, "Hello\n", pre="A", ops=steps, post="Z") == "Hello[M1] Z\n"
 
 
 def test_marker_mid_line_in_insert_mode(tmp_path):
-    steps = [{"op": "marker", "number": 1}]
+    steps = [{"op": "command", "name": "type_marker", "args": {"number": 1}}]
     assert run_helix(tmp_path, "HelloWorld\n", pre="lli", ops=steps, post="Z") == "He[M1] ZlloWorld\n"
 
 
@@ -251,7 +251,7 @@ def test_streamed_chunks_and_marker_keep_order(tmp_path):
         {"op": "append", "segment": 0, "text": "Hello"},
         {"op": "append", "segment": 0, "text": " world."},
         {"op": "append", "segment": 0, "text": " "},
-        {"op": "marker", "number": 1},
+        {"op": "command", "name": "type_marker", "args": {"number": 1}},
         {"op": "append", "segment": 0, "text": "Next"},
     ]
     assert run_helix(tmp_path, "Z\n", pre="i", ops=steps) == "Hello world. [M1] NextZ\n"

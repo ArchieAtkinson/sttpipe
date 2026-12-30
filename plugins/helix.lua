@@ -40,7 +40,8 @@ local function add_text_steps(steps, text)
 end
 
 local function add_marker_steps(steps, number)
-  table.insert(steps, text_step("[M" .. tostring(number) .. "] "))
+  local value = math.floor(tonumber(number) or 0)
+  table.insert(steps, text_step("[M" .. tostring(value) .. "] "))
   table.insert(steps, key_step("Escape"))
   table.insert(steps, key_step("s", { "ctrl" }))
   table.insert(steps, text_step("i"))
@@ -135,9 +136,18 @@ local function flush_text(steps, pending)
   end
 end
 
-local function handle_command_steps(steps, name)
+local function handle_command_steps(steps, name, args)
   if name == "jumplist" then
     add_jumplist_steps(steps)
+    return true
+  end
+  if name == "type_marker" then
+    add_marker_steps(steps, args and args.number)
+    return true
+  end
+  if name == "marker" then
+    -- The markdown plugin owns the marker command; helix only types it when
+    -- asked through type_marker.
     return true
   end
   vb.log("unsupported plugin command: " .. tostring(name))
@@ -172,12 +182,9 @@ local function on_ops(ops)
       if text ~= "" then
         add_text_steps(steps, text)
       end
-    elseif kind == "marker" then
-      flush_text(steps, pending)
-      add_marker_steps(steps, op.number)
     elseif kind == "command" then
       flush_text(steps, pending)
-      handle_command_steps(steps, op.name)
+      handle_command_steps(steps, op.name, op.args)
     else
       vb.log("unsupported output op: " .. tostring(kind))
     end
@@ -187,10 +194,10 @@ local function on_ops(ops)
 end
 
 local function on_command(name, args)
-  if name == "jumplist" then
+  if name == "jumplist" or name == "type_marker" or name == "marker" then
     if not failed then
       local steps = {}
-      add_jumplist_steps(steps)
+      handle_command_steps(steps, name, args)
       execute(steps)
     end
     return true

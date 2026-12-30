@@ -16,9 +16,6 @@ pub enum OutputOp {
         count: usize,
         text: String,
     },
-    Marker {
-        number: u32,
-    },
     Command {
         name: String,
         args: Value,
@@ -28,7 +25,6 @@ pub enum OutputOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
     Tag(String),
-    Marker,
     EndParagraph,
     SessionToggle,
 }
@@ -109,6 +105,11 @@ pub enum Action {
         name: String,
         args: Map<String, Value>,
     },
+    Boundary {
+        paragraph_end: bool,
+        next_tag: Option<String>,
+        after: Vec<Action>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -161,10 +162,6 @@ mod tests {
             json!({"op": "replace", "segment": 0, "count": 1, "text": "x"})
         );
         assert_eq!(
-            serde_json::to_value(OutputOp::Marker { number: 1 }).unwrap(),
-            json!({"op": "marker", "number": 1})
-        );
-        assert_eq!(
             serde_json::to_value(OutputOp::Command {
                 name: "jumplist".to_string(),
                 args: json!({}),
@@ -214,14 +211,14 @@ mod tests {
             "session_toggle",
             16,
             "recording",
-            crate::formatting::Tag::Prose,
+            crate::formatting::Tag::prose(),
             data.clone(),
             timeline.clone(),
         );
         assert_eq!(event.name, "session_toggle");
         assert_eq!(event.at_sample, 16);
         assert_eq!(event.state, "recording");
-        assert_eq!(event.tag, crate::formatting::Tag::Prose);
+        assert_eq!(event.tag, crate::formatting::Tag::prose());
         assert_eq!(event.data, data);
         assert_eq!(event.timeline, timeline);
 
@@ -229,7 +226,7 @@ mod tests {
             "session_start",
             0,
             "recording",
-            crate::formatting::Tag::Prose,
+            crate::formatting::Tag::prose(),
             data,
             timeline,
         );

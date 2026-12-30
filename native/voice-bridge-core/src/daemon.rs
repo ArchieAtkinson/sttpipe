@@ -1,8 +1,7 @@
 use crate::capture::{
     frame_level, frame_samples, AudioFrame, Capture, BYTES_PER_SAMPLE, SAMPLE_RATE,
 };
-use crate::formatting::Tag;
-use crate::markers::MarkerStore;
+use crate::formatting::{Formatter, Tag};
 use crate::output::SegmentOutput;
 use crate::pipeline::TextPipeline;
 use crate::stt::{SttCallbacks, SttProcess};
@@ -61,7 +60,6 @@ pub struct CoreConfig {
     pub stt_backend: String,
     pub stt_perf_log: bool,
     pub live_typing: bool,
-    pub markers_path: PathBuf,
 }
 
 pub trait SttBackend: Send {
@@ -113,15 +111,15 @@ impl SttBackend for ClosedStt {
 #[derive(Clone)]
 struct Boundary {
     at_sample: i64,
-    next_tag: Option<crate::formatting::Tag>,
+    next_tag: Option<Tag>,
     paragraph_end: bool,
-    marker: Option<u32>,
+    after: Vec<Action>,
 }
 
 struct Segment {
     id: u64,
-    tag: crate::formatting::Tag,
-    output: crate::output::SegmentOutput,
+    tag: Tag,
+    output: SegmentOutput,
     token_builder: crate::tokens::TokenBuilder,
     raw_fed: String,
     ending: bool,
@@ -137,15 +135,14 @@ struct Inner {
     stt: Box<dyn SttBackend>,
     stt_factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send>,
     pipeline: TextPipeline,
+    formatter: Arc<dyn Formatter>,
     sink: Arc<dyn CoreSink>,
-    markers: MarkerStore,
-    now: Arc<dyn Fn() -> String + Send + Sync>,
     log: LogFn,
     self_ref: Weak<Daemon>,
     closed: bool,
     timeline: Timeline,
     state: String,
-    tag: crate::formatting::Tag,
+    tag: Tag,
     stt_started: bool,
     stt_error: Option<String>,
     segment: Option<Segment>,
@@ -168,9 +165,8 @@ impl Daemon {
         stt: SttProcess,
         stt_factory: Box<dyn Fn() -> SttProcess + Send>,
         transformers: TextPipeline,
+        formatter: Arc<dyn Formatter>,
         sink: Arc<dyn CoreSink>,
-        markers: MarkerStore,
-        now: Arc<dyn Fn() -> String + Send + Sync>,
         log: LogFn,
     ) -> Arc<Self> {
         let factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send> =
@@ -181,9 +177,8 @@ impl Daemon {
             Box::new(stt),
             factory,
             transformers,
+            formatter,
             sink,
-            markers,
-            now,
             log,
         )
     }
@@ -195,21 +190,19 @@ impl Daemon {
         stt: Box<dyn SttBackend>,
         stt_factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send>,
         pipeline: TextPipeline,
+        formatter: Arc<dyn Formatter>,
         sink: Arc<dyn CoreSink>,
-        markers: MarkerStore,
-        now: Arc<dyn Fn() -> String + Send + Sync>,
         log: LogFn,
     ) -> Arc<Self> {
-        let tag = crate::formatting::Tag::Prose;
+        let tag = Tag::prose();
         let inner = Inner {
             config,
             capture,
             stt,
             stt_factory,
             pipeline,
+            formatter,
             sink,
-            markers,
-            now,
             log,
             self_ref: Weak::new(),
             closed: false,
@@ -290,12 +283,22 @@ impl Daemon {
         }
     }
 
-    pub fn marker(&self) -> Value {
+    pub fn command(&self, name: &str, args: Map<String, Value>) -> Value {
         let mut inner = self.lock();
-        match inner.marker_inner() {
-            Ok(reply) => reply,
-            Err((message, source)) => inner.fail(&message, source),
+        if inner.closed {
+            return inner.reply(false, Some("daemon is closed"), Map::new());
         }
+        let at = inner.captured_samples;
+        let data = value_map(vec![
+            ("name", json!(name)),
+            ("args", Value::Object(args.clone())),
+        ]);
+        inner.emit_event("command", at, data);
+        inner.sink.output(OutputOp::Command {
+            name: name.to_string(),
+            args: Value::Object(args),
+        });
+        inner.reply(true, None, Map::new())
     }
 
     pub fn apply_actions(&self, actions: Vec<Action>) {
@@ -337,7 +340,14 @@ impl Inner {
     fn emit_event(&mut self, name: &str, at_sample: i64, data: Map<String, Value>) {
         self.timeline.event(name, at_sample, data.clone());
         let timeline = self.timeline.payload();
-        let event = Event::lifecycle(name, at_sample, self.state.clone(), self.tag, data, timeline);
+        let event = Event::lifecycle(
+            name,
+            at_sample,
+            self.state.clone(),
+            self.tag.clone(),
+            data,
+            timeline,
+        );
         self.sink.event(event);
     }
 
@@ -434,6 +444,31 @@ impl Inner {
                     args: Value::Object(args),
                 });
             }
+            Action::Boundary {
+                paragraph_end,
+                next_tag,
+                after,
+            } => {
+                if self.state != RECORDING || self.stopping || self.segment.is_none() {
+                    (self.log)("plugin boundary action ignored: not recording");
+                    return Ok(());
+                }
+                let at = self.captured_samples;
+                let tag = match next_tag {
+                    Some(name) if !name.is_empty() => Tag::new(name),
+                    Some(_) => {
+                        (self.log)("plugin boundary action ignored: empty tag");
+                        return Ok(());
+                    }
+                    None => self.tag.clone(),
+                };
+                self.add_boundary(Boundary {
+                    at_sample: at,
+                    next_tag: Some(tag),
+                    paragraph_end,
+                    after,
+                });
+            }
         }
         Ok(())
     }
@@ -493,17 +528,11 @@ impl Inner {
                     Some(Value::Null) | None => String::new(),
                     Some(other) => other.to_string(),
                 };
-                let Some(tag) = Tag::parse(&name) else {
-                    (self.log)(&format!(
-                        "plugin trigger tag ignored: unknown tag: {:?}",
-                        name
-                    ));
+                if name.is_empty() {
+                    (self.log)("plugin trigger tag ignored: empty tag");
                     return Ok(());
-                };
-                self.tag_inner(tag.as_str())?;
-            }
-            "marker" => {
-                self.marker_inner()?;
+                }
+                self.tag_inner(&name)?;
             }
             "end-paragraph" => {
                 self.end_paragraph_inner()?;
@@ -533,11 +562,12 @@ impl Inner {
             self.segment_sent_until = 0;
             let id = self.next_segment_id;
             self.next_segment_id += 1;
-            let tag = self.tag;
+            let tag = self.tag.clone();
+            let formatter = self.formatter.clone();
             self.segment = Some(Segment {
                 id,
-                tag,
-                output: SegmentOutput::new(tag),
+                tag: tag.clone(),
+                output: SegmentOutput::new(tag.clone(), formatter),
                 token_builder: TokenBuilder::new(id, tag, 0),
                 raw_fed: String::new(),
                 ending: false,
@@ -565,7 +595,7 @@ impl Inner {
                 at_sample: at,
                 next_tag: None,
                 paragraph_end: true,
-                marker: None,
+                after: Vec::new(),
             });
             self.stop_capture();
             (self.log)("session stop requested");
@@ -579,23 +609,21 @@ impl Inner {
         }
         let at = self.captured_samples;
         self.emit_event("end_paragraph", at, Map::new());
-        self.tag = Tag::Prose;
+        self.tag = Tag::prose();
         self.add_boundary(Boundary {
             at_sample: at,
-            next_tag: Some(Tag::Prose),
+            next_tag: Some(Tag::prose()),
             paragraph_end: true,
-            marker: None,
+            after: Vec::new(),
         });
         Ok(self.reply(true, None, Map::new()))
     }
 
     fn tag_inner(&mut self, name: &str) -> Result<Value, (String, ErrorSource)> {
-        let Some(new_tag) = Tag::parse(name) else {
-            return Err((
-                format!("unknown tag: {:?}", name),
-                ErrorSource::Plugin,
-            ));
-        };
+        if name.is_empty() {
+            return Err(("tag must not be empty".to_string(), ErrorSource::Plugin));
+        }
+        let new_tag = Tag::new(name);
         if self.state != RECORDING {
             if new_tag != self.tag {
                 self.tag = new_tag;
@@ -607,7 +635,7 @@ impl Inner {
         if self.stopping || new_tag == self.tag {
             return Ok(self.reply(true, None, Map::new()));
         }
-        self.tag = new_tag;
+        self.tag = new_tag.clone();
         let at = self.captured_samples;
         let data = value_map(vec![("name", json!(name))]);
         self.emit_event("tag", at, data);
@@ -615,41 +643,9 @@ impl Inner {
             at_sample: at,
             next_tag: Some(new_tag),
             paragraph_end: false,
-            marker: None,
+            after: Vec::new(),
         });
         Ok(self.reply(true, None, Map::new()))
-    }
-
-    fn marker_inner(&mut self) -> Result<Value, (String, ErrorSource)> {
-        if self.state != RECORDING {
-            let number = self.markers.next_number();
-            let data = value_map(vec![("number", json!(number))]);
-            self.emit_event("marker", 0, data);
-            let tag = self.tag;
-            self.write_marker(number, tag, "")?;
-            (self.log)(&format!("marker M{number} written while idle"));
-            let mut extra = Map::new();
-            extra.insert("marker".to_string(), json!(number));
-            return Ok(self.reply(true, None, extra));
-        }
-        if self.stopping {
-            return Ok(self.reply(true, None, Map::new()));
-        }
-        let number = self.markers.next_number();
-        let at = self.captured_samples;
-        let data = value_map(vec![("number", json!(number))]);
-        self.emit_event("marker", at, data);
-        let tag = self.tag;
-        self.add_boundary(Boundary {
-            at_sample: at,
-            next_tag: Some(tag),
-            paragraph_end: false,
-            marker: Some(number),
-        });
-        (self.log)(&format!("marker M{number} queued at sample {at}"));
-        let mut extra = Map::new();
-        extra.insert("marker".to_string(), json!(number));
-        Ok(self.reply(true, None, extra))
     }
 
     fn add_boundary(&mut self, boundary: Boundary) {
@@ -844,7 +840,7 @@ impl Inner {
         tokens: &[SttToken],
     ) -> Result<(), (String, ErrorSource)> {
         let (seg_id, seg_tag) = match self.segment.as_ref() {
-            Some(segment) if segment.id == segment_id => (segment.id, segment.tag),
+            Some(segment) if segment.id == segment_id => (segment.id, segment.tag.clone()),
             _ => {
                 (self.log)(&format!(
                     "ignoring final text for stale segment {segment_id}"
@@ -863,8 +859,7 @@ impl Inner {
             ("segment", json!(seg_id)),
             ("tag", json!(seg_tag.as_str())),
             ("text", json!(text)),
-            ("marker", json!(boundary.marker)),
-            ("next_tag", json!(boundary.next_tag.map(|tag| tag.as_str()))),
+            ("next_tag", json!(boundary.next_tag.as_ref().map(|tag| tag.as_str()))),
         ]);
         self.emit_event("segment_final", boundary.at_sample, data);
         let content = self
@@ -880,13 +875,13 @@ impl Inner {
             }
         }
         self.emit_append(Some(seg_id), &output);
-        if let Some(marker) = boundary.marker {
-            self.write_marker(marker, seg_tag, text)?;
+        if !boundary.after.is_empty() {
+            self.apply_actions_inner(boundary.after.clone())?;
         }
         self.segment = None;
         if boundary.next_tag.is_none() {
             self.state = IDLE.to_string();
-            self.tag = Tag::Prose;
+            self.tag = Tag::prose();
             self.input_level = 0.0;
             self.next_boundary = None;
             self.pending_boundaries.clear();
@@ -901,15 +896,16 @@ impl Inner {
             ));
             return Ok(());
         }
-        let next_tag = boundary.next_tag.unwrap();
-        self.tag = next_tag;
+        let next_tag = boundary.next_tag.clone().unwrap();
+        self.tag = next_tag.clone();
         let new_id = self.next_segment_id;
         self.next_segment_id += 1;
         let start = boundary.at_sample;
+        let formatter = self.formatter.clone();
         self.segment = Some(Segment {
             id: new_id,
-            tag: next_tag,
-            output: SegmentOutput::new(next_tag),
+            tag: next_tag.clone(),
+            output: SegmentOutput::new(next_tag.clone(), formatter),
             token_builder: TokenBuilder::new(new_id, next_tag, start),
             raw_fed: String::new(),
             ending: false,
@@ -1016,20 +1012,6 @@ impl Inner {
         Ok(pending)
     }
 
-    fn write_marker(
-        &mut self,
-        number: u32,
-        tag: Tag,
-        text: &str,
-    ) -> Result<(), (String, ErrorSource)> {
-        self.sink.output(OutputOp::Marker { number });
-        let timestamp = (self.now)();
-        self.markers
-            .log(number, tag, text, &timestamp)
-            .map(|_| ())
-            .map_err(|error| (error.to_string(), ErrorSource::Plugin))
-    }
-
     fn fail(&mut self, message: &str, source: ErrorSource) -> Value {
         let segment = self.segment.take();
         if let Some(mut segment) = segment {
@@ -1049,7 +1031,7 @@ impl Inner {
         self.stopping = false;
         self.accepting_audio = false;
         self.state = IDLE.to_string();
-        self.tag = Tag::Prose;
+        self.tag = Tag::prose();
         self.input_level = 0.0;
         (self.log)(&format!("error: {message}"));
         let at = self.captured_samples;
@@ -1104,7 +1086,6 @@ impl Inner {
         if let Some(limit) = limit {
             if self.segment_sent_until >= limit {
                 self.flush_audio(seg_id);
-                let marker = self.next_boundary.as_ref().and_then(|b| b.marker);
                 let tag = self
                     .segment
                     .as_ref()
@@ -1114,12 +1095,8 @@ impl Inner {
                     segment.ending = true;
                 }
                 self.stt.end(seg_id);
-                let marker_text = match marker {
-                    Some(number) => number.to_string(),
-                    None => "None".to_string(),
-                };
                 (self.log)(&format!(
-                    "segment {seg_id} ending tag={tag} marker={marker_text} at={limit}"
+                    "segment {seg_id} ending tag={tag} at={limit}"
                 ));
             }
         }
@@ -1157,15 +1134,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
-
-    static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn temp_markers() -> PathBuf {
-        let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir()
-            .join(format!("voice-bridge-daemon-{}-{}", std::process::id(), n))
-            .join("markers.md")
-    }
 
     struct RecordingSink {
         ops: Mutex<Vec<OutputOp>>,
@@ -1210,7 +1178,6 @@ mod tests {
                     buf = kept;
                     buf.push_str(text);
                 }
-                OutputOp::Marker { number } => buf.push_str(&format!("[M{}] ", number)),
                 OutputOp::Command { .. } => {}
             }
         }
@@ -1452,8 +1419,46 @@ mod tests {
         stt: FakeStt,
         factory_stts: Arc<Mutex<Vec<FakeStt>>>,
         sink: Arc<RecordingSink>,
-        markers_path: PathBuf,
         logs: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct TestMarkdownFormatter;
+    impl Formatter for TestMarkdownFormatter {
+        fn format(&self, tag: &str, raw: &str, final_: bool) -> Option<String> {
+            let body = raw.trim();
+            match tag {
+                "thought" => {
+                    if body.is_empty() {
+                        return Some(String::new());
+                    }
+                    let escaped = body.replace('*', "\\*");
+                    Some(if final_ {
+                        format!("*{escaped}*")
+                    } else {
+                        format!("*{escaped}")
+                    })
+                }
+                "comment" => {
+                    if body.is_empty() {
+                        return Some(String::new());
+                    }
+                    let mut body = body.to_string();
+                    if !final_ {
+                        let trailing_dashes = body.chars().rev().take_while(|c| *c == '-').count();
+                        if trailing_dashes % 2 == 1 {
+                            body.pop();
+                        }
+                    }
+                    let escaped = body.replace("--", "- -");
+                    Some(if final_ {
+                        format!("<!-- {escaped} -->")
+                    } else {
+                        format!("<!-- {escaped}")
+                    })
+                }
+                _ => None,
+            }
+        }
     }
 
     impl Harness {
@@ -1475,9 +1480,6 @@ mod tests {
         }
         fn log_contains(&self, needle: &str) -> bool {
             self.logs().iter().any(|line| line.contains(needle))
-        }
-        fn markers_text(&self) -> String {
-            std::fs::read_to_string(&self.markers_path).unwrap_or_default()
         }
         fn timeline_payload(&self) -> Value {
             self.daemon
@@ -1504,7 +1506,6 @@ mod tests {
         plugins: Vec<Box<dyn Transformer>>,
         configure: F,
     ) -> Harness {
-        let markers_path = temp_markers();
         let mut config = CoreConfig {
             socket_path: PathBuf::from("/tmp/unused-voice-bridge.sock"),
             capture_bin: "pw-record".to_string(),
@@ -1520,7 +1521,6 @@ mod tests {
             stt_backend: "auto".to_string(),
             stt_perf_log: false,
             live_typing,
-            markers_path: markers_path.clone(),
         };
         configure(&mut config);
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1539,18 +1539,15 @@ mod tests {
         });
         let pipeline = TextPipeline::new(plugins, log.clone());
         let sink = RecordingSink::new();
-        let markers = MarkerStore::new(&config.markers_path).unwrap();
-        let now: Arc<dyn Fn() -> String + Send + Sync> =
-            Arc::new(|| "2026-12-30 12:34:56".to_string());
+        let formatter: Arc<dyn Formatter> = Arc::new(TestMarkdownFormatter);
         let daemon = Daemon::build(
             config,
             Box::new(capture.clone()),
             Box::new(stt.clone()),
             stt_factory,
             pipeline,
+            formatter,
             sink.clone(),
-            markers,
-            now,
             log,
         );
         Harness {
@@ -1559,7 +1556,6 @@ mod tests {
             stt,
             factory_stts,
             sink,
-            markers_path,
             logs,
         }
     }
@@ -1637,9 +1633,13 @@ mod tests {
             if token.text.trim() == "marker" {
                 return Ok(TransformResult {
                     tokens: Vec::new(),
-                    actions: vec![Action::Trigger {
-                        command: "marker".to_string(),
-                        args: Map::new(),
+                    actions: vec![Action::Boundary {
+                        paragraph_end: false,
+                        next_tag: None,
+                        after: vec![Action::Command {
+                            name: "type_marker".to_string(),
+                            args: value_map(vec![("number", json!(1))]),
+                        }],
                     }],
                 });
             }
@@ -1860,12 +1860,26 @@ mod tests {
         h.start();
         h.capture.emit(8000);
         assert_eq!(h.stt.samples()[&0], 8000);
-        h.daemon.marker();
+        h.daemon.apply_actions(vec![Action::Boundary {
+            paragraph_end: false,
+            next_tag: None,
+            after: vec![Action::Command {
+                name: "type_marker".to_string(),
+                args: value_map(vec![("number", json!(1))]),
+            }],
+        }]);
         h.capture.emit(1280);
         assert_eq!(h.stt.samples()[&0], 8000);
         h.stt.final_text("Hi");
         assert_eq!(h.stt.samples()[&1], 1280);
-        assert_eq!(h.rendered(), "Hi [M1] ");
+        assert_eq!(h.rendered(), "Hi ");
+        assert_eq!(
+            h.ops().last(),
+            Some(&OutputOp::Command {
+                name: "type_marker".to_string(),
+                args: json!({"number": 1})
+            })
+        );
         assert_eq!(h.daemon.status()["state"], json!("recording"));
     }
 
@@ -1894,7 +1908,7 @@ mod tests {
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0].at_sample, 9280);
         assert_eq!(stops[0].state, "idle");
-        assert_eq!(stops[0].tag, crate::formatting::Tag::Prose);
+        assert_eq!(stops[0].tag, crate::formatting::Tag::prose());
         assert_eq!(stops[0].data["tag"], json!("comment"));
     }
 
@@ -1913,67 +1927,75 @@ mod tests {
     }
 
     #[test]
-    fn marker_writes_after_text_then_continues() {
+    fn boundary_after_action_runs_after_text_then_continues() {
         let h = make();
         h.start();
         h.capture.emit(8000);
         h.stt.update("Hello");
-        h.daemon.marker();
+        h.daemon.apply_actions(vec![Action::Boundary {
+            paragraph_end: false,
+            next_tag: None,
+            after: vec![Action::Command {
+                name: "type_marker".to_string(),
+                args: value_map(vec![("number", json!(1))]),
+            }],
+        }]);
         h.stt.final_text("Hello.");
-        assert_eq!(h.rendered(), "Hello. [M1] ");
-        assert!(h
-            .markers_text()
-            .ends_with("- [M1] 2026-12-30 12:34:56 [prose] \u{2014} Hello.\n"));
+        assert_eq!(h.rendered(), "Hello. ");
         assert_eq!(
             h.ops().last(),
-            Some(&OutputOp::Marker { number: 1 })
+            Some(&OutputOp::Command {
+                name: "type_marker".to_string(),
+                args: json!({"number": 1})
+            })
         );
         h.capture.emit(1280);
         h.stt.update_for(1, "Next", Vec::new());
-        assert_eq!(h.rendered(), "Hello. [M1] Next");
+        assert_eq!(h.rendered(), "Hello. Next");
     }
 
     #[test]
-    fn empty_segment_marker_no_utterance() {
-        let h = make();
-        h.start();
-        h.daemon.marker();
-        h.stt.final_text("");
-        assert_eq!(h.rendered(), "[M1] ");
-        assert!(h
-            .markers_text()
-            .ends_with("[prose] \u{2014} (no utterance)\n"));
-        assert_eq!(h.daemon.status()["state"], json!("recording"));
-    }
-
-    #[test]
-    fn marker_then_tag_queues_both_boundaries() {
+    fn boundary_then_tag_queues_both_boundaries() {
         let h = make();
         h.start();
         h.capture.emit(8000);
-        h.daemon.marker();
+        h.daemon.apply_actions(vec![Action::Boundary {
+            paragraph_end: false,
+            next_tag: None,
+            after: Vec::new(),
+        }]);
         h.daemon.tag("comment");
         h.stt.final_text("one");
-        assert_eq!(h.rendered(), "one [M1] ");
+        assert_eq!(h.rendered(), "one ");
         h.stt.final_text("");
         assert_eq!(h.daemon.status()["tag"], json!("comment"));
         h.capture.emit(1280);
         h.stt.update_for(2, "two", Vec::new());
         h.daemon.session_toggle();
         h.stt.final_for_text(2, "two");
-        assert_eq!(h.rendered(), "one [M1] <!-- two -->\n\n");
+        assert_eq!(h.rendered(), "one <!-- two -->\n\n");
     }
 
     #[test]
-    fn marker_while_idle_writes_immediately() {
+    fn command_dispatches_to_plugins_and_emits_event() {
         let h = make();
-        h.daemon.tag("thought");
-        let reply = h.daemon.marker();
-        assert_eq!(reply["marker"], json!(1));
-        assert_eq!(h.rendered(), "[M1] ");
-        assert!(h
-            .markers_text()
-            .ends_with("[thought] \u{2014} (no utterance)\n"));
+        h.start();
+        let reply = h.daemon.command("marker", value_map(vec![("k", json!("v"))]));
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(
+            h.ops().last(),
+            Some(&OutputOp::Command {
+                name: "marker".to_string(),
+                args: json!({"k": "v"})
+            })
+        );
+        let event = h
+            .events()
+            .into_iter()
+            .find(|e| e.name == "command")
+            .unwrap();
+        assert_eq!(event.data["name"], json!("marker"));
+        assert_eq!(event.data["args"], json!({"k": "v"}));
     }
 
     #[test]
@@ -1995,8 +2017,6 @@ mod tests {
         h.start();
         h.daemon.session_toggle();
         assert_eq!(h.daemon.tag("comment")["ok"], json!(true));
-        let marker_reply = h.daemon.marker();
-        assert!(marker_reply.get("marker").is_none());
         h.stt.final_text("bye");
         assert_eq!(h.rendered(), "bye\n\n");
         assert_eq!(
@@ -2165,13 +2185,15 @@ mod tests {
     }
 
     #[test]
-    fn invalid_tag_is_error() {
+    fn opaque_tags_are_accepted_and_empty_tag_is_error() {
         let h = make();
         let reply = h.daemon.tag("nope");
-        assert_eq!(reply["ok"], json!(false));
-        assert_eq!(reply["error"], json!("unknown tag: \"nope\""));
-        assert_eq!(h.daemon.status()["state"], json!("idle"));
-        assert!(h.log_contains("error: unknown tag: \"nope\""));
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(h.daemon.status()["tag"], json!("nope"));
+        let empty = h.daemon.tag("");
+        assert_eq!(empty["ok"], json!(false));
+        assert_eq!(empty["error"], json!("tag must not be empty"));
+        assert!(h.log_contains("error: tag must not be empty"));
     }
 
     #[test]
@@ -2302,7 +2324,14 @@ mod tests {
         h.stt.update("marker ");
         assert_eq!(h.daemon.status()["state"], json!("recording"));
         h.stt.final_text("marker ");
-        assert!(h.rendered().contains("[M1] "));
+        assert_eq!(h.daemon.status()["state"], json!("recording"));
+        assert_eq!(
+            h.ops().last(),
+            Some(&OutputOp::Command {
+                name: "type_marker".to_string(),
+                args: json!({"number": 1})
+            })
+        );
     }
 
     #[test]
@@ -2396,9 +2425,16 @@ mod tests {
             args,
         }]);
         assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert_eq!(h.daemon.status()["tag"], json!("typo"));
         assert!(h.ops().is_empty());
         assert!(h.log_contains("unknown plugin trigger command: \"nope\""));
-        assert!(h.log_contains("plugin trigger tag ignored: unknown tag: \"typo\""));
+        let mut empty = Map::new();
+        empty.insert("name".to_string(), json!(""));
+        h.daemon.apply_actions(vec![Action::Trigger {
+            command: "tag".to_string(),
+            args: empty,
+        }]);
+        assert!(h.log_contains("plugin trigger tag ignored: empty tag"));
     }
 
     #[test]
@@ -2483,7 +2519,6 @@ mod tests {
                     "segment": 0,
                     "tag": "prose",
                     "text": "one",
-                    "marker": null,
                     "next_tag": "comment",
                 }
             })]

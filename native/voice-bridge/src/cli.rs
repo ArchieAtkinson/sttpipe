@@ -1,5 +1,6 @@
 use crate::config::{load_config, resolve_worker_bin, Config, Env};
 use crate::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use crate::plugin::format::LuaFormatter;
 use crate::plugin::host::LogFn;
 use crate::plugin::loader::{load_plugins, LoadedPlugin};
 use crate::plugin::transform::LuaTransformer;
@@ -13,13 +14,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use voice_bridge_core::capture::{AudioFrame, Capture, PwRecordCapture};
 use voice_bridge_core::daemon::Daemon;
-use voice_bridge_core::markers::MarkerStore;
+use voice_bridge_core::formatting::{Formatter, FormatterChain};
 use voice_bridge_core::pipeline::TextPipeline;
 use voice_bridge_core::server::{send_command, Server};
 use voice_bridge_core::stream::{Action, CoreSink, Transformer};
 use voice_bridge_core::stt::SttProcess;
 
-const USAGE: &str = "usage: voice-bridge [--config PATH] {serve,overlay,session-toggle,end-paragraph,marker,status,tag} ...";
+const USAGE: &str = "usage: voice-bridge [--config PATH] {serve,overlay,session-toggle,end-paragraph,status,tag,command} ...";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -27,9 +28,9 @@ pub enum Command {
     Overlay,
     SessionToggle,
     EndParagraph,
-    Marker,
     Status,
     Tag(String),
+    Custom { name: String, args: Map<String, Value> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -94,7 +95,10 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         }
         "marker" => {
             if rest.is_empty() {
-                Command::Marker
+                Command::Custom {
+                    name: "marker".to_string(),
+                    args: Map::new(),
+                }
             } else {
                 return Err("invalid arguments for marker".to_string());
             }
@@ -107,12 +111,34 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             }
         }
         "tag" => match rest {
-            [tag] => match tag.as_str() {
-                "prose" | "comment" | "thought" => Command::Tag(tag.clone()),
-                other => return Err(format!("invalid tag: {other}")),
-            },
-            _ => return Err("tag requires one of prose, comment, thought".to_string()),
+            [tag] if !tag.is_empty() => Command::Tag(tag.clone()),
+            [_] => return Err("tag must not be empty".to_string()),
+            _ => return Err("tag requires a name".to_string()),
         },
+        "command" => {
+            let Some((name, arg_tokens)) = rest.split_first() else {
+                return Err("command requires a name".to_string());
+            };
+            if name.is_empty() {
+                return Err("command name must not be empty".to_string());
+            }
+            let mut args = Map::new();
+            for token in arg_tokens {
+                let Some((key, value)) = token.split_once('=') else {
+                    return Err(format!(
+                        "command arguments must be key=value, got: {token}"
+                    ));
+                };
+                if key.is_empty() {
+                    return Err("command argument key must not be empty".to_string());
+                }
+                args.insert(key.to_string(), Value::String(value.to_string()));
+            }
+            Command::Custom {
+                name: name.clone(),
+                args,
+            }
+        }
         other => return Err(format!("unknown command: {other}")),
     };
     Ok(ParsedArgs { config, command })
@@ -261,12 +287,17 @@ pub fn run(argv: Vec<String>, env: &Env) -> i32 {
         },
         Command::SessionToggle => send_simple(&config, "session-toggle", Map::new()),
         Command::EndParagraph => send_simple(&config, "end-paragraph", Map::new()),
-        Command::Marker => send_simple(&config, "marker", Map::new()),
         Command::Status => send_simple(&config, "status", Map::new()),
         Command::Tag(name) => {
             let mut fields = Map::new();
             fields.insert("tag".to_string(), Value::String(name));
             send_simple(&config, "tag", fields)
+        }
+        Command::Custom { name, args } => {
+            let mut fields = Map::new();
+            fields.insert("name".to_string(), Value::String(name));
+            fields.insert("args".to_string(), Value::Object(args));
+            send_simple(&config, "command", fields)
         }
     }
 }
@@ -355,13 +386,21 @@ fn build_plugins(
     loaded: Vec<LoadedPlugin>,
     actions: Arc<dyn ActionSink>,
     log: LogFn,
-) -> (Vec<Box<dyn Transformer>>, Vec<LuaConsumer>) {
+) -> (
+    Vec<Box<dyn Transformer>>,
+    Vec<Arc<dyn Formatter>>,
+    Vec<LuaConsumer>,
+) {
     let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
+    let mut formatters: Vec<Arc<dyn Formatter>> = Vec::new();
     let mut consumers: Vec<LuaConsumer> = Vec::new();
     for plugin in loaded {
-        if plugin.roles.transformer && plugin.roles.consumer {
+        let role_count = plugin.roles.transformer as u8
+            + plugin.roles.formatter as u8
+            + plugin.roles.consumer as u8;
+        if role_count > 1 {
             log(&format!(
-                "plugin {} failed: dual-role plugin was not split into separate Lua hosts",
+                "plugin {} failed: multi-role plugin was not split into separate Lua hosts",
                 plugin.name
             ));
             continue;
@@ -376,11 +415,17 @@ fn build_plugins(
                 Err(error) => log(&format!("plugin {} failed: {error}", plugin.name)),
             }
         }
+        if plugin.roles.formatter {
+            match LuaFormatter::from_plugin(&plugin) {
+                Ok(formatter) => formatters.push(Arc::new(formatter)),
+                Err(error) => log(&format!("plugin {} failed: {error}", plugin.name)),
+            }
+        }
         if plugin.roles.consumer {
             consumers.push(LuaConsumer::from_plugin(plugin));
         }
     }
-    (transformers, consumers)
+    (transformers, formatters, consumers)
 }
 
 struct BinaryCapture(PwRecordCapture);
@@ -424,9 +469,11 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
         }
     };
     let actions = Arc::new(DaemonActions::new());
-    let (transformers, consumers) = build_plugins(loaded, actions.clone(), log.clone());
+    let (transformers, formatters, consumers) =
+        build_plugins(loaded, actions.clone(), log.clone());
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
     let pipeline = TextPipeline::new(transformers, log.clone());
+    let formatter: Arc<dyn Formatter> = Arc::new(FormatterChain::new(formatters));
 
     let worker_bin = resolve_worker_bin(&config.stt_worker_bin);
     let mut stt_command = vec![
@@ -445,14 +492,6 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
         move || SttProcess::new(command.clone(), log.clone())
     };
     let stt = make_stt();
-    let markers = match MarkerStore::new(&config.markers_path) {
-        Ok(markers) => markers,
-        Err(error) => {
-            eprintln!("voice-bridge: {error}");
-            dispatcher.close();
-            return 1;
-        }
-    };
     let capture = BinaryCapture(PwRecordCapture::new(
         config.capture_bin.clone(),
         config.capture_target.clone(),
@@ -465,9 +504,8 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
         stt,
         Box::new(make_stt),
         pipeline,
+        formatter,
         dispatcher.clone() as Arc<dyn CoreSink>,
-        markers,
-        Arc::new(crate::now_timestamp),
         log.clone(),
     );
     actions.attach(&daemon);
@@ -533,8 +571,22 @@ fn dispatch_request(daemon: &Daemon, request: Value) -> Value {
         }
         "session-toggle" => daemon.session_toggle(),
         "end-paragraph" => daemon.end_paragraph(),
-        "marker" => daemon.marker(),
         "status" => daemon.status(),
+        "command" => {
+            let name = match object.get("name") {
+                Some(Value::String(value)) if !value.is_empty() => value.clone(),
+                Some(Value::String(_)) => {
+                    return error_reply("command name must not be empty".to_string())
+                }
+                _ => return error_reply("command requires a name".to_string()),
+            };
+            let args = match object.get("args") {
+                Some(Value::Object(args)) => args.clone(),
+                None | Some(Value::Null) => Map::new(),
+                _ => return error_reply("command args must be an object".to_string()),
+            };
+            daemon.command(&name, args)
+        }
         other => error_reply(format!("unknown command: {other}")),
     }
 }
@@ -745,14 +797,14 @@ mod tests {
         let sink = Arc::new(FatalSink {
             fatals: Mutex::new(Vec::new()),
         });
-        let (transformers, consumers) =
+        let (transformers, _formatters, consumers) =
             build_plugins(loaded, sink.clone(), log.clone());
         assert!(consumers.is_empty());
         let mut pipeline = TextPipeline::new(transformers, log.clone());
         let token = voice_bridge_core::tokens::Token {
             text: "a".to_string(),
             segment: 0,
-            tag: voice_bridge_core::formatting::Tag::Prose,
+            tag: voice_bridge_core::formatting::Tag::prose(),
             t0_sample: None,
             t1_sample: None,
         };
@@ -797,7 +849,7 @@ mod tests {
         let sink = Arc::new(FatalSink {
             fatals: Mutex::new(Vec::new()),
         });
-        let (transformers, consumers) =
+        let (transformers, _formatters, consumers) =
             build_plugins(loaded, sink.clone(), log.clone());
         assert_eq!(transformers.len(), 1);
         assert_eq!(consumers.len(), 1);
@@ -808,7 +860,7 @@ mod tests {
             "ping",
             0,
             "recording",
-            voice_bridge_core::formatting::Tag::Prose,
+            voice_bridge_core::formatting::Tag::prose(),
             Map::new(),
             serde_json::json!({}),
         );
@@ -826,7 +878,7 @@ mod tests {
         let token = |text: &str| voice_bridge_core::tokens::Token {
             text: text.to_string(),
             segment: 0,
-            tag: voice_bridge_core::formatting::Tag::Prose,
+            tag: voice_bridge_core::formatting::Tag::prose(),
             t0_sample: None,
             t1_sample: None,
         };
@@ -856,10 +908,12 @@ mod tests {
         assert!(err.contains("unknown command"), "{err}");
         let err = parse_args(&["install-hook".to_string()]).unwrap_err();
         assert!(err.contains("unknown command"), "{err}");
-        let err = parse_args(&["tag".to_string(), "bogus".to_string()]).unwrap_err();
+        let err = parse_args(&["tag".to_string()]).unwrap_err();
         assert!(err.contains("tag"), "{err}");
         let err = parse_args(&[]).unwrap_err();
         assert!(err.contains("command"), "{err}");
+        let parsed = parse_args(&["tag".to_string(), "bogus".to_string()]).unwrap();
+        assert_eq!(parsed.command, Command::Tag("bogus".to_string()));
     }
 
     #[test]
@@ -875,11 +929,34 @@ mod tests {
         for (arg, expected) in [
             ("session-toggle", Command::SessionToggle),
             ("end-paragraph", Command::EndParagraph),
-            ("marker", Command::Marker),
+            (
+                "marker",
+                Command::Custom {
+                    name: "marker".to_string(),
+                    args: Map::new(),
+                },
+            ),
             ("status", Command::Status),
         ] {
             let parsed = parse_args(&[arg.to_string()]).unwrap();
             assert_eq!(parsed.command, expected);
         }
+        let parsed = parse_args(&[
+            "command".to_string(),
+            "marker".to_string(),
+            "a=1".to_string(),
+            "b=two".to_string(),
+        ])
+        .unwrap();
+        let mut expected_args = Map::new();
+        expected_args.insert("a".to_string(), Value::String("1".to_string()));
+        expected_args.insert("b".to_string(), Value::String("two".to_string()));
+        assert_eq!(
+            parsed.command,
+            Command::Custom {
+                name: "marker".to_string(),
+                args: expected_args,
+            }
+        );
     }
 }
