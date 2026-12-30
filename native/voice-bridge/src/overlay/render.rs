@@ -1,0 +1,594 @@
+use crate::config::Config;
+use crate::overlay::client::{fetch_snapshot, POLL_TIMEOUT};
+use crate::overlay::model::{
+    render_snapshot, resolve_overlay_binds, smooth_meter, OverlaySnapshot, ViewState,
+};
+use fontdue::{Font, FontSettings};
+use smithay_client_toolkit::delegate_layer;
+use smithay_client_toolkit::delegate_shm;
+use smithay_client_toolkit::globals::GlobalData;
+use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use smithay_client_toolkit::reexports::client::protocol::{
+    wl_compositor, wl_region, wl_registry, wl_shm, wl_surface,
+};
+use smithay_client_toolkit::reexports::client::{Connection, Dispatch, QueueHandle};
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+use tiny_skia::{
+    Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+};
+
+const PANEL_WIDTH: u32 = 300;
+const PANEL_HEIGHT: u32 = 210;
+const POLL_INTERVAL: Duration = Duration::from_millis(80);
+const METER_FRAME: Duration = Duration::from_millis(16);
+const METER_FRAME_S: f32 = 0.016;
+const FONT_BYTES: &[u8] = include_bytes!("../../assets/DejaVuSansMono.ttf");
+
+struct App {
+    shm: Shm,
+    _layer_shell: LayerShell,
+    pool: SlotPool,
+    surface: wl_surface::WlSurface,
+    _layer: LayerSurface,
+    font: Font,
+    binds: Vec<(String, String)>,
+    snapshot: OverlaySnapshot,
+    view: ViewState,
+    meter: f32,
+    meter_target: f32,
+    width: u32,
+    height: u32,
+    configured: bool,
+    needs_redraw: bool,
+    closed: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, smithay_client_toolkit::reexports::client::globals::GlobalListContents>
+    for App
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &smithay_client_toolkit::reexports::client::globals::GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_compositor::WlCompositor, GlobalData> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_compositor::WlCompositor,
+        _event: wl_compositor::Event,
+        _data: &GlobalData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_surface::WlSurface,
+        _event: wl_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_region::WlRegion, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_region::WlRegion,
+        _event: wl_region::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl LayerShellHandler for App {
+    fn closed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _layer: &LayerSurface,
+    ) {
+        self.closed = true;
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        let (width, height) = configure.new_size;
+        self.width = if width == 0 { PANEL_WIDTH } else { width };
+        self.height = if height == 0 { PANEL_HEIGHT } else { height };
+        self.configured = true;
+        self.needs_redraw = true;
+    }
+}
+
+delegate_shm!(App);
+delegate_layer!(App);
+
+fn debug_log(enabled: bool, message: &str) {
+    if enabled {
+        eprintln!("voice-bridge overlay: {message}");
+    }
+}
+
+fn rounded_rect_path(x: f32, y: f32, width: f32, height: f32, radius: f32) -> Option<Path> {
+    let r = radius.max(0.0).min(width / 2.0).min(height / 2.0);
+    let k = 0.552_284_8 * r;
+    let mut builder = PathBuilder::new();
+    builder.move_to(x + r, y);
+    builder.line_to(x + width - r, y);
+    builder.cubic_to(x + width - r + k, y, x + width, y + r - k, x + width, y + r);
+    builder.line_to(x + width, y + height - r);
+    builder.cubic_to(
+        x + width,
+        y + height - r + k,
+        x + width - r + k,
+        y + height,
+        x + width - r,
+        y + height,
+    );
+    builder.line_to(x + r, y + height);
+    builder.cubic_to(x + r - k, y + height, x, y + height - r + k, x, y + height - r);
+    builder.line_to(x, y + r);
+    builder.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    builder.close();
+    builder.finish()
+}
+
+fn fill_rounded(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    color: Color,
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let Some(path) = rounded_rect_path(x, y, width, height, radius) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+
+fn draw_panel_frame(pixmap: &mut Pixmap, width: u32, height: u32) {
+    let w = width as f32;
+    let h = height as f32;
+    let Some(path) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, 12.0) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(21, 23, 29, 235));
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+    let mut border = Paint::default();
+    border.set_color(Color::from_rgba8(255, 255, 255, 26));
+    let stroke = Stroke {
+        width: 1.0,
+        ..Default::default()
+    };
+    pixmap.stroke_path(&path, &border, &stroke, Transform::identity(), None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    text: &str,
+    x: f32,
+    baseline: f32,
+    px: f32,
+    color: (u8, u8, u8),
+    alpha: f32,
+) {
+    let width = pixmap.width() as i32;
+    let height = pixmap.height() as i32;
+    let mut pen = x;
+    for ch in text.chars() {
+        let (metrics, bitmap) = font.rasterize(ch, px);
+        let gx = pen + metrics.xmin as f32;
+        let gy = baseline - metrics.height as f32 - metrics.ymin as f32;
+        for row in 0..metrics.height {
+            let py = gy.round() as i32 + row as i32;
+            if py < 0 || py >= height {
+                continue;
+            }
+            for col in 0..metrics.width {
+                let px_x = gx.round() as i32 + col as i32;
+                if px_x < 0 || px_x >= width {
+                    continue;
+                }
+                let coverage = bitmap[row * metrics.width + col] as f32 / 255.0 * alpha;
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let index = ((py * width + px_x) * 4) as usize;
+                let data = pixmap.data_mut();
+                let inv = 1.0 - coverage;
+                let rgb = [color.0, color.1, color.2];
+                for channel in 0..3 {
+                    let source = rgb[channel] as f32 * coverage;
+                    let dest = data[index + channel] as f32 * inv;
+                    data[index + channel] = (source + dest).round().clamp(0.0, 255.0) as u8;
+                }
+                let dest_alpha = data[index + 3] as f32;
+                data[index + 3] = (coverage * 255.0 + dest_alpha * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+        pen += metrics.advance_width;
+    }
+}
+
+struct Palette {
+    headline: (u8, u8, u8),
+    dot: (u8, u8, u8),
+    progress: (u8, u8, u8),
+}
+
+fn palette(style: &str) -> Palette {
+    match style {
+        "recording" => Palette {
+            headline: (125, 211, 252),
+            dot: (125, 211, 252),
+            progress: (56, 189, 248),
+        },
+        "idle" => Palette {
+            headline: (154, 163, 178),
+            dot: (107, 114, 128),
+            progress: (71, 85, 105),
+        },
+        _ => Palette {
+            headline: (248, 113, 113),
+            dot: (248, 113, 113),
+            progress: (71, 85, 105),
+        },
+    }
+}
+
+fn render_panel(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    view: &ViewState,
+    meter: f32,
+    binds: &[(String, String)],
+) {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let colors = palette(&view.style);
+    draw_panel_frame(pixmap, width, height);
+
+    let padding = 14.0_f32;
+    let dot_x = padding + 4.0;
+    let dot_y = padding + 8.0;
+    if let Some(circle) = PathBuilder::from_circle(dot_x, dot_y, 4.0) {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(colors.dot.0, colors.dot.1, colors.dot.2, 255));
+        pixmap.fill_path(
+            &circle,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    draw_text(
+        pixmap,
+        font,
+        &view.headline,
+        padding + 16.0,
+        padding + 12.0,
+        13.0,
+        colors.headline,
+        1.0,
+    );
+
+    let caption_baseline = 48.0;
+    draw_text(
+        pixmap,
+        font,
+        "INPUT",
+        padding,
+        caption_baseline,
+        10.0,
+        (143, 150, 163),
+        1.0,
+    );
+    let bar_x = padding + 40.0;
+    let bar_y = 39.0;
+    let bar_width = (width as f32 - bar_x - padding).max(0.0);
+    let bar_height = 8.0_f32;
+    fill_rounded(
+        pixmap,
+        bar_x,
+        bar_y,
+        bar_width,
+        bar_height,
+        4.0,
+        Color::from_rgba8(255, 255, 255, 20),
+    );
+    let fraction = meter.clamp(0.0, 1.0);
+    let progress_width = bar_width * fraction;
+    if progress_width > 0.0 {
+        fill_rounded(
+            pixmap,
+            bar_x,
+            bar_y,
+            progress_width,
+            bar_height,
+            4.0_f32.min(progress_width / 2.0),
+            Color::from_rgba8(
+                colors.progress.0,
+                colors.progress.1,
+                colors.progress.2,
+                255,
+            ),
+        );
+    }
+
+    let rows_top = 68.0_f32;
+    let row_height = 20.0_f32;
+    let action_x = 160.0_f32;
+    for (row, (keys, label)) in binds.iter().enumerate() {
+        let baseline = rows_top + row as f32 * row_height + 10.0;
+        if baseline + 4.0 > height as f32 {
+            break;
+        }
+        draw_text(
+            pixmap,
+            font,
+            keys,
+            padding,
+            baseline,
+            12.0,
+            (196, 181, 253),
+            1.0,
+        );
+        draw_text(
+            pixmap,
+            font,
+            label,
+            action_x,
+            baseline,
+            12.0,
+            (215, 218, 224),
+            1.0,
+        );
+    }
+}
+
+impl App {
+    fn draw(&mut self, _qh: &QueueHandle<Self>) -> Result<(), String> {
+        let width = self.width.max(1);
+        let height = self.height.max(1);
+        let mut pixmap =
+            Pixmap::new(width, height).ok_or_else(|| "failed to allocate overlay pixmap".to_string())?;
+        render_panel(
+            &mut pixmap,
+            &self.font,
+            &self.view,
+            self.meter,
+            &self.binds,
+        );
+        let stride = (width * 4) as i32;
+        let (buffer, canvas) = self
+            .pool
+            .create_buffer(
+                width as i32,
+                height as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            )
+            .map_err(|error| format!("failed to allocate overlay buffer: {error}"))?;
+        let source = pixmap.data();
+        let length = source.len().min(canvas.len());
+        for (src, dst) in source[..length]
+            .chunks_exact(4)
+            .zip(canvas[..length].chunks_exact_mut(4))
+        {
+            if cfg!(target_endian = "little") {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            } else {
+                dst[0] = src[3];
+                dst[1] = src[0];
+                dst[2] = src[1];
+                dst[3] = src[2];
+            }
+        }
+        buffer
+            .attach_to(&self.surface)
+            .map_err(|error| format!("failed to attach overlay buffer: {error}"))?;
+        self.surface.damage(0, 0, width as i32, height as i32);
+        self.surface.commit();
+        Ok(())
+    }
+}
+
+pub fn run(config: &Config) -> Result<(), String> {
+    let debug = std::env::var_os("VOICE_BRIDGE_OVERLAY_DEBUG").is_some();
+    let binds = resolve_overlay_binds(config);
+    debug_log(debug, &format!("starting with {} keybinds", binds.len()));
+
+    let conn = Connection::connect_to_env()
+        .map_err(|error| format!("cannot connect to Wayland display: {error}"))?;
+    let (globals, mut event_queue) = registry_queue_init::<App>(&conn)
+        .map_err(|error| format!("failed to initialize Wayland registry: {error}"))?;
+    let qh = event_queue.handle();
+
+    let compositor: wl_compositor::WlCompositor = globals
+        .bind(&qh, 1..=4, GlobalData)
+        .map_err(|error| format!("Wayland compositor is unavailable: {error}"))?;
+    let shm = Shm::bind(&globals, &qh)
+        .map_err(|error| format!("Wayland shared memory is unavailable: {error}"))?;
+    let layer_shell = LayerShell::bind(&globals, &qh)
+        .map_err(|error| format!("Wayland layer shell (wlr-layer-shell) is unavailable: {error}"))?;
+    debug_log(debug, "Wayland globals bound");
+
+    let surface = compositor.create_surface(&qh, ());
+    let layer = layer_shell.create_layer_surface(
+        &qh,
+        surface.clone(),
+        Layer::Background,
+        Some("voice-bridge-overlay"),
+        None,
+    );
+    layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
+    layer.set_size(PANEL_WIDTH, PANEL_HEIGHT);
+    layer.set_margin(0, 24, 24, 0);
+    layer.set_exclusive_zone(0);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    let region = compositor.create_region(&qh, ());
+    layer.set_input_region(Some(&region));
+    region.destroy();
+    layer.wl_surface().commit();
+    debug_log(debug, "layer surface created");
+
+    let pool = SlotPool::new(
+        (PANEL_WIDTH as usize * PANEL_HEIGHT as usize * 4) * 2,
+        &shm,
+    )
+    .map_err(|error| format!("failed to allocate Wayland shared memory pool: {error}"))?;
+    let font = Font::from_bytes(FONT_BYTES, FontSettings::default())
+        .map_err(|error| format!("failed to load embedded overlay font: {error}"))?;
+    let snapshot = OverlaySnapshot::offline();
+    let view = render_snapshot(&snapshot);
+    let mut app = App {
+        shm,
+        _layer_shell: layer_shell,
+        pool,
+        surface,
+        _layer: layer,
+        font,
+        binds,
+        snapshot,
+        view,
+        meter: 0.0,
+        meter_target: 0.0,
+        width: PANEL_WIDTH,
+        height: PANEL_HEIGHT,
+        configured: false,
+        needs_redraw: false,
+        closed: false,
+    };
+
+    let mut next_poll = Instant::now();
+    let mut next_frame = Instant::now();
+    loop {
+        event_queue
+            .flush()
+            .map_err(|error| format!("Wayland flush failed: {error}"))?;
+        event_queue
+            .dispatch_pending(&mut app)
+            .map_err(|error| format!("Wayland dispatch failed: {error}"))?;
+        if app.closed {
+            debug_log(debug, "layer surface closed");
+            return Ok(());
+        }
+
+        let now = Instant::now();
+        if now >= next_poll {
+            let fetched = fetch_snapshot(&config.socket_path, POLL_TIMEOUT);
+            if fetched != app.snapshot {
+                debug_log(
+                    debug,
+                    &format!(
+                        "snapshot connected={} state={} tag={} level={:.3}",
+                        fetched.connected, fetched.state, fetched.tag, fetched.input_level
+                    ),
+                );
+                app.view = render_snapshot(&fetched);
+                app.meter_target = app.view.meter;
+                app.snapshot = fetched;
+                app.needs_redraw = true;
+            }
+            next_poll = now + POLL_INTERVAL;
+        }
+
+        if now >= next_frame && app.meter != app.meter_target {
+            app.meter = smooth_meter(app.meter, app.meter_target, METER_FRAME_S);
+            app.needs_redraw = true;
+            next_frame = now + METER_FRAME;
+        }
+
+        if app.configured && app.needs_redraw {
+            app.draw(&qh)?;
+            app.needs_redraw = false;
+        }
+
+        let mut wake = next_poll;
+        if app.meter != app.meter_target && next_frame < wake {
+            wake = next_frame;
+        }
+        let timeout = wake.saturating_duration_since(Instant::now());
+        let timeout_ms = timeout.as_millis().min(POLL_INTERVAL.as_millis()) as i32;
+
+        if let Some(guard) = event_queue.prepare_read() {
+            let fd = guard.connection_fd().as_raw_fd();
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+            if ready > 0 && (pollfd.revents & libc::POLLIN) != 0 {
+                guard
+                    .read()
+                    .map_err(|error| format!("Wayland read failed: {error}"))?;
+            } else {
+                drop(guard);
+            }
+        } else if timeout_ms > 0 {
+            std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+        }
+    }
+}

@@ -1,5 +1,6 @@
 mod cli;
 mod config;
+mod overlay;
 mod plugin;
 
 use std::time::{SystemTime, UNIX_EPOCH};

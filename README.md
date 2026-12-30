@@ -34,7 +34,7 @@ Empty segments produce no text; their marker still logs `(no utterance)`. Number
 ## Requirements
 
 - Linux with Niri on Wayland, Helix in a terminal, PipeWire (`pw-record`, `pw-play`), `wtype`.
-- The Nix dev shell (`nix develop` or direnv) supplies Rust/Cargo, CMake, libclang, Vulkan headers for `stt-worker`, and the Wayland client libraries for the overlay. A manual setup needs those same build inputs.
+- The Nix dev shell (`nix develop` or direnv) supplies Rust/Cargo, CMake, libclang, and Vulkan headers for `stt-worker`. A manual setup needs those same build inputs.
 - The **transcribe.cpp** Nemotron Speech Streaming English 0.6B GGUF, normally at `~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf`. Download `nemotron-speech-streaming-en-0.6b-Q8_0.gguf` (730 MB) from `handy-computer/nemotron-speech-streaming-en-0.6b-gguf` and place it there. Do **not** use NVIDIA's `nemotron-speech-streaming-en-0.6b.q8_0.gguf` (700 MB): that is a NeMo-Speech.cpp conversion with a different architecture and transcribe.cpp will report `unsupported architecture`. The Parakeet Unified English 0.6B GGUF is still supported for buffered mode.
 - No Helix config changes.
 
@@ -102,7 +102,7 @@ Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, error 220. The 
 
 ## Floating overlay
 
-The overlay opens a small, read-only panel in the bottom-right corner. It shows the session state and active tag, a live microphone-level meter, and the keybinds configured for display. It is a native Wayland layer-shell surface built with smithay-client-toolkit and software rendering (tiny-skia/fontdue), with no GTK stack. The panel never takes keyboard focus, and passes pointer input through to the window below. It polls the daemon over the existing socket and shows `OFFLINE` when the daemon is not running.
+The overlay opens a small, read-only panel in the bottom-right corner. It shows the session state and active tag, a live microphone-level meter, and the keybinds configured for display. It is a native Wayland layer-shell surface built with smithay-client-toolkit and software rendering (tiny-skia/fontdue), with no GTK stack. The panel never takes keyboard focus, and passes pointer input through to the window below. It polls the daemon over the existing socket and shows `OFFLINE` when the daemon is not running. Text is rendered with embedded DejaVu Sans Mono (Bitstream Vera license, `native/voice-bridge/assets/DejaVu-LICENSE.txt`).
 
 ```sh
 native/target/release/voice-bridge serve --overlay
@@ -114,8 +114,6 @@ native/target/release/voice-bridge overlay
 ```kdl
 spawn-at-startup "sh" "-c" "cd /home/archie/empty && native/target/release/voice-bridge serve --overlay"
 ```
-
-Overlay rendering is added in the follow-up overlay commit; until then `voice-bridge overlay` exits with `voice-bridge: overlay unavailable`, and `serve --overlay` logs the child failure while continuing to serve dictation.
 
 The overlay reads its keybinds from the Niri config (`$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl`, following top-level `include` files). It picks out `spawn` / `spawn-sh` binds that run `voice-bridge` with `session-toggle`, `tag`, `end-paragraph` or `marker`, and labels them `talk`, the tag name, `paragraph` and `marker`. If no matching binds are found, it falls back to the six binds above.
 
@@ -267,7 +265,7 @@ Audio plugins (denoise, VAD) are deferred to v2.
 
 ## Manual smoke checklist
 
-- `native/target/release/voice-bridge serve` starts, preloads the worker, logs `stt worker ready`, and removes the socket on Ctrl-C. With `--overlay` (once overlay rendering lands), the panel opens with it and closes on exit.
+- `native/target/release/voice-bridge serve` starts, preloads the worker, logs `stt worker ready`, and removes the socket on Ctrl-C. With `--overlay`, the panel opens with it and closes on exit.
 - Session: talk key starts capture, speak and watch committed text appear when `live_typing = true`, then talk key ends the paragraph and goes idle.
 - Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line with a blank line after, without stopping capture.
 - Marker: while recording, `Mod+Alt+M` finishes prior text, types `[M1] `, saves the spot in Helix's jumplist (`Space j`), logs the segment text and continues under the same tag; while idle it writes `[M1] ` immediately.

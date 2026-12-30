@@ -218,15 +218,27 @@ fn startup_aborts_on_plugin_validate_error() {
 }
 
 #[test]
-fn overlay_subcommand_reports_unavailable() {
+fn overlay_subcommand_fails_without_wayland() {
     let dir = temp_dir("overlay");
     let config = dir.join("config.toml");
     fs::write(&config, "plugins = []\n").unwrap();
-    let output = run_cli(&config, &["overlay"]);
+    let output = Command::new(env!("CARGO_BIN_EXE_voice-bridge"))
+        .arg("--config")
+        .arg(&config)
+        .arg("overlay")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("XDG_RUNTIME_DIR", &dir)
+        .output()
+        .expect("failed to run voice-bridge");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("voice-bridge: overlay unavailable"),
+        stderr.contains("voice-bridge: "),
+        "stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("overlay unavailable"),
         "stderr: {stderr:?}"
     );
 }
@@ -261,6 +273,9 @@ fn serve_overlay_starts_child_and_unlinks_socket_on_shutdown() {
         .arg("--config")
         .arg(&config)
         .args(["serve", "--overlay"])
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("XDG_RUNTIME_DIR", &dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -292,7 +307,11 @@ fn serve_overlay_starts_child_and_unlinks_socket_on_shutdown() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("overlay unavailable"),
+        stderr.contains("voice-bridge: "),
+        "stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("overlay unavailable"),
         "stderr: {stderr:?}"
     );
     assert!(!socket.exists(), "socket should be unlinked on shutdown");

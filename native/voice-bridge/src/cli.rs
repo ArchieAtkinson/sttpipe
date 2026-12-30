@@ -252,10 +252,13 @@ pub fn run(argv: Vec<String>, env: &Env) -> i32 {
         Command::Serve { overlay } => {
             serve(&config, env, overlay, parsed.config.as_deref())
         }
-        Command::Overlay => {
-            eprintln!("voice-bridge: overlay unavailable");
-            1
-        }
+        Command::Overlay => match crate::overlay::render::run(&config) {
+            Ok(()) => 0,
+            Err(reason) => {
+                eprintln!("voice-bridge: {reason}");
+                1
+            }
+        },
         Command::SessionToggle => send_simple(&config, "session-toggle", Map::new()),
         Command::EndParagraph => send_simple(&config, "end-paragraph", Map::new()),
         Command::Marker => send_simple(&config, "marker", Map::new()),
