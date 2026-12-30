@@ -30,6 +30,9 @@
           ];
           # Handy only exists in newer nixpkgs; the pinned 25.05 does not have it.
           handy = pkgs.lib.optional (pkgs.stdenv.isLinux && pkgs ? handy) pkgs.handy;
+          # sherpa-onnx wheels link libstdc++.so.6 / libgomp.so.1, which are not on
+          # NixOS's default loader search path.
+          ccLibDir = pkgs.lib.optionalString pkgs.stdenv.isLinux "${pkgs.stdenv.cc.cc.lib}/lib";
         in
         {
           default = pkgs.mkShell {
@@ -43,6 +46,9 @@
             ++ handy;
 
             shellHook = ''
+              ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+                export LD_LIBRARY_PATH="${ccLibDir}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              ''}
               echo "voice-bridge dev shell"
               echo "  python $(python --version 2>&1) | uv $(uv --version 2>&1)"
               echo "  helix  $(helix --version 2>&1 | head -n 1)"

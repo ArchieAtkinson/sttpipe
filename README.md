@@ -86,6 +86,7 @@ The daemon creates the pad file and its parent directories at startup.
 - Wait for Handy's pasted text to appear before issuing a command; its paste is asynchronous and can interleave.
 - There is no cap on command-recording length in v1. Keep command utterances short; `talk-release` is handled serially.
 - `open pad` runs `:open <pad path>` in the current Helix instance.
+- Start `serve` from the dev shell: it sets `LD_LIBRARY_PATH` so `sherpa-onnx`'s native libraries can find `libstdc++.so.6`/`libgomp.so.1` on NixOS. Without it, the first Command fails with `libstdc++.so.6: cannot open shared object file`.
 - Unmatched Command speech still plays the error tone and returns `ok: true`; component failures return `ok: false` with an `error` field, cancel Handy or the capture, and play the error tone.
 
 ## Manual smoke checklist
