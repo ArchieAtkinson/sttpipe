@@ -1,9 +1,10 @@
 use crate::plugin::host::{
-    job_to_lua, result_to_lua_table, HostShared, InstructionBudget, Job, JobResult, LogFn, LuaHost,
+    job_to_lua, json_to_lua, result_to_lua_table, HostShared, InstructionBudget, Job, JobResult,
+    LogFn, LuaHost,
 };
 use crate::plugin::loader::LoadedPlugin;
 use crate::plugin::transform::parse_actions;
-use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
+use mlua::{Function, Lua, Table, Value};
 use serde_json::Value as JsonValue;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -277,7 +278,7 @@ impl WorkerCtx {
                 let Some(callback) = self.on_command.clone() else {
                     return Ok(());
                 };
-                let lua_args = self.lua.to_value(&args).map_err(|e| e.to_string())?;
+                let lua_args = json_to_lua(&self.lua, &args).map_err(|e| e.to_string())?;
                 self.budget.reset();
                 // false/nil is ignored; the consumer owns any unsupported log.
                 let _ = callback
@@ -346,7 +347,7 @@ fn op_to_lua(lua: &Lua, op: &OutputOp) -> mlua::Result<Table> {
         OutputOp::Command { name, args } => {
             table.set("op", "command")?;
             table.set("name", name.as_str())?;
-            table.set("args", lua.to_value(args)?)?;
+            table.set("args", json_to_lua(lua, args)?)?;
         }
     }
     Ok(table)
@@ -359,8 +360,11 @@ fn event_to_lua(lua: &Lua, event: &Event) -> mlua::Result<Table> {
     table.set("at_ms", event.at_sample as f64 / 16.0)?;
     table.set("state", event.state.as_str())?;
     table.set("tag", event.tag.as_str())?;
-    table.set("data", lua.to_value(&event.data)?)?;
-    table.set("timeline", lua.to_value(&event.timeline)?)?;
+    table.set(
+        "data",
+        json_to_lua(lua, &JsonValue::Object(event.data.clone()))?,
+    )?;
+    table.set("timeline", json_to_lua(lua, &event.timeline)?)?;
     Ok(table)
 }
 
@@ -1113,5 +1117,175 @@ mod tests {
             logs.lock().unwrap()
         );
         dispatcher.close();
+    }
+
+    #[test]
+    fn null_json_fields_are_lua_nil_in_events_and_commands() {
+        let dir = temp_dir("null-fields");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "nulls",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_event = function(event)
+                vb.log(
+                  "event:" .. tostring(event.data.marker == nil)
+                    .. ":" .. tostring(event.data.marker)
+                    .. ":" .. tostring(event.timeline.tokens[1].t0_ms == nil)
+                    .. ":" .. tostring(event.timeline.tokens[1].t0_ms)
+                )
+              end,
+              on_command = function(name, args)
+                vb.log("command:" .. tostring(args.arg == nil) .. ":" .. tostring(args.arg))
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink, log.clone());
+
+        let mut data = JsonMap::new();
+        data.insert("marker".to_string(), JsonValue::Null);
+        dispatcher.event(Event::lifecycle(
+            "marker",
+            0,
+            "recording",
+            Tag::Prose,
+            data,
+            json!({"tokens": [{"text": "x", "t0_ms": null}]}),
+        ));
+        dispatcher.command("cmd", json!({"arg": null}));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+
+        let captured = logs.lock().unwrap().clone();
+        assert_eq!(
+            captured,
+            vec![
+                "event:true:nil:true:nil".to_string(),
+                "command:true:nil".to_string(),
+            ]
+        );
+        dispatcher.close();
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let state = rest.split_whitespace().next().unwrap_or("");
+        state != "Z" && state != "X"
+    }
+
+    fn read_pid(path: &Path) -> u32 {
+        std::fs::read_to_string(path).unwrap().trim().parse().unwrap()
+    }
+
+    #[test]
+    fn close_bounds_blocked_callbacks_and_kills_children() {
+        let dir = temp_dir("close-cancel");
+        let (log, logs) = capture_logs();
+        let run_sh = dir.join("run-sh.pid");
+        let run_sleep = dir.join("run-sleep.pid");
+        let spawn_sh = dir.join("spawn-sh.pid");
+        let runner = load_consumer(
+            &dir,
+            "runner",
+            &format!(
+                r#"
+                local vb = require("voice_bridge")
+                local started = false
+                return {{
+                  on_ops = function(ops)
+                    if started then return end
+                    started = true
+                    vb.log("runner-started")
+                    local r = vb.run({{"/bin/sh", "-c", "echo $$ > {run_sh}; sleep 30 & echo $! > {run_sleep}; wait"}})
+                    vb.log("runner-done:" .. tostring(r.error))
+                  end,
+                }}
+                "#,
+                run_sh = run_sh.display(),
+                run_sleep = run_sleep.display(),
+            ),
+            log.clone(),
+        );
+        let spawner = load_consumer(
+            &dir,
+            "spawner",
+            &format!(
+                r#"
+                local vb = require("voice_bridge")
+                local started = false
+                return {{
+                  on_ops = function(ops)
+                    if started then return end
+                    started = true
+                    vb.log("spawner-started")
+                    vb.spawn({{"/bin/sh", "-c", "echo $$ > {spawn_sh}; exec sleep 30"}}, {{}})
+                  end,
+                }}
+                "#,
+                spawn_sh = spawn_sh.display(),
+            ),
+            log.clone(),
+        );
+        let sleeper = load_consumer(
+            &dir,
+            "sleeper",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.log("sleeper-started")
+                vb.sleep(30)
+                vb.log("sleeper-done")
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Arc::new(Dispatcher::new(
+            vec![runner, spawner, sleeper],
+            sink,
+            log.clone(),
+        ));
+
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "go".to_string(),
+        });
+        assert!(wait_log(&logs, "runner-started", Duration::from_secs(2)));
+        assert!(wait_log(&logs, "spawner-started", Duration::from_secs(2)));
+        assert!(wait_log(&logs, "sleeper-started", Duration::from_secs(2)));
+        assert!(wait_until(Duration::from_secs(2), || {
+            run_sh.exists() && run_sleep.exists() && spawn_sh.exists()
+        }));
+
+        let closing = dispatcher.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            closing.close();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(7))
+            .expect("dispatcher.close() hung on blocked callbacks");
+        let pids = [
+            read_pid(&run_sh),
+            read_pid(&run_sleep),
+            read_pid(&spawn_sh),
+        ];
+        assert!(
+            wait_until(Duration::from_secs(2), || pids
+                .iter()
+                .all(|pid| !pid_alive(*pid))),
+            "child processes survived close: {pids:?}"
+        );
     }
 }

@@ -216,8 +216,7 @@ impl LuaHost {
             },
         );
 
-        let raw_config = lua
-            .to_value(&view)
+        let raw_config = json_to_lua(&lua, &view)
             .map_err(|e| format!("failed to serialize config: {e}"))?;
         let readonly_config = make_readonly(&lua, &raw_config)
             .map_err(|e| format!("failed to build config table: {e}"))?;
@@ -500,7 +499,7 @@ fn make_readonly(lua: &Lua, value: &Value) -> mlua::Result<Value> {
 
 /// Converts JSON to Lua, tagging each decoded table's metatable with
 /// `__vb_json_type = "array" | "object"` so plugins can tell `[]` from `{}`.
-fn json_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Value> {
+pub(crate) fn json_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Value> {
     let mark = |table: Table, kind: &str| -> mlua::Result<Value> {
         let metatable = lua.create_table()?;
         metatable.set("__vb_json_type", kind)?;
@@ -1057,5 +1056,34 @@ mod tests {
         assert_eq!(result.code, Some(0));
         assert!(result.error.is_none());
         assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn config_json_null_values_are_lua_nil() {
+        let dir = temp_dir("config-null");
+        let (log, _) = capture_logs();
+        let config = json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": [],
+            "capture_target": null,
+            "overlay_binds": null,
+            "nested": { "missing": null },
+        });
+        let host = LuaHost::new(config, log).unwrap();
+        let result: (bool, bool, bool, bool) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                return vb.config.capture_target == nil,
+                  vb.config.overlay_binds == nil,
+                  vb.config.nested.missing == nil,
+                  not vb.config.capture_target
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(result, (true, true, true, true));
     }
 }
