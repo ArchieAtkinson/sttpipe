@@ -8,9 +8,11 @@ import pytest
 from voice_bridge.daemon import marker_steps, type_steps
 from voice_bridge.wtype import Key, Text
 
+HELIX = shutil.which("hx")
+
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(shutil.which("helix") is None, reason="helix is not on PATH"),
+    pytest.mark.skipif(HELIX is None, reason="hx is not on PATH"),
 ]
 
 PREPARE = [Key("Escape"), Key("Escape"), Text("i")]
@@ -64,7 +66,7 @@ def run_helix(tmp_path, initial, pre="", steps=(), post="", read_path=None):
             "XDG_STATE_HOME": str(tmp_path / "state"),
         }
     )
-    child = pexpect.spawn("helix", ["doc.md"], cwd=tmp_path, env=env, encoding="utf-8", dimensions=(40, 120), timeout=15)
+    child = pexpect.spawn(HELIX, ["doc.md"], cwd=tmp_path, env=env, encoding="utf-8", dimensions=(40, 120), timeout=15)
     try:
         child.expect("doc.md")
         time.sleep(0.4)

@@ -191,7 +191,7 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 ## Development
 
 ```sh
-uv run pytest                # unit tests; integration tests skip without helix on PATH
+uv run pytest                # unit tests; integration tests skip without hx on PATH
 uv run pytest -m integration # real-Helix PTY fixtures for typography and markers
 ```
 
