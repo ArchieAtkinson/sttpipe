@@ -5,6 +5,12 @@ description = "Local streaming tagged dictation for Helix"
 requires-python = ">=3.12"
 dependencies = []
 
+[project.optional-dependencies]
+overlay = [
+  "pygobject>=3.50",
+  "pycairo>=1.26",
+]
+
 [project.scripts]
 voice-bridge = "voice_bridge.cli:main"
 
