@@ -100,10 +100,43 @@ binds {
 
 Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, error 220. The current tag's tone also plays when a session starts.
 
+## Floating overlay
+
+`voice-bridge overlay` opens a small, read-only panel in the bottom-right corner. It shows the session state and active tag, a live microphone-level meter, and the keybinds configured for display. The panel uses the Wayland layer shell, never takes keyboard focus, and passes pointer input through to the window below. It polls the daemon over the existing socket and shows `OFFLINE` when the daemon is not running.
+
+The overlay needs GTK4 and gtk4-layer-shell. The Nix dev shell supplies their build and runtime inputs; install the Python bindings once inside it:
+
+```sh
+uv sync --extra overlay
+uv run voice-bridge overlay
+```
+
+Start it separately from `serve`, for example with direnv from Niri so the GI typelibs are in the environment:
+
+```kdl
+spawn-at-startup "sh" "-c" "cd /home/archie/empty && direnv exec . .venv/bin/voice-bridge overlay"
+```
+
+The displayed binds default to the Niri binds above, but the overlay does not read Niri's configuration. If you use different binds, mirror them in `~/.config/voice-bridge/config.toml`:
+
+```toml
+overlay_binds = [
+  { keys = "Mod+Alt+V", label = "talk" },
+  { keys = "Mod+Alt+1", label = "prose" },
+  { keys = "Mod+Alt+2", label = "comment" },
+  { keys = "Mod+Alt+3", label = "thought" },
+  { keys = "Mod+Alt+Return", label = "paragraph" },
+  { keys = "Mod+Alt+M", label = "marker" },
+]
+```
+
+`status` includes `input_level` (0–1), the smoothed RMS level of the microphone signal. It measures amplitude, not detected speech, and is zero while idle.
+
 ## CLI
 
 ```
 voice-bridge serve
+voice-bridge overlay               # always-on-top status panel; run separately from serve
 voice-bridge session-toggle        # start capture / stop, finish the last segment, go idle
 voice-bridge end-paragraph         # finish the segment with a blank line; continue in prose
 voice-bridge tag {prose,comment,thought}
@@ -134,6 +167,7 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 | `stt_perf_log` | `false` |
 | `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` (buffered mode) |
 | `live_typing` | `true` |
+| `overlay_binds` | the six Niri binds above, as `{ keys, label }` tables |
 
 ## Operating rules and caveats
 
@@ -152,6 +186,7 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 - Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line with a blank line after, without stopping capture.
 - Marker: while recording, `Mod+Alt+M` finishes prior text, types `[M1] `, saves the spot in Helix's jumplist (`Space j`), logs the segment text and continues under the same tag; while idle it writes `[M1] ` immediately.
 - Cues for prose/comment/thought/marker/error are distinct. A worker/capture failure shows the error tone and returns to idle.
+- Overlay: starts offline without the daemon, reconnects when it appears, follows recording/idle and tag changes, shows a moving input meter only while recording, and leaves keyboard focus and clicks with Helix.
 
 ## Development
 

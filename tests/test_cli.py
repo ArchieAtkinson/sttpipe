@@ -39,6 +39,28 @@ def test_connection_error_returns_one(tmp_path, capsys):
     assert "voice-bridge:" in capsys.readouterr().err
 
 
+def test_overlay_runs_with_loaded_config(tmp_path, monkeypatch):
+    from voice_bridge import overlay
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('overlay_binds = [{ keys = "Ctrl+O", label = "overlay" }]\n', encoding="utf-8")
+    seen = []
+    monkeypatch.setattr(overlay, "run_overlay", lambda config: seen.append(config) or 0)
+    assert main(["--config", str(cfg), "overlay"]) == 0
+    assert seen[0].overlay_binds == (("Ctrl+O", "overlay"),)
+
+
+def test_overlay_dependency_error_is_reported(tmp_path, monkeypatch, capsys):
+    from voice_bridge import overlay
+
+    def unavailable(_config):
+        raise overlay.OverlayUnavailable("overlay needs GTK4")
+
+    monkeypatch.setattr(overlay, "run_overlay", unavailable)
+    assert main(["--config", str(tmp_path / "missing.toml"), "overlay"]) == 1
+    assert "voice-bridge: overlay needs GTK4" in capsys.readouterr().err
+
+
 def test_hook_commands_are_gone(cli_env, capsys):
     with pytest.raises(SystemExit):
         main([*cli_env, "hook"])

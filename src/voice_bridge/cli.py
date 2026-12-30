@@ -63,6 +63,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, default=None, help="path to config.toml")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
+    sub.add_parser("overlay")
     for name in _SIMPLE_COMMANDS:
         sub.add_parser(name)
     tag_parser = sub.add_parser("tag")
@@ -73,6 +74,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "serve":
         return _serve(config)
+    if args.command == "overlay":
+        from voice_bridge.overlay import OverlayUnavailable, run_overlay
+
+        try:
+            return run_overlay(config)
+        except OverlayUnavailable as exc:
+            print(f"voice-bridge: {exc}", file=sys.stderr)
+            return 1
 
     fields = {"tag": args.name} if args.command == "tag" else {}
     try:
