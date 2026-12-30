@@ -11,7 +11,7 @@ def test_defaults_without_config_file(config, tmp_path):
     assert config.markers_path == tmp_path / "state" / "voice-bridge" / "markers.md"
     assert config.capture_bin == "pw-record"
     assert config.capture_target is None
-    assert config.stt_worker_bin == "voice-bridge-stt-worker"
+    assert config.stt_worker_bin.endswith("voice-bridge-stt-worker")
     assert config.model_path == (
         tmp_path / "home" / ".local" / "share" / "com.pais.handy" / "models"
         / "nemotron-speech-streaming-en-0.6b-Q8_0.gguf"
@@ -53,7 +53,7 @@ def test_toml_overrides_and_tilde(config, tmp_path):
     assert cfg.stt_feed_ms == 80
     assert cfg.stt_backend == "vulkan"
     assert (cfg.stt_left_ms, cfg.stt_chunk_ms, cfg.stt_right_ms) == (5600, 320, 320)
-    assert cfg.stt_worker_bin == "voice-bridge-stt-worker"
+    assert cfg.stt_worker_bin.endswith("voice-bridge-stt-worker")
 
 
 def test_socket_fallback_without_xdg_runtime_dir(tmp_path, monkeypatch):

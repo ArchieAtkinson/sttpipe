@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 import tomllib
 from collections.abc import Mapping
@@ -10,6 +11,17 @@ from pathlib import Path
 DEFAULT_PLAYER_CMD = ("pw-play",)
 DEFAULT_MODEL_NAME = "nemotron-speech-streaming-en-0.6b-Q8_0.gguf"
 STREAM_MODES = ("cache_aware", "buffered")
+WORKER_RELATIVE_PATH = Path("native/stt-worker/target/release/voice-bridge-stt-worker")
+
+
+def resolve_worker_bin(binary: str = "voice-bridge-stt-worker") -> str:
+    """Resolve the cargo-built worker in this checkout when PATH has no copy."""
+    if shutil.which(binary):
+        return binary
+    candidate = Path(__file__).resolve().parents[2] / WORKER_RELATIVE_PATH
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return binary
 
 
 @dataclass(frozen=True)
@@ -54,7 +66,7 @@ def _default_config(env: Mapping[str, str]) -> Config:
         markers_path=state_home / "voice-bridge" / "markers.md",
         capture_bin="pw-record",
         capture_target=None,
-        stt_worker_bin="voice-bridge-stt-worker",
+        stt_worker_bin=resolve_worker_bin(),
         model_path=data_home / "com.pais.handy" / "models" / DEFAULT_MODEL_NAME,
         stt_stream_mode="cache_aware",
         stt_att_right=6,

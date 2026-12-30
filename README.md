@@ -125,7 +125,7 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 | `markers_path` | `$XDG_STATE_HOME/voice-bridge/markers.md` |
 | `capture_bin` | `pw-record` |
 | `capture_target` | unset (PipeWire default source) |
-| `stt_worker_bin` | `voice-bridge-stt-worker` |
+| `stt_worker_bin` | `native/stt-worker/target/release/voice-bridge-stt-worker` if built in this checkout, else `voice-bridge-stt-worker` on `PATH` |
 | `model_path` | `$XDG_DATA_HOME/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf` |
 | `stt_stream_mode` | `cache_aware` (`buffered` for Parakeet Unified) |
 | `stt_att_right` | `6` (480 ms lookahead for cache-aware) |

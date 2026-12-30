@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from voice_bridge.capture import PwRecordCapture
-from voice_bridge.config import Config, load_config
+from voice_bridge.config import Config, load_config, resolve_worker_bin
 from voice_bridge.cues import CuePlayer
 from voice_bridge.daemon import Daemon
 from voice_bridge.formatting import TAGS
@@ -25,7 +25,7 @@ def _serve(config: Config) -> int:
         capture=PwRecordCapture(config.capture_bin, config.capture_target),
         stt=SttProcess(
             [
-                config.stt_worker_bin,
+                resolve_worker_bin(config.stt_worker_bin),
                 "--model",
                 str(config.model_path),
                 "--backend",
