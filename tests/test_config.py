@@ -25,14 +25,8 @@ def test_defaults_without_config_file(config, tmp_path):
     assert config.stt_perf_log is False
     assert (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms) == (5600, 1040, 1040)
     assert config.live_typing is True
-    assert config.overlay_binds == (
-        ("Mod+Alt+V", "talk"),
-        ("Mod+Alt+1", "prose"),
-        ("Mod+Alt+2", "comment"),
-        ("Mod+Alt+3", "thought"),
-        ("Mod+Alt+Return", "paragraph"),
-        ("Mod+Alt+M", "marker"),
-    )
+    assert config.niri_config_path == tmp_path / "home" / ".config" / "niri" / "config.kdl"
+    assert config.overlay_binds is None
 
 
 def test_toml_overrides_and_tilde(config, tmp_path):
@@ -67,6 +61,16 @@ def test_toml_overrides_and_tilde(config, tmp_path):
     assert cfg.stt_perf_log is True
     assert (cfg.stt_left_ms, cfg.stt_chunk_ms, cfg.stt_right_ms) == (5600, 320, 320)
     assert cfg.stt_worker_bin.endswith("voice-bridge-stt-worker")
+
+
+def test_niri_config_path_overrides(config, tmp_path, monkeypatch):
+    from_env = tmp_path / "env-niri.kdl"
+    monkeypatch.setenv("NIRI_CONFIG", str(from_env))
+    assert load_config(tmp_path / "missing.toml").niri_config_path == from_env
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('niri_config_path = "~/custom-niri.kdl"\n', encoding="utf-8")
+    assert load_config(cfg_file).niri_config_path == tmp_path / "home" / "custom-niri.kdl"
 
 
 def test_overlay_binds_override(config, tmp_path):

@@ -68,7 +68,8 @@ class Config:
     stt_chunk_ms: int
     stt_right_ms: int
     live_typing: bool
-    overlay_binds: tuple[tuple[str, str], ...]
+    niri_config_path: Path
+    overlay_binds: tuple[tuple[str, str], ...] | None
 
 
 def _default_config(env: Mapping[str, str]) -> Config:
@@ -82,6 +83,10 @@ def _default_config(env: Mapping[str, str]) -> Config:
     state_home = Path(env.get("XDG_STATE_HOME", str(home / ".local" / "state")))
     cache_home = Path(env.get("XDG_CACHE_HOME", str(home / ".cache")))
     data_home = Path(env.get("XDG_DATA_HOME", str(home / ".local" / "share")))
+    config_home = Path(env.get("XDG_CONFIG_HOME", str(home / ".config")))
+    niri_config_path = Path(
+        env.get("NIRI_CONFIG") or str(config_home / "niri" / "config.kdl")
+    ).expanduser()
     return Config(
         socket_path=socket_path,
         wtype_bin="wtype",
@@ -102,7 +107,8 @@ def _default_config(env: Mapping[str, str]) -> Config:
         stt_chunk_ms=1040,
         stt_right_ms=1040,
         live_typing=True,
-        overlay_binds=DEFAULT_OVERLAY_BINDS,
+        niri_config_path=niri_config_path,
+        overlay_binds=None,
     )
 
 
@@ -122,7 +128,7 @@ def load_config(path: Path | None = None, env: Mapping[str, str] | None = None) 
         data = tomllib.load(fh)
 
     overrides: dict[str, object] = {}
-    for key in ("socket_path", "cue_dir", "markers_path", "model_path"):
+    for key in ("socket_path", "cue_dir", "markers_path", "model_path", "niri_config_path"):
         if key in data:
             overrides[key] = Path(str(data[key])).expanduser()
     for key in ("wtype_bin", "capture_bin", "stt_worker_bin", "stt_stream_mode", "stt_backend"):

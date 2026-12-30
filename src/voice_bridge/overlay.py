@@ -8,8 +8,9 @@ import traceback
 from dataclasses import dataclass
 from typing import Any
 
-from voice_bridge.config import Config
+from voice_bridge.config import DEFAULT_OVERLAY_BINDS, Config
 from voice_bridge.formatting import TAGS
+from voice_bridge.niri import read_niri_binds
 from voice_bridge.server import send_command
 
 POLL_INTERVAL_S = 0.08
@@ -129,6 +130,13 @@ def render_snapshot(snapshot: OverlaySnapshot) -> ViewState:
     return ViewState(f"IDLE · {snapshot.tag}", 0.0, "idle")
 
 
+def resolve_overlay_binds(config: Config) -> tuple[tuple[str, str], ...]:
+    if config.overlay_binds is not None:
+        return config.overlay_binds
+    binds = read_niri_binds(config.niri_config_path)
+    return binds or DEFAULT_OVERLAY_BINDS
+
+
 def fetch_snapshot(socket_path: Any, timeout: float = POLL_TIMEOUT_S) -> OverlaySnapshot:
     try:
         reply = send_command(socket_path, "status", timeout=timeout)
@@ -219,7 +227,7 @@ def run_overlay(config: Config) -> int:
             binds.set_row_spacing(4)
             binds.set_column_spacing(18)
             binds.set_margin_top(4)
-            for row, (keys, label) in enumerate(config.overlay_binds):
+            for row, (keys, label) in enumerate(resolve_overlay_binds(config)):
                 key_label = Gtk.Label(label=keys)
                 key_label.set_xalign(0.0)
                 key_label.add_css_class("key")

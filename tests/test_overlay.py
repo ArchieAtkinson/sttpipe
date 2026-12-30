@@ -1,11 +1,14 @@
 import math
+from dataclasses import replace
 
 import pytest
+from voice_bridge.config import DEFAULT_OVERLAY_BINDS
 from voice_bridge.overlay import (
     OFFLINE,
     OverlaySnapshot,
     fetch_snapshot,
     render_snapshot,
+    resolve_overlay_binds,
     smooth_meter,
     snapshot_from_reply,
 )
@@ -89,6 +92,39 @@ def test_smooth_meter_decays_toward_zero_and_snaps():
 def test_smooth_meter_snaps_when_effectively_at_target():
     assert smooth_meter(0.9995, 1.0, 0.016) == 1.0
     assert smooth_meter(0.800, 0.8, 0.016) == 0.8
+
+
+def test_overlay_binds_come_from_niri_config(config, tmp_path):
+    niri = tmp_path / "config.kdl"
+    niri.write_text(
+        'binds {\n    Ctrl+D { spawn "voice-bridge" "session-toggle"; }\n'
+        '    Ctrl+M { spawn "voice-bridge" "marker"; }\n}\n',
+        encoding="utf-8",
+    )
+    cfg = replace(config, niri_config_path=niri, overlay_binds=None)
+    assert resolve_overlay_binds(cfg) == (("Ctrl+D", "talk"), ("Ctrl+M", "marker"))
+
+
+def test_explicit_overlay_binds_override_niri_config(config, tmp_path):
+    niri = tmp_path / "config.kdl"
+    niri.write_text(
+        'binds { Ctrl+M { spawn "voice-bridge" "marker"; } }\n', encoding="utf-8"
+    )
+    cfg = replace(
+        config,
+        niri_config_path=niri,
+        overlay_binds=(("Ctrl+O", "overlay"),),
+    )
+    assert resolve_overlay_binds(cfg) == (("Ctrl+O", "overlay"),)
+
+
+def test_missing_niri_binds_fall_back_to_defaults(config, tmp_path):
+    cfg = replace(
+        config,
+        niri_config_path=tmp_path / "missing.kdl",
+        overlay_binds=None,
+    )
+    assert resolve_overlay_binds(cfg) == DEFAULT_OVERLAY_BINDS
 
 
 def test_fetch_without_daemon_is_offline(tmp_path):

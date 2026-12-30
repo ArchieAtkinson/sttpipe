@@ -117,16 +117,14 @@ uv run voice-bridge serve --overlay
 spawn-at-startup "sh" "-c" "cd /home/archie/empty && direnv exec . .venv/bin/voice-bridge serve --overlay"
 ```
 
-The displayed binds default to the Niri binds above, but the overlay does not read Niri's configuration. If you use different binds, mirror them in `~/.config/voice-bridge/config.toml`:
+The overlay reads its keybinds from the Niri config (`$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl`, following top-level `include` files). It picks out `spawn` / `spawn-sh` binds that run `voice-bridge` with `session-toggle`, `tag`, `end-paragraph` or `marker`, and labels them `talk`, the tag name, `paragraph` and `marker`. If no matching binds are found, it falls back to the six binds above.
+
+To override what the overlay displays, set `overlay_binds` explicitly in `~/.config/voice-bridge/config.toml`; an explicit list, including an empty one, replaces the Niri lookup:
 
 ```toml
 overlay_binds = [
   { keys = "Mod+Alt+V", label = "talk" },
   { keys = "Mod+Alt+1", label = "prose" },
-  { keys = "Mod+Alt+2", label = "comment" },
-  { keys = "Mod+Alt+3", label = "thought" },
-  { keys = "Mod+Alt+Return", label = "paragraph" },
-  { keys = "Mod+Alt+M", label = "marker" },
 ]
 ```
 
@@ -167,7 +165,8 @@ voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 | `stt_perf_log` | `false` |
 | `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` (buffered mode) |
 | `live_typing` | `true` |
-| `overlay_binds` | the six Niri binds above, as `{ keys, label }` tables |
+| `niri_config_path` | `$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl` |
+| `overlay_binds` | unset: read matching binds from Niri; explicit `{ keys, label }` tables override |
 
 ## Operating rules and caveats
 
