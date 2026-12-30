@@ -209,7 +209,10 @@ mod tests {
         let loaded = load_plugins(&config, log).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "helix");
-        assert_eq!(loaded[0].roles, PluginRoles::default());
+        assert_eq!(loaded[0].roles, PluginRoles {
+            transformer: false,
+            consumer: true,
+        });
         assert!(embedded_source("helix").unwrap().contains("return"));
         assert!(embedded_source("unknown").is_none());
         assert!(resolve_source(&empty_dir, "missing").is_err());
