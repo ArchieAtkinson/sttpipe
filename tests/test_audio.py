@@ -16,7 +16,7 @@ class FakeProc:
 
     def wait(self, timeout=None):
         self.waits.append(timeout)
-        if self.hang and len([w for w in self.waits if w is not None]) == 1:
+        if self.hang and len(self.waits) == 1:
             raise subprocess.TimeoutExpired("pw-cat", timeout)
         return 0
 
