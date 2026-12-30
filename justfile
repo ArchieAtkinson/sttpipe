@@ -37,11 +37,11 @@ test-integration: build
     {{pytest}} tests/integration -m integration
 
 # Run the daemon; extra args go to `serve` (e.g. just serve -- --overlay).
-serve *args: build
+serve *args: all
     {{bin}} serve {{args}}
 
 # Run the daemon with the floating overlay.
-serve-overlay: build
+serve-overlay: all
     {{bin}} serve --overlay
 
 # Run the standalone overlay.
