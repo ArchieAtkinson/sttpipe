@@ -10,6 +10,34 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
+fn send_signal(pid: u32, signal: i32) {
+    unsafe {
+        kill(pid as i32, signal);
+    }
+}
+
+fn wait_with_timeout(proc: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match proc.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 pub struct SttCallbacks {
     pub on_update: Arc<dyn Fn(u64, String, String, Vec<SttToken>) + Send + Sync>,
     pub on_final: Arc<dyn Fn(u64, String, Vec<SttToken>) + Send + Sync>,
@@ -153,25 +181,12 @@ impl SttProcess {
             join_with_timeout(writer, Duration::from_secs(1));
         }
         if let Some(mut proc) = self.proc.take() {
-            let deadline = Instant::now() + Duration::from_secs(1);
-            let mut exited = false;
-            loop {
-                match proc.try_wait() {
-                    Ok(Some(_)) => {
-                        exited = true;
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(_) => break,
+            if !wait_with_timeout(&mut proc, Duration::from_secs(1)) {
+                send_signal(proc.id(), SIGTERM);
+                if !wait_with_timeout(&mut proc, Duration::from_secs(1)) {
+                    send_signal(proc.id(), SIGKILL);
+                    let _ = proc.wait();
                 }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            if !exited {
-                let _ = proc.kill();
-                let _ = proc.wait();
             }
         }
         if let Some(reader) = self.reader.take() {
@@ -311,6 +326,9 @@ fn read_loop(stdout: ChildStdout, closing: Arc<AtomicBool>, callbacks: SttCallba
 }
 
 fn dispatch_event(event: &Value, callbacks: &SttCallbacks) -> Result<Option<String>, String> {
+    if !event.is_object() {
+        return Err(format!("bad stt event: expected object, got {event}"));
+    }
     match event.get("event").and_then(Value::as_str) {
         Some("ready") => {
             if let Some(on_ready) = &callbacks.on_ready {
@@ -657,6 +675,23 @@ for line in sys.stdin:
     #[test]
     fn non_json_line_reports_bad_stt_event_once() {
         let script = TempScript::new("worker.py", "import sys\nprint('not json', flush=True)\nsys.stdin.read()\n");
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let (callbacks, rx) = error_callbacks(errors.clone());
+        let mut worker = SttProcess::new(script.command(), no_log());
+        worker.start(callbacks).unwrap();
+        let message = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(message.contains("bad stt event"), "message: {message}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(errors.lock().unwrap().len(), 1);
+        worker.close();
+    }
+
+    #[test]
+    fn non_object_json_line_reports_bad_stt_event_once() {
+        let script = TempScript::new(
+            "worker.py",
+            "import sys\nprint('[1, 2]', flush=True)\nsys.stdin.read()\n",
+        );
         let errors = Arc::new(Mutex::new(Vec::new()));
         let (callbacks, rx) = error_callbacks(errors.clone());
         let mut worker = SttProcess::new(script.command(), no_log());

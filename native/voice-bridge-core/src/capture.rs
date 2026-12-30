@@ -3,6 +3,35 @@ use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
+fn send_signal(child: &Child, signal: i32) {
+    unsafe {
+        kill(child.id() as i32, signal);
+    }
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 
 pub const SAMPLE_RATE: u32 = 16000;
 pub const BYTES_PER_SAMPLE: usize = 4;
@@ -132,8 +161,11 @@ impl PwRecordCapture {
         if let Some(running) = self.running.take() {
             running.stop.store(true, Ordering::SeqCst);
             if let Ok(mut child) = running.child.lock() {
-                let _ = child.kill();
-                let _ = child.wait();
+                send_signal(&child, SIGTERM);
+                if !wait_with_timeout(&mut child, Duration::from_secs(2)) {
+                    send_signal(&child, SIGKILL);
+                    let _ = child.wait();
+                }
             }
             let _ = running.thread.join();
         }
