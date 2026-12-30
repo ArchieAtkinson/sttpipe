@@ -67,7 +67,13 @@ def test_socket_fallback_without_xdg_runtime_dir(tmp_path, monkeypatch):
     assert cfg.socket_path.name == f"voice-bridge-{os.getuid()}.sock"
 
 
-def test_plugin_and_hook_defaults(config, tmp_path):
+def test_plugin_and_hook_defaults(tmp_path, monkeypatch):
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config = load_config(tmp_path / "missing.toml")
     assert config.plugin_dir == tmp_path / "home" / ".config" / "voice-bridge" / "plugins"
     assert config.plugins == ()
     assert config.editor == "helix"
