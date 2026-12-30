@@ -1,0 +1,3 @@
+[workspace]
+members = ["stt-worker", "voice-bridge-core"]
+resolver = "2"
