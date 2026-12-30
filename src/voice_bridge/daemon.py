@@ -11,6 +11,7 @@ from typing import Any
 from voice_bridge.capture import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioFrame, frame_samples
 from voice_bridge.config import Config
 from voice_bridge.formatting import TAGS
+from voice_bridge.hooks import HookRunner
 from voice_bridge.output import SegmentOutput
 from voice_bridge.pipeline import TextPipeline
 from voice_bridge.plugin_api import Action, EditorPlugin, SttToken, TextPlugin, Token
@@ -66,6 +67,7 @@ class Daemon:
         log: Callable[[str], None] | None = None,
         stt_factory: Callable[[], Any] | None = None,
         plugins: Sequence[TextPlugin] = (),
+        hooks: HookRunner | None = None,
     ) -> None:
         self.config = config
         self.capture = capture
@@ -76,8 +78,19 @@ class Daemon:
         self.markers = markers
         self._now = now or datetime.now
         self._log = log or _stderr_log
+        self._closed = False
         self.pipeline = TextPipeline(plugins, log=self._log)
         self.timeline = Timeline()
+        self.hooks = (
+            hooks
+            if hooks is not None
+            else HookRunner(
+                self.config.hooks,
+                self.config.hook_timeout_ms / 1000,
+                on_actions=self._on_hook_actions,
+                log=self._log,
+            )
+        )
         self._lock = threading.RLock()
         self.state = IDLE
         self._tag = "prose"
@@ -132,6 +145,23 @@ class Daemon:
         with self._lock:
             for action in actions:
                 self._apply_action(action)
+
+    def _on_hook_actions(self, actions: list[Action]) -> None:
+        with self._lock:
+            if not self._closed:
+                self._apply_actions(actions)
+
+    def _fire_hook(self, event: str, at_sample: int, **data: Any) -> None:
+        payload = {
+            "event": event,
+            "at_sample": at_sample,
+            "at_ms": at_sample / 16.0,
+            "state": self.state,
+            "tag": self._tag,
+            "data": data,
+            "timeline": self.timeline.payload(),
+        }
+        self.hooks.fire(event, payload)
 
     def _open_segment(self, kind: str) -> Segment | None:
         segment = self._segment
@@ -250,12 +280,14 @@ class Daemon:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self._stop_capture()
             self._accepting_audio = False
         try:
             self.stt.close()
         except Exception:
             pass
+        self.hooks.close()
 
     def _ensure_stt(self) -> None:
         if self._stt_error is not None:
@@ -481,6 +513,15 @@ class Daemon:
                     marker=boundary.marker,
                     next_tag=boundary.next_tag,
                 )
+                self._fire_hook(
+                    "segment_final",
+                    boundary.at_sample,
+                    segment=segment.id,
+                    tag=segment.tag,
+                    text=text,
+                    marker=boundary.marker,
+                    next_tag=boundary.next_tag,
+                )
                 if segment.output.content:
                     output += "\n\n" if boundary.paragraph_end else " "
                 self._type_for_segment(segment, output)
@@ -500,6 +541,9 @@ class Daemon:
                     self._queued_audio.clear()
                     self._stopping = False
                     self._accepting_audio = False
+                    self._fire_hook(
+                        "session_stop", boundary.at_sample, tag=segment.tag
+                    )
                     self._log(f"segment {segment.id} committed; session stopped")
                     return
 
@@ -541,13 +585,18 @@ class Daemon:
                     self.stt.begin(self._segment.id, self._stream_spec())
                     self._start_capture()
                     self.timeline.event("session_start", 0, tag=self._tag)
+                    self._fire_hook("session_start", 0, tag=self._tag)
                     self.timeline.event("session_toggle", 0, action="start")
+                    self._fire_hook("session_toggle", 0, action="start")
                     self.cues.play(self._tag)
                     self._log(f"session started tag={self._tag}")
                     return self._reply(True)
                 if self.state == RECORDING and not self._stopping:
                     self._stopping = True
                     self.timeline.event(
+                        "session_toggle", self._captured_samples, action="stop"
+                    )
+                    self._fire_hook(
                         "session_toggle", self._captured_samples, action="stop"
                     )
                     self._add_boundary(
@@ -574,6 +623,7 @@ class Daemon:
                 if self.state != RECORDING or self._stopping:
                     return self._reply(True)
                 self.timeline.event("end_paragraph", self._captured_samples)
+                self._fire_hook("end_paragraph", self._captured_samples)
                 self._tag = "prose"
                 self._add_boundary(
                     Boundary(at_sample=self._captured_samples, next_tag="prose", paragraph_end=True)
@@ -591,12 +641,14 @@ class Daemon:
                     if name != self._tag:
                         self._tag = name
                         self.timeline.event("tag", 0, name=name)
+                        self._fire_hook("tag", 0, name=name)
                         self.cues.play(name)
                     return self._reply(True)
                 if self._stopping or name == self._tag:
                     return self._reply(True)
                 self._tag = name
                 self.timeline.event("tag", self._captured_samples, name=name)
+                self._fire_hook("tag", self._captured_samples, name=name)
                 self.cues.play(name)
                 self._add_boundary(
                     Boundary(at_sample=self._captured_samples, next_tag=name, paragraph_end=False)
@@ -611,6 +663,7 @@ class Daemon:
                 if self.state != RECORDING:
                     number = self.markers.next_number()
                     self.timeline.event("marker", 0, number=number)
+                    self._fire_hook("marker", 0, number=number)
                     self.cues.play("marker")
                     self._write_marker(number, self._tag, "")
                     self._log(f"marker M{number} written while idle")
@@ -619,6 +672,7 @@ class Daemon:
                     return self._reply(True)
                 number = self.markers.next_number()
                 self.timeline.event("marker", self._captured_samples, number=number)
+                self._fire_hook("marker", self._captured_samples, number=number)
                 self.cues.play("marker")
                 self._add_boundary(
                     Boundary(

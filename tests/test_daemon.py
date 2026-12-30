@@ -910,3 +910,79 @@ def test_daemon_records_original_tokens_before_plugins(make):
     assert injector.text == "HELLO WORLD"
     tokens = daemon.timeline.payload()["tokens"]
     assert [t["text"] for t in tokens] == ["Hello ", "world"]
+
+
+def test_hook_event_payload_includes_timeline(make, tmp_path):
+    import json, sys, time
+    from voice_bridge.plugin_api import SttToken
+    capture_file = tmp_path / "payload.json"
+    script = tmp_path / "hook.py"
+    script.write_text(
+        "import json, pathlib, sys\n"
+        "p = json.load(sys.stdin)\n"
+        f"pathlib.Path({str(capture_file)!r}).write_text(json.dumps(p))\n",
+        encoding="utf-8",
+    )
+    daemon, capture, stt, injector, _, _ = make(hooks={"tag": (f"{sys.executable} {script}",)})
+    start(daemon, capture)
+    capture.emit(8000)
+    stt.update("hello", tokens=[SttToken("Hello", 0, 500)])
+    daemon.tag("thought")
+    deadline = time.time() + 5
+    while time.time() < deadline and not capture_file.exists():
+        time.sleep(0.05)
+    payload = json.loads(capture_file.read_text())
+    assert payload["event"] == "tag"
+    assert payload["at_sample"] == 8000
+    assert payload["timeline"]["tokens"][0]["text"] == "hello"
+    assert payload["timeline"]["events"][-1]["name"] == "tag"
+
+
+def test_hook_append_action_types_into_open_segment(make, tmp_path):
+    import json, sys, time
+    script = tmp_path / "hook.py"
+    script.write_text(
+        "import json\n"
+        "print(json.dumps([{'op': 'append', 'text': 'hello'}]))\n",
+        encoding="utf-8",
+    )
+    daemon, capture, stt, injector, _, _ = make(
+        hooks={"session_start": (f"{sys.executable} {script}",)}
+    )
+    start(daemon, capture)
+    deadline = time.time() + 5
+    while time.time() < deadline and "hello" not in injector.text:
+        time.sleep(0.05)
+    assert "hello" in injector.text
+
+
+def test_trigger_hook_action_changes_tag(make, tmp_path):
+    import json, sys, time
+    script = tmp_path / "hook.py"
+    script.write_text(
+        "import json\n"
+        "print(json.dumps([{'op': 'trigger', 'command': 'tag', 'args': {'name': 'comment'}}]))\n",
+        encoding="utf-8",
+    )
+    daemon, capture, stt, injector, _, _ = make(
+        hooks={"session_start": (f"{sys.executable} {script}",)}
+    )
+    start(daemon, capture)
+    deadline = time.time() + 5
+    while time.time() < deadline and daemon.status()["tag"] != "comment":
+        time.sleep(0.05)
+    assert daemon.status()["tag"] == "comment"
+
+
+def test_failed_hook_does_not_break_session(make, tmp_path):
+    import sys
+    script = tmp_path / "fail.py"
+    script.write_text("import sys; sys.exit(4)\n", encoding="utf-8")
+    daemon, capture, stt, injector, _, _ = make(
+        hooks={"tag": (f"{sys.executable} {script}",)}
+    )
+    start(daemon, capture)
+    capture.emit(8000)
+    daemon.tag("thought")
+    assert daemon.status()["state"] == "recording"
+    assert daemon.status()["tag"] == "thought"
