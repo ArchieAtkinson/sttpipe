@@ -34,9 +34,21 @@
             ];
           };
           cargoRoot = "native";
+          buildAndTestSubdir = "native";
           cargoLock.lockFile = ./native/Cargo.lock;
-          cargoBuildFlags = [ "-p" "voice-bridge" ];
+          cargoBuildFlags = [ "--workspace" ];
+          nativeBuildInputs = [
+            pkgs.cmake
+            pkgs.ninja
+            pkgs.pkg-config
+          ];
           doCheck = false;
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 target/release/voice-bridge $out/bin/voice-bridge
+            install -Dm755 target/release/voice-bridge-stt-worker $out/bin/voice-bridge-stt-worker
+            runHook postInstall
+          '';
         };
     in
     {
@@ -44,9 +56,13 @@
         pkgs:
         let
           voice-bridge = mkVoiceBridge pkgs;
+          voice-bridge-stt-worker = pkgs.runCommand "voice-bridge-stt-worker-0.1.0" { } ''
+            mkdir -p $out/bin
+            ln -s ${voice-bridge}/bin/voice-bridge-stt-worker $out/bin/voice-bridge-stt-worker
+          '';
         in
         {
-          inherit voice-bridge;
+          inherit voice-bridge voice-bridge-stt-worker;
           default = voice-bridge;
         }
       );

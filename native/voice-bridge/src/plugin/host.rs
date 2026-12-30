@@ -4,6 +4,7 @@ use serde_json::Value as JsonValue;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::os::unix::process::CommandExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -87,6 +88,7 @@ pub struct HostShared {
     job_handler: Mutex<Option<JobHandlerFn>>,
     next_job: AtomicU64,
     active_jobs: AtomicU64,
+    cancelled: AtomicBool,
 }
 
 impl HostShared {
@@ -100,6 +102,7 @@ impl HostShared {
             job_handler: Mutex::new(None),
             next_job: AtomicU64::new(0),
             active_jobs: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
         }
     }
 
@@ -136,6 +139,27 @@ impl HostShared {
         self.active_jobs.load(Ordering::SeqCst)
     }
 
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn wait_no_jobs(&self, deadline: Instant) -> bool {
+        loop {
+            if self.active_jobs() == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+        }
+    }
+
     fn fail(&self, message: &str) {
         self.fatal_flag.store(true, Ordering::SeqCst);
         *self.fatal_message.lock().unwrap() = Some(message.to_string());
@@ -150,6 +174,9 @@ impl HostShared {
     }
 
     fn deliver_job(&self, job: Job, result: JobResult) {
+        if self.is_cancelled() {
+            return;
+        }
         let handler = self.job_handler.lock().unwrap().clone();
         if let Some(handler) = handler {
             handler(job, result);
@@ -216,8 +243,7 @@ impl LuaHost {
             },
         );
 
-        let raw_config = lua
-            .to_value(&view)
+        let raw_config = json_to_lua(&lua, &view)
             .map_err(|e| format!("failed to serialize config: {e}"))?;
         let readonly_config = make_readonly(&lua, &raw_config)
             .map_err(|e| format!("failed to build config table: {e}"))?;
@@ -369,18 +395,28 @@ fn build_module(
     paths.set("plugin_dir", plugin_dir.to_string_lossy().into_owned())?;
     module.set("paths", paths)?;
 
+    let sleep_shared = shared.clone();
     module.set(
         "sleep",
-        lua.create_function(|_, seconds: f64| -> mlua::Result<()> {
+        lua.create_function(move |_, seconds: f64| -> mlua::Result<()> {
             if !seconds.is_finite() || seconds < 0.0 {
                 return Err(mlua::Error::RuntimeError(
                     "sleep seconds must be a non-negative number".to_string(),
                 ));
             }
-            let duration = Duration::try_from_secs_f64(seconds).map_err(|_| {
+            let mut remaining = Duration::try_from_secs_f64(seconds).map_err(|_| {
                 mlua::Error::RuntimeError("sleep seconds out of range".to_string())
             })?;
-            std::thread::sleep(duration);
+            while !remaining.is_zero() {
+                if sleep_shared.is_cancelled() {
+                    return Err(mlua::Error::RuntimeError(
+                        "cancelled during shutdown".to_string(),
+                    ));
+                }
+                let slice = remaining.min(Duration::from_millis(25));
+                std::thread::sleep(slice);
+                remaining = remaining.saturating_sub(slice);
+            }
             Ok(())
         })?,
     )?;
@@ -402,12 +438,13 @@ fn build_module(
         })?,
     )?;
 
+    let run_shared = shared.clone();
     module.set(
         "run",
         lua.create_function(
-            |lua, (argv, opts): (Vec<String>, Option<Table>)| -> mlua::Result<Table> {
+            move |lua, (argv, opts): (Vec<String>, Option<Table>)| -> mlua::Result<Table> {
                 let opts = parse_run_options(opts.as_ref())?;
-                let result = run_process(&argv, &opts);
+                let result = run_process_cancellable(&argv, &opts, Some(&run_shared.cancelled));
                 result_to_lua(lua, &result)
             },
         )?,
@@ -427,7 +464,8 @@ fn build_module(
                 let shared = spawn_shared.clone();
                 spawn_shared.active_jobs.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
-                    let result = run_process(&job.argv, &opts);
+                    let result =
+                        run_process_cancellable(&job.argv, &opts, Some(&shared.cancelled));
                     shared.deliver_job(job, result);
                     shared.active_jobs.fetch_sub(1, Ordering::SeqCst);
                 });
@@ -500,7 +538,7 @@ fn make_readonly(lua: &Lua, value: &Value) -> mlua::Result<Value> {
 
 /// Converts JSON to Lua, tagging each decoded table's metatable with
 /// `__vb_json_type = "array" | "object"` so plugins can tell `[]` from `{}`.
-fn json_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Value> {
+pub(crate) fn json_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Value> {
     let mark = |table: Table, kind: &str| -> mlua::Result<Value> {
         let metatable = lua.create_table()?;
         metatable.set("__vb_json_type", kind)?;
@@ -582,8 +620,31 @@ pub fn result_to_lua_table(lua: &Lua, result: &JobResult) -> mlua::Result<Table>
     result_to_lua(lua, result)
 }
 
+fn terminate_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Runs an external process, capturing stdout/stderr with an optional timeout.
+#[allow(dead_code)]
 pub fn run_process(argv: &[String], opts: &RunOptions) -> JobResult {
+    run_process_cancellable(argv, opts, None)
+}
+
+fn run_process_cancellable(
+    argv: &[String],
+    opts: &RunOptions,
+    cancel: Option<&AtomicBool>,
+) -> JobResult {
     let error_result = |message: String| JobResult {
         stdout: String::new(),
         stderr: String::new(),
@@ -591,8 +652,13 @@ pub fn run_process(argv: &[String], opts: &RunOptions) -> JobResult {
         timed_out: false,
         error: Some(message),
     };
+    let is_cancelled =
+        || cancel.is_some_and(|flag| flag.load(Ordering::SeqCst));
     if argv.is_empty() {
         return error_result("empty command".to_string());
+    }
+    if is_cancelled() {
+        return error_result("cancelled during shutdown".to_string());
     }
 
     let mut command = std::process::Command::new(&argv[0]);
@@ -605,6 +671,15 @@ pub fn run_process(argv: &[String], opts: &RunOptions) -> JobResult {
         for (key, value) in env {
             command.env(key, value);
         }
+    }
+    #[cfg(unix)]
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 
     let mut child = match command.spawn() {
@@ -627,9 +702,15 @@ pub fn run_process(argv: &[String], opts: &RunOptions) -> JobResult {
         .timeout_ms
         .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut wait_error: Option<String> = None;
     let mut status = None;
     loop {
+        if is_cancelled() {
+            terminate_child(&mut child);
+            cancelled = true;
+            break;
+        }
         match child.try_wait() {
             Ok(Some(exit)) => {
                 status = Some(exit);
@@ -638,8 +719,7 @@ pub fn run_process(argv: &[String], opts: &RunOptions) -> JobResult {
             Ok(None) => {
                 if let Some(deadline) = deadline {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        terminate_child(&mut child);
                         timed_out = true;
                         break;
                     }
@@ -647,15 +727,14 @@ pub fn run_process(argv: &[String], opts: &RunOptions) -> JobResult {
                 std::thread::sleep(Duration::from_millis(2));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child(&mut child);
                 wait_error = Some(err.to_string());
                 break;
             }
         }
     }
 
-    let collect_timeout = if timed_out {
+    let collect_timeout = if timed_out || cancelled || wait_error.is_some() {
         Duration::from_millis(200)
     } else {
         Duration::from_secs(5)
@@ -672,7 +751,11 @@ pub fn run_process(argv: &[String], opts: &RunOptions) -> JobResult {
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
         code: status.and_then(|s| s.code()),
         timed_out,
-        error: wait_error,
+        error: if cancelled {
+            Some("cancelled during shutdown".to_string())
+        } else {
+            wait_error
+        },
     }
 }
 
@@ -1057,5 +1140,34 @@ mod tests {
         assert_eq!(result.code, Some(0));
         assert!(result.error.is_none());
         assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn config_json_null_values_are_lua_nil() {
+        let dir = temp_dir("config-null");
+        let (log, _) = capture_logs();
+        let config = json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": [],
+            "capture_target": null,
+            "overlay_binds": null,
+            "nested": { "missing": null },
+        });
+        let host = LuaHost::new(config, log).unwrap();
+        let result: (bool, bool, bool, bool) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                return vb.config.capture_target == nil,
+                  vb.config.overlay_binds == nil,
+                  vb.config.nested.missing == nil,
+                  not vb.config.capture_target
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(result, (true, true, true, true));
     }
 }

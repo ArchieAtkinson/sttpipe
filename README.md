@@ -47,7 +47,7 @@ cargo build --release -p voice-bridge-stt-worker --manifest-path native/Cargo.to
 # cargo build --release -p voice-bridge-stt-worker --manifest-path native/Cargo.toml --features vulkan
 ```
 
-The binary is at `native/target/release/voice-bridge` (or `nix build` exposes `packages.<system>.voice-bridge`). Point `stt_worker_bin` at the worker binary, or install it on `PATH`. Add to `~/.config/voice-bridge/config.toml`:
+The binary is at `native/target/release/voice-bridge` (or `nix build` exposes `packages.<system>.voice-bridge`, which installs both `voice-bridge` and `voice-bridge-stt-worker`; `packages.<system>.voice-bridge-stt-worker` exposes the worker alone). `voice-bridge` looks for the worker on `PATH`, next to its own executable, or at `native/target/release/voice-bridge-stt-worker`; point `stt_worker_bin` at it explicitly if needed. Add to `~/.config/voice-bridge/config.toml`:
 
 ```toml
 stt_worker_bin = "/home/archie/empty/native/target/release/voice-bridge-stt-worker"
