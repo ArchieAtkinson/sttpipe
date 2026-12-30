@@ -1,6 +1,6 @@
 # voice-bridge
 
-A thin local layer on top of **Handy** for tagged voice dictation into Helix. Handy does all listening (capture, Live Preview, final transcription, paste); voice-bridge decides how each finished utterance is written into the Markdown — **prose**, **thought** or **comment** — and injects numbered markers.
+A thin local layer on top of **Handy** for tagged voice dictation into Helix. Handy does all listening (capture, Live Preview, final transcription); voice-bridge decides how each finished utterance is written into the Markdown — **prose**, **thought** or **comment** — writes it with `wtype`, and injects numbered markers.
 
 No own speech model, no spoken command mode, no LLM.
 
@@ -12,10 +12,10 @@ No own speech model, no spoken command mode, no LLM.
 - `end-paragraph` commits the current chunk with a blank line, restarts Handy, and resets the tag to prose.
 - The talk key toggles a **session**: idle → start Handy recording (plays the current tag's tone); recording → stop, commit the paragraph, end session.
 - While no session is active the hook returns Handy's text untouched, so normal Handy use in other apps is unaffected.
-- **Insert preparation (no Helix keybinds):** before every non-empty commit (just before Handy pastes) and before every marker, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode `Esc` returns to normal at the same caret and `i` re-enters insert there; from normal/select mode the `Esc` presses leave the caret alone and `i` enters insert at the caret. So Helix is always in insert mode when text arrives.
-- **Pasting:** Handy pastes formatted chunks with its **`Shift+Insert`** paste method, and markers are pasted via clipboard + `Shift+Insert`. In Ghostty that reaches Helix as a terminal bracketed paste; in insert mode Helix inserts it literally with the caret after the pasted text, so chunk order is preserved. Set Handy's **Paste Method** to `Shift+Insert` (the Linux default). Keep Helix focused.
+- **Insert preparation (no Helix keybinds):** before every non-empty chunk and every marker, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode `Esc` returns to normal at the same caret and `i` re-enters insert there; from normal/select mode the `Esc` presses leave the caret alone and `i` enters insert at the caret. So Helix is always in insert mode when text arrives.
+- **Text insertion:** the daemon types the formatted chunk itself with `wtype` (`Text` steps, `Return` for newlines) and returns empty to Handy's hook, so Handy skips its own paste while a session is active. Ordering is fully controlled by the daemon and does not depend on Handy's paste method. An idle pass-through commit still returns Handy's text untouched, so normal Handy paste works as usual. Handy's Paste Method (Direct or Shift+Insert) therefore only matters for that idle/fallback path. Keep Helix focused.
 - `end-paragraph` and tag switches auto-restart Handy `restart_delay_ms` (default 150 ms) after the hook commits.
-- **Empty transcripts:** Handy skips the hook when the transcript is empty. If no hook arrives within `empty_restart_ms` (default 2.5 s, or 1.5× the last stop→hook latency), the daemon assumes empty, restarts Handy anyway, and keeps the undelivered chunk (tag, boundary, pending markers) as a *late slot* for `late_hook_window_s` (default 10 s). A slow hook arriving later is still formatted and pasted; recording continues.
+- **Empty transcripts:** Handy skips the hook when the transcript is empty. If no hook arrives within `empty_restart_ms` (default 2.5 s, or 1.5× the last stop→hook latency), the daemon assumes empty, restarts Handy anyway, and keeps the undelivered chunk (tag, boundary) as a *late slot* for `late_hook_window_s` (default 10 s). A slow hook arriving later is still formatted and typed while recording continues. If a marker was awaiting that chunk, the marker is written at fallback time with `(no utterance)`.
 - `serve` logs stop, hook-commit latency, restart and fallback events to stderr so you can see where the gap is spent.
 
 ### Output formats
@@ -36,19 +36,20 @@ Empty transcript → empty output (state transitions still happen).
 
 ### Markers
 
-- Marker key first sends the insert preparation (`Esc`, `Esc`, `i`), copies `[M<n>]` to the clipboard, sends `Shift+Insert` (bracketed paste → the token is inserted with the caret right after it), restores the previous clipboard text after `clipboard_restore_delay_ms`, then sends `Escape`, `Ctrl-s` (saves that selection to Helix's jumplist), `i` (back in insert at the same caret after the marker). Works from normal, select or insert mode.
-- Numbers persist in `$XDG_STATE_HOME/voice-bridge/markers.md` (continuing from the highest `[Mn]` there). A marker pressed while a chunk is in flight is logged when the chunk commits with that chunk's text and tag; otherwise it is logged immediately with `(no utterance)`.
+- **Marker key behaves like a chunk boundary.** While recording it stops Handy, commits the text spoken so far inline under the current tag, types `[M<n>] ` after it (so the text is written first, then the marker), saves the spot to Helix's jumplist, logs the marker with that text and tag, and restarts Handy after `restart_delay_ms` under the same tag. The insert preparation makes this safe from normal, select or insert mode.
+- Pressed while idle it writes `[M<n>] ` at the cursor immediately and logs `(no utterance)`; pressed while `finishing` it is ignored. If the chunk was empty, the marker is written at fallback time with `(no utterance)` and Handy restarts.
+- Numbers persist in `$XDG_STATE_HOME/voice-bridge/markers.md` (continuing from the highest `[Mn]` there).
 - Entry format: `- [M3] 2026-12-30 12:34:56 [thought] — the utterance text`
 
 ## Requirements
 
-- Linux with Niri on Wayland; Helix in a terminal (Ghostty first); Handy already running with **post-processing off** and **Paste Method = `Shift+Insert`**; PipeWire (`pw-play`) for cue tones; `wtype` for key events and `wl-clipboard` (`wl-copy`/`wl-paste`) for marker pastes (the dev shell provides both).
+- Linux with Niri on Wayland; Helix in a terminal (Ghostty first); Handy already running with **post-processing off**; PipeWire (`pw-play`) for cue tones; `wtype` for all key/text/marker input (the dev shell provides it).
 - `uv` and the repository's Nix dev shell (`nix develop` or `direnv allow`).
 - Handy tips for the shortest restart gap: enable **always-on microphone**, keep the model unload timeout on its default (not `Immediately`), and use a streaming model so Live Preview is available.
 
 ## Setup
 
-No Helix config changes are needed. In Handy's settings, make sure **Paste Method** is `Shift+Insert` (the Linux default). Then:
+No Helix config changes are needed, and Handy's Paste Method can stay on either **Direct** or **Shift+Insert** (it only applies to idle Handy dictation and the hook fallback). Then:
 
 ```sh
 uv sync
@@ -99,9 +100,6 @@ voice-bridge install-hook [--force]
 | `player_cmd` | `["pw-play"]` |
 | `cue_dir` | `$XDG_CACHE_HOME/voice-bridge/cues` |
 | `markers_path` | `$XDG_STATE_HOME/voice-bridge/markers.md` |
-| `copy_cmd` | `["wl-copy"]` |
-| `paste_cmd` | `["wl-paste", "--no-newline"]` |
-| `clipboard_restore_delay_ms` | `300` |
 | `restart_delay_ms` | `150` |
 | `empty_restart_ms` | `2500` |
 | `late_hook_window_s` | `10.0` |
@@ -111,7 +109,8 @@ voice-bridge install-hook [--force]
 - Start dictation sessions with our talk key; do not mix in Handy's own hotkey while a session is active. If Handy is stopped by another route mid-session, the next hook commit is still formatted as a paragraph-ending chunk and resets the session.
 - A tag key changes the tag for the chunk that starts next; the chunk spoken before the key is committed under the old tag.
 - Tag keys and `end-paragraph` are ignored while the daemon is `finishing` (waiting for Handy's hook), and `end-paragraph` does nothing while idle.
-- Markers, the clipboard paste and Handy's paste all target the focused window; keep Helix focused. `Shift+Insert` must act as paste in your terminal (Ghostty default); verify in Zellij or other multiplexers that it reaches Helix as a bracketed paste. The insert preparation means Helix is in insert mode before every daemon-triggered paste/marker, so normal-mode reversal does not happen; if the daemon is down, Handy's hook fallback pastes the raw text itself and you should be in insert mode as before.
+- All daemon typing (`wtype`) and Handy's idle/fallback paste target the focused window; keep Helix focused. While a session is active the daemon writes the text itself, so Helix's mode never reorders chunks and Handy's Paste Method is irrelevant. If the daemon is down, the hook fallback hands the raw text back to Handy, which pastes/type it itself — be in insert mode then, as before.
+- A marker pressed while recording waits for the chunk to commit (or for the empty fallback) before `[Mn] ` is written, then restarts Handy; it is not instant. If you want to mark the current spot without stopping Handy, you can't — markers are chunk boundaries by design.
 - Cue playback failures are non-fatal. The first `session-toggle` needs Handy already running.
 - Late-slot limitation: if a slow hook is still outstanding when the *next* chunk finishes, the late slot is flushed (assumed empty); the old text would then be misattributed. Very unlikely with normal short utterances.
 
@@ -122,7 +121,7 @@ voice-bridge install-hook [--force]
 - Session: talk key starts Handy (tag tone), speak, `end-paragraph` → paragraph pasted, Handy restarts after the delay, tag returns to prose.
 - Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line, blank line after.
 - Talk key while recording commits the paragraph and ends the session (no restart).
-- Marker: in Helix insert mode, `Mod+Alt+M` inserts `[M1]`, caret stays after it, `Space j` shows the saved spot, `markers.md` gets the entry with the utterance after commit.
+- Marker: while recording, `Mod+Alt+M` stops Handy, writes the spoken text, types `[M1] ` after it, saves the spot in Helix's jumplist (`Space j` shows it), logs the entry with the text in `markers.md`, and Handy restarts recording; while idle it just writes `[M1] ` at the cursor.
 - Cues for prose/comment/thought/marker/error are distinct; a random/unintended state shows the error tone and resets.
 
 ## Development

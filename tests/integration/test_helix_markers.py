@@ -15,6 +15,7 @@ pytestmark = [
 PASTE = lambda s: f"\x1b[200~{s}\x1b[201~"  # noqa: E731 - simulates clipboard + Shift+Insert
 PREPARE = [Key("Escape"), Key("Escape"), Text("i")]
 MARKER_TAIL = [Key("Escape"), Key("s", ("ctrl",)), Text("i")]
+MARKER_STEPS = [*PREPARE, Text("[M1] "), *MARKER_TAIL]
 
 
 def _drain(child):
@@ -106,15 +107,17 @@ def test_prepare_orders_two_pastes_from_insert_mid_line(tmp_path):
 
 
 def test_marker_from_normal_mode(tmp_path):
-    steps = [*PREPARE, PASTE("[M1]"), *MARKER_TAIL]
-    assert run_helix(tmp_path, "Hello\n", steps=steps, post="Z") == "[M1]ZHello\n"
+    assert run_helix(tmp_path, "Hello\n", steps=MARKER_STEPS, post="Z") == "[M1] ZHello\n"
 
 
 def test_marker_in_insert_mode(tmp_path):
-    steps = [*PREPARE, PASTE("[M1]"), *MARKER_TAIL]
-    assert run_helix(tmp_path, "Hello\n", pre="A", steps=steps, post="Z") == "Hello[M1]Z\n"
+    assert run_helix(tmp_path, "Hello\n", pre="A", steps=MARKER_STEPS, post="Z") == "Hello[M1] Z\n"
 
 
 def test_marker_mid_line_in_insert_mode(tmp_path):
-    steps = [*PREPARE, PASTE("[M1]"), *MARKER_TAIL]
-    assert run_helix(tmp_path, "HelloWorld\n", pre="lli", steps=steps, post="Z") == "He[M1]ZlloWorld\n"
+    assert run_helix(tmp_path, "HelloWorld\n", pre="lli", steps=MARKER_STEPS, post="Z") == "He[M1] ZlloWorld\n"
+
+
+def test_typed_paragraphs_use_return_steps_from_normal_mode(tmp_path):
+    steps = [*PREPARE, Text("One."), Key("Return"), Key("Return"), Text("Two."), Key("Return"), Key("Return")]
+    assert run_helix(tmp_path, "Hello\n", steps=steps) == "One.\n\nTwo.\n\nHello\n"
