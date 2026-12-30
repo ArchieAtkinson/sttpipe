@@ -17,8 +17,6 @@ COMMANDS = {
 
 def dispatch(daemon: Any, request: Any) -> dict[str, Any]:
     cmd = request.get("cmd") if isinstance(request, dict) else None
-    if cmd == "commit":
-        return daemon.commit(str(request.get("text", "")))
     if cmd == "tag":
         return daemon.tag(str(request.get("tag", "")))
     method = COMMANDS.get(cmd) if isinstance(cmd, str) else None

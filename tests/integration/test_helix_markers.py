@@ -5,6 +5,7 @@ import time
 import pexpect
 import pytest
 
+from voice_bridge.daemon import marker_steps, type_steps
 from voice_bridge.wtype import Key, Text
 
 pytestmark = [
@@ -12,10 +13,8 @@ pytestmark = [
     pytest.mark.skipif(shutil.which("helix") is None, reason="helix is not on PATH"),
 ]
 
-PASTE = lambda s: f"\x1b[200~{s}\x1b[201~"  # noqa: E731 - simulates clipboard + Shift+Insert
 PREPARE = [Key("Escape"), Key("Escape"), Text("i")]
 MARKER_TAIL = [Key("Escape"), Key("s", ("ctrl",)), Text("i")]
-MARKER_STEPS = [*PREPARE, Text("[M1] "), *MARKER_TAIL]
 
 
 def _drain(child):
@@ -91,33 +90,38 @@ def run_helix(tmp_path, initial, pre="", steps=(), post="", read_path=None):
 
 
 def _two_chunks():
-    return [*PREPARE, PASTE("ABC"), *PREPARE, PASTE("DEF")]
+    return [*type_steps("ABC"), *type_steps("DEF")]
 
 
-def test_prepare_orders_two_pastes_from_normal_mode(tmp_path):
+def test_prepare_orders_two_typed_chunks_from_normal_mode(tmp_path):
     assert run_helix(tmp_path, "Hello\n", steps=_two_chunks()) == "ABCDEFHello\n"
 
 
-def test_prepare_orders_two_pastes_from_insert_mode(tmp_path):
+def test_prepare_orders_two_typed_chunks_from_insert_mode(tmp_path):
     assert run_helix(tmp_path, "Hello\n", pre="A", steps=_two_chunks()) == "HelloABCDEF\n"
 
 
-def test_prepare_orders_two_pastes_from_insert_mid_line(tmp_path):
+def test_prepare_orders_two_typed_chunks_from_insert_mid_line(tmp_path):
     assert run_helix(tmp_path, "HelloWorld\n", pre="lli", steps=_two_chunks()) == "HeABCDEFlloWorld\n"
 
 
 def test_marker_from_normal_mode(tmp_path):
-    assert run_helix(tmp_path, "Hello\n", steps=MARKER_STEPS, post="Z") == "[M1] ZHello\n"
+    assert run_helix(tmp_path, "Hello\n", steps=marker_steps(1), post="Z") == "[M1] ZHello\n"
 
 
 def test_marker_in_insert_mode(tmp_path):
-    assert run_helix(tmp_path, "Hello\n", pre="A", steps=MARKER_STEPS, post="Z") == "Hello[M1] Z\n"
+    assert run_helix(tmp_path, "Hello\n", pre="A", steps=marker_steps(1), post="Z") == "Hello[M1] Z\n"
 
 
 def test_marker_mid_line_in_insert_mode(tmp_path):
-    assert run_helix(tmp_path, "HelloWorld\n", pre="lli", steps=MARKER_STEPS, post="Z") == "He[M1] ZlloWorld\n"
+    assert run_helix(tmp_path, "HelloWorld\n", pre="lli", steps=marker_steps(1), post="Z") == "He[M1] ZlloWorld\n"
 
 
 def test_typed_paragraphs_use_return_steps_from_normal_mode(tmp_path):
-    steps = [*PREPARE, Text("One."), Key("Return"), Key("Return"), Text("Two."), Key("Return"), Key("Return")]
+    steps = [*type_steps("One.\n\nTwo.\n\n")]
     assert run_helix(tmp_path, "Hello\n", steps=steps) == "One.\n\nTwo.\n\nHello\n"
+
+
+def test_streamed_chunks_and_marker_keep_order(tmp_path):
+    steps = [*type_steps("Hello"), *type_steps(" world."), *type_steps(" "), *marker_steps(1), *type_steps("Next")]
+    assert run_helix(tmp_path, "Z\n", steps=steps) == "Hello world. [M1] NextZ\n"

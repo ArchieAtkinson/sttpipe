@@ -1,5 +1,5 @@
 import pytest
-from voice_bridge.formatting import TAGS, format_block, format_chunk
+from voice_bridge.formatting import TAGS, IncrementalFormatter, format_block, format_chunk
 
 
 def test_prose_inline_and_paragraph():
@@ -39,3 +39,35 @@ def test_mixed_paragraph_example():
         ]
     )
     assert joined == "I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue.\n\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "   ",
+        "  Hello there.  ",
+        "check -- this -- please",
+        "---",
+        "-a--b---c-",
+        "maybe *this* works",
+        "a * b ** c",
+        "line one\nline two  ",
+    ],
+)
+@pytest.mark.parametrize("tag", TAGS)
+def test_incremental_matches_whole_block_for_every_split(tag, text):
+    expected = format_block(text, tag)
+    for split in range(len(text) + 1):
+        formatter = IncrementalFormatter(tag)
+        out = formatter.feed(text[:split]) + formatter.feed(text[split:]) + formatter.finish()
+        assert out == expected, (tag, text, split)
+
+
+def test_incremental_releases_comment_dash_only_when_resolved():
+    formatter = IncrementalFormatter("comment")
+    assert formatter.feed("a-") == "<!-- a"
+    assert formatter.feed("-") == "- -"
+    assert formatter.feed("b-") == "b"
+    assert formatter.finish() == "- -->"
+    assert "".join(["<!-- a", "- -", "b", "- -->"]) == format_block("a--b-", "comment")

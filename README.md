@@ -1,65 +1,76 @@
 # voice-bridge
 
-A thin local layer on top of **Handy** for tagged voice dictation into Helix. Handy does all listening (capture, Live Preview, final transcription); voice-bridge decides how each finished utterance is written into the Markdown — **prose**, **thought** or **comment** — writes it with `wtype`, and injects numbered markers.
+A local streaming voice layer for tagged dictation into Helix. During a voice-bridge session the daemon captures the microphone, runs the same **Parakeet Unified English 0.6B** GGUF that Handy uses through transcribe.cpp, types committed text as you speak, and inserts **prose**, **thought**, **comment** and numbered markers. Handy remains installed for ordinary dictation outside a session.
 
-No own speech model, no spoken command mode, no LLM.
+No cloud service, no LLM, no spoken command mode.
 
 ## How it works
 
-- **Chunk** = one Handy recording. **Paragraph** = one or more chunks joined until a paragraph boundary.
-- **Tags** are sticky inline areas: default `prose`; drop into `thought` or `comment` and press `prose` to return. A paragraph can mix them.
-- Handy hands us only the finished text (via its transcription hook), so a tag change is a **chunk boundary**: pressing a different tag stops Handy, commits the chunk just spoken under the old tag (inline, trailing space), and restarts Handy under the new tag. Live Preview pauses briefly during that transcribe/paste.
-- `end-paragraph` commits the current chunk with a blank line, restarts Handy, and resets the tag to prose.
-- The talk key toggles a **session**: idle → start Handy recording (plays the current tag's tone); recording → stop, commit the paragraph, end session.
-- While no session is active the hook returns Handy's text untouched, so normal Handy use in other apps is unaffected.
-- **Insert preparation (no Helix keybinds):** before every non-empty chunk and every marker, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode `Esc` returns to normal at the same caret and `i` re-enters insert there; from normal/select mode the `Esc` presses leave the caret alone and `i` enters insert at the caret. So Helix is always in insert mode when text arrives.
-- **Text insertion:** the daemon types the formatted chunk itself with `wtype` (`Text` steps, `Return` for newlines) and returns empty to Handy's hook, so Handy skips its own paste while a session is active. Ordering is fully controlled by the daemon and does not depend on Handy's paste method. An idle pass-through commit still returns Handy's text untouched, so normal Handy paste works as usual. Handy's Paste Method (Direct or Shift+Insert) therefore only matters for that idle/fallback path. Keep Helix focused.
-- `end-paragraph` and tag switches auto-restart Handy `restart_delay_ms` (default 150 ms) after the hook commits.
-- **Empty transcripts:** Handy skips the hook when the transcript is empty. If no hook arrives within `empty_restart_ms` (default 2.5 s, or 1.5× the last stop→hook latency), the daemon assumes empty, restarts Handy anyway, and keeps the undelivered chunk (tag, boundary) as a *late slot* for `late_hook_window_s` (default 10 s). A slow hook arriving later is still formatted and typed while recording continues. If a marker was awaiting that chunk, the marker is written at fallback time with `(no utterance)`.
-- `serve` logs stop, hook-commit latency, restart and fallback events to stderr so you can see where the gap is spent.
+- **Continuous capture.** A session starts `pw-record` (16 kHz mono f32le) and a worker process that keeps Parakeet loaded. Tag changes, paragraph ends and markers do not stop the microphone or reload the model.
+- **Segments and barriers.** A tag change, `end-paragraph`, marker or session stop records a barrier at the current capture sample. Audio before it belongs to the old tag; audio after it belongs to the next segment. Capture continues while the old segment is finalised, so there is no gap.
+- **Live typing.** The worker streams append-only `committed` text and volatile `tentative` text. With `live_typing = true`, the daemon types only committed extensions; tentative text is never typed. At the barrier it types the remaining final suffix, closes the wrapper and adds the separator. With `live_typing = false` (the safe default), text is typed only as each segment ends.
+- **Insert preparation (no Helix keybinds).** Before every non-empty typed chunk and every marker, the daemon sends `Esc`, `Esc`, `i` via `wtype`. From insert mode that returns to the same caret; from normal/select mode it enters insert at the caret.
+- **Markers** are segment boundaries. The text spoken before the marker is finished and typed first, then `[M<n>] ` is typed and the spot is saved to Helix's jumplist; the marker is logged with that segment's text and tag. Recording continues under the same tag.
+- **Handy is not involved in a session.** There is no transcription hook, no stop/restart timer and no empty-transcript fallback. If you previously installed `voice-bridge install-hook`, remove the file `~/.local/share/com.pais.handy/hooks/transcription` so idle Handy dictation stays untouched.
+- **Tags** are sticky. Default `prose`; use `comment` or `thought` for later speech. A paragraph can mix tags.
 
 ### Output formats
 
-| Tag | Formatted block | Inline chunk | Paragraph-ending chunk |
+| Tag | Formatted block | Inline segment | Paragraph-ending segment |
 |---|---|---|---|
 | prose | `body` | `body ` | `body⏎⏎` |
 | thought | `*body*` (`*` escaped) | `*body* ` | `*body*⏎⏎` |
 | comment | `<!-- body -->` (`--` → `- -`) | `<!-- body --> ` | `<!-- body -->⏎⏎` |
 
-Example of one mixed paragraph (one line in the Markdown, blank line after):
+Example of one mixed paragraph:
 
 ```markdown
 I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue.
 ```
 
-Empty transcript → empty output (state transitions still happen).
-
-### Markers
-
-- **Marker key behaves like a chunk boundary.** While recording it stops Handy, commits the text spoken so far inline under the current tag, types `[M<n>] ` after it (so the text is written first, then the marker), saves the spot to Helix's jumplist, logs the marker with that text and tag, and restarts Handy after `restart_delay_ms` under the same tag. The insert preparation makes this safe from normal, select or insert mode.
-- Pressed while idle it writes `[M<n>] ` at the cursor immediately and logs `(no utterance)`; pressed while `finishing` it is ignored. If the chunk was empty, the marker is written at fallback time with `(no utterance)` and Handy restarts.
-- Numbers persist in `$XDG_STATE_HOME/voice-bridge/markers.md` (continuing from the highest `[Mn]` there).
-- Entry format: `- [M3] 2026-12-30 12:34:56 [thought] — the utterance text`
+Empty segments produce no text; their marker still logs `(no utterance)`. Numbers persist in `$XDG_STATE_HOME/voice-bridge/markers.md` as `- [M3] 2026-12-30 12:34:56 [thought] — the utterance text`.
 
 ## Requirements
 
-- Linux with Niri on Wayland; Helix in a terminal (Ghostty first); Handy already running with **post-processing off**; PipeWire (`pw-play`) for cue tones; `wtype` for all key/text/marker input (the dev shell provides it).
-- `uv` and the repository's Nix dev shell (`nix develop` or `direnv allow`).
-- Handy tips for the shortest restart gap: enable **always-on microphone**, keep the model unload timeout on its default (not `Immediately`), and use a streaming model so Live Preview is available.
+- Linux with Niri on Wayland, Helix in a terminal, PipeWire (`pw-record`, `pw-play`), `wtype`.
+- The Nix dev shell (or direnv) for Python, Rust/Cargo, CMake, libclang and Vulkan headers, plus `uv`.
+- The Parakeet Unified English 0.6B GGUF already downloaded by Handy, normally at `~/.local/share/com.pais.handy/models/parakeet-unified-en-0.6b-Q8_0.gguf`.
+- No Helix config changes.
 
 ## Setup
 
-No Helix config changes are needed, and Handy's Paste Method can stay on either **Direct** or **Shift+Insert** (it only applies to idle Handy dictation and the hook fallback). Then:
-
 ```sh
 uv sync
-uv run voice-bridge serve          # leave running; creates the socket at $XDG_RUNTIME_DIR/voice-bridge.sock
-uv run voice-bridge install-hook   # writes ~/.local/share/com.pais.handy/hooks/transcription
+cargo build --release --manifest-path native/stt-worker/Cargo.toml
+# optional Vulkan backend instead of CPU:
+# cargo build --release --manifest-path native/stt-worker/Cargo.toml --features vulkan
 ```
 
-`install-hook` writes a wrapper that execs this venv's Python with `-m voice_bridge hook`; it refuses to overwrite a hook it does not own unless you pass `--force`. The hook sends the utterance to the daemon (10 s timeout) and prints the formatted text; if the daemon is unreachable or replies not-ok it prints Handy's original text, so nothing is lost.
+Point `stt_worker_bin` at `native/stt-worker/target/release/voice-bridge-stt-worker` (or install it on `PATH`). Add to `~/.config/voice-bridge/config.toml`:
 
-Niri binds (`~/.config/niri/config.kdl`; adjust the checkout path, `serve` must be running):
+```toml
+stt_worker_bin = "/home/archie/empty/native/stt-worker/target/release/voice-bridge-stt-worker"
+# live_typing is off by default until the streaming prefix is trusted on your setup
+live_typing = true
+# optional: choose a PipeWire source instead of the default microphone
+# capture_target = "alsa_input.usb-your-mic"
+```
+
+The model streaming geometry is configurable. The default is the 1.12 s lookahead preset; the same model also supports 320 ms, 480 ms and 2.08 s:
+
+```toml
+stt_left_ms = 5600
+stt_chunk_ms = 560   # 320 for preset 70-2-2, 1040 for 70-13-13
+stt_right_ms = 560   # equal to chunk for the symmetric presets
+```
+
+Then:
+
+```sh
+uv run voice-bridge serve   # creates $XDG_RUNTIME_DIR/voice-bridge.sock; preloads the worker
+```
+
+Niri binds (adjust the checkout path; `serve` must be running):
 
 ```kdl
 binds {
@@ -72,19 +83,17 @@ binds {
 }
 ```
 
-Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, error 220. The current tag's tone also plays when a session starts; tag switches and paragraph boundaries reset as described above.
+Cue tones (Hz): prose 660, comment 520, thought 440, marker 880, error 220. The current tag's tone also plays when a session starts.
 
 ## CLI
 
 ```
 voice-bridge serve
-voice-bridge session-toggle        # talk key: start session / stop, commit paragraph, end session
-voice-bridge end-paragraph         # stop, commit with blank line, restart Handy, tag -> prose
+voice-bridge session-toggle        # start capture / stop, finish the last segment, go idle
+voice-bridge end-paragraph         # finish the segment with a blank line; continue in prose
 voice-bridge tag {prose,comment,thought}
 voice-bridge marker
-voice-bridge status                # prints "<state> <tag>", e.g. "recording thought"
-voice-bridge hook                  # stdin -> formatted stdout (used by the Handy hook)
-voice-bridge install-hook [--force]
+voice-bridge status                # "<state> <tag>", e.g. "recording thought"
 ```
 
 ## Configuration
@@ -94,39 +103,40 @@ voice-bridge install-hook [--force]
 | Key | Default |
 |---|---|
 | `socket_path` | `$XDG_RUNTIME_DIR/voice-bridge.sock` (else `/tmp/voice-bridge-<uid>.sock`) |
-| `handy_bin` | `handy` |
 | `wtype_bin` | `wtype` |
 | `key_delay_ms` | `25` |
 | `player_cmd` | `["pw-play"]` |
 | `cue_dir` | `$XDG_CACHE_HOME/voice-bridge/cues` |
 | `markers_path` | `$XDG_STATE_HOME/voice-bridge/markers.md` |
-| `restart_delay_ms` | `150` |
-| `empty_restart_ms` | `2500` |
-| `late_hook_window_s` | `10.0` |
+| `capture_bin` | `pw-record` |
+| `capture_target` | unset (PipeWire default source) |
+| `stt_worker_bin` | `voice-bridge-stt-worker` |
+| `model_path` | `$XDG_DATA_HOME/com.pais.handy/models/parakeet-unified-en-0.6b-Q8_0.gguf` |
+| `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `560` / `560` |
+| `live_typing` | `false` |
 
 ## Operating rules and caveats
 
-- Start dictation sessions with our talk key; do not mix in Handy's own hotkey while a session is active. If Handy is stopped by another route mid-session, the next hook commit is still formatted as a paragraph-ending chunk and resets the session.
-- A tag key changes the tag for the chunk that starts next; the chunk spoken before the key is committed under the old tag.
-- Tag keys and `end-paragraph` are ignored while the daemon is `finishing` (waiting for Handy's hook), and `end-paragraph` does nothing while idle.
-- All daemon typing (`wtype`) and Handy's idle/fallback paste target the focused window; keep Helix focused. While a session is active the daemon writes the text itself, so Helix's mode never reorders chunks and Handy's Paste Method is irrelevant. If the daemon is down, the hook fallback hands the raw text back to Handy, which pastes/type it itself — be in insert mode then, as before.
-- A marker pressed while recording waits for the chunk to commit (or for the empty fallback) before `[Mn] ` is written, then restarts Handy; it is not instant. If you want to mark the current spot without stopping Handy, you can't — markers are chunk boundaries by design.
-- Cue playback failures are non-fatal. The first `session-toggle` needs Handy already running.
-- Late-slot limitation: if a slow hook is still outstanding when the *next* chunk finishes, the late slot is flushed (assumed empty); the old text would then be misattributed. Very unlikely with normal short utterances.
+- Start sessions with the voice-bridge talk key. Do not also press Handy's own hotkey during a session; both would record and type independently.
+- All typing targets the focused window. Keep Helix focused and leave the caret where text should go. Streaming typing follows the caret continuously, so moving it mid-utterance moves subsequent text too.
+- Live typing is irreversible. Only the append-only committed prefix is typed. If the final segment text revises that prefix, the daemon does not repair Helix: it closes the tag wrapper, plays the error tone and logs the divergence. Keep `live_typing` off until you have checked this with your preset/backend.
+- A tag key affects audio captured after the key. Boundaries fall on 80 ms capture frames, so ownership has at most that quantisation plus PipeWire latency.
+- If the worker or capture process fails, the session stops, the open wrapper is closed and an error tone plays. Text already typed is kept; uncommitted speech in the failed segment is lost.
+- If you installed the old Handy transcription hook, remove it. `hook` and `install-hook` no longer exist.
 
 ## Manual smoke checklist
 
-- `uv run voice-bridge serve` starts and removes the socket on Ctrl-C.
-- `install-hook` then a normal Handy dictation outside a session pastes unchanged text.
-- Session: talk key starts Handy (tag tone), speak, `end-paragraph` → paragraph pasted, Handy restarts after the delay, tag returns to prose.
-- Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line, blank line after.
-- Talk key while recording commits the paragraph and ends the session (no restart).
-- Marker: while recording, `Mod+Alt+M` stops Handy, writes the spoken text, types `[M1] ` after it, saves the spot in Helix's jumplist (`Space j` shows it), logs the entry with the text in `markers.md`, and Handy restarts recording; while idle it just writes `[M1] ` at the cursor.
-- Cues for prose/comment/thought/marker/error are distinct; a random/unintended state shows the error tone and resets.
+- `uv run voice-bridge serve` starts, preloads the worker, logs `stt worker ready`, and removes the socket on Ctrl-C.
+- Session: talk key starts capture, speak and watch committed text appear when `live_typing = true`, then talk key ends the paragraph and goes idle.
+- Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line with a blank line after, without stopping capture.
+- Marker: while recording, `Mod+Alt+M` finishes prior text, types `[M1] `, saves the spot in Helix's jumplist (`Space j`), logs the segment text and continues under the same tag; while idle it writes `[M1] ` immediately.
+- Cues for prose/comment/thought/marker/error are distinct. A worker/capture failure shows the error tone and returns to idle.
 
 ## Development
 
 ```sh
-uv run pytest                # unit tests; integration test is skipped without helix on PATH
-uv run pytest -m integration # PTY fixture proving the marker macro on real helix
+uv run pytest                # unit tests; integration tests skip without helix on PATH
+uv run pytest -m integration # real-Helix PTY fixtures for typography and markers
 ```
+
+The native worker lives in `native/stt-worker/`. Its protocol is newline-delimited JSON: commands `begin`, `audio` (base64 f32le), `end`, `cancel`, `shutdown`; events `ready`, `update(committed, tentative)`, `final`, `error`.

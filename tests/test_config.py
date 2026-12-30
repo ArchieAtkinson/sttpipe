@@ -4,30 +4,44 @@ from voice_bridge.config import load_config
 
 def test_defaults_without_config_file(config, tmp_path):
     assert config.socket_path == tmp_path / "run" / "voice-bridge.sock"
-    assert config.handy_bin == "handy"
     assert config.wtype_bin == "wtype"
     assert config.key_delay_ms == 25
     assert config.player_cmd == ("pw-play",)
     assert config.cue_dir == tmp_path / "cache" / "voice-bridge" / "cues"
     assert config.markers_path == tmp_path / "state" / "voice-bridge" / "markers.md"
-    assert config.restart_delay_ms == 150
-    assert config.empty_restart_ms == 2500
-    assert config.late_hook_window_s == 10.0
+    assert config.capture_bin == "pw-record"
+    assert config.capture_target is None
+    assert config.stt_worker_bin == "voice-bridge-stt-worker"
+    assert config.model_path == (
+        tmp_path / "home" / ".local" / "share" / "com.pais.handy" / "models"
+        / "parakeet-unified-en-0.6b-Q8_0.gguf"
+    )
+    assert (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms) == (5600, 560, 560)
+    assert config.live_typing is False
 
 
 def test_toml_overrides_and_tilde(config, tmp_path):
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(
-        'markers_path = "~/markers.md"\nrestart_delay_ms = 250\nempty_restart_ms = 1800\nlate_hook_window_s = 4.5\nplayer_cmd = ["paplay"]\nignored = 1\n',
+        'markers_path = "~/markers.md"\n'
+        'model_path = "~/model.gguf"\n'
+        'capture_target = "alsa_input.usb-mic"\n'
+        'player_cmd = ["paplay"]\n'
+        'live_typing = true\n'
+        'stt_chunk_ms = 320\n'
+        'stt_right_ms = 320\n'
+        'stt_left_ms = 5600\n'
+        'ignored = 1\n',
         encoding="utf-8",
     )
     cfg = load_config(cfg_file)
     assert cfg.markers_path == tmp_path / "home" / "markers.md"
-    assert cfg.restart_delay_ms == 250
-    assert cfg.empty_restart_ms == 1800
-    assert cfg.late_hook_window_s == 4.5
+    assert cfg.model_path == tmp_path / "home" / "model.gguf"
+    assert cfg.capture_target == "alsa_input.usb-mic"
     assert cfg.player_cmd == ("paplay",)
-    assert cfg.handy_bin == "handy"
+    assert cfg.live_typing is True
+    assert (cfg.stt_left_ms, cfg.stt_chunk_ms, cfg.stt_right_ms) == (5600, 320, 320)
+    assert cfg.stt_worker_bin == "voice-bridge-stt-worker"
 
 
 def test_socket_fallback_without_xdg_runtime_dir(tmp_path, monkeypatch):

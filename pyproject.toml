@@ -1,7 +1,7 @@
 [project]
 name = "voice-bridge"
 version = "0.1.0"
-description = "Voice mode controller for Helix"
+description = "Local streaming tagged dictation for Helix"
 requires-python = ">=3.12"
 dependencies = []
 

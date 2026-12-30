@@ -35,10 +35,6 @@ class FakeDaemon:
         self.calls.append("marker")
         return self._reply(marker=1)
 
-    def commit(self, text):
-        self.calls.append(f"commit:{text}")
-        return self._reply(text=f"<{text}>")
-
 
 @pytest.fixture
 def running(tmp_path):
@@ -58,8 +54,8 @@ def test_roundtrip(running):
     assert send_command(sock, "session-toggle") == {"ok": True, "state": "recording", "tag": "prose"}
     assert send_command(sock, "tag", tag="thought") == {"ok": True, "state": "recording", "tag": "thought"}
     assert send_command(sock, "marker") == {"ok": True, "state": "recording", "tag": "thought", "marker": 1}
-    assert send_command(sock, "commit", text="hi") == {"ok": True, "state": "recording", "tag": "thought", "text": "<hi>"}
-    assert daemon.calls == ["toggle", "tag:thought", "marker", "commit:hi"]
+    assert send_command(sock, "end-paragraph") == {"ok": True, "state": "recording", "tag": "thought"}
+    assert daemon.calls == ["toggle", "tag:thought", "marker", "end-paragraph"]
 
 
 def test_unknown_command(running):

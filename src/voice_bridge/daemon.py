@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import sys
 import threading
-import time
+from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any
 
+from voice_bridge.capture import AudioFrame, frame_samples
 from voice_bridge.config import Config
-from voice_bridge.formatting import TAGS, format_chunk
+from voice_bridge.formatting import TAGS, IncrementalFormatter
 from voice_bridge.wtype import Key, Step, Text
 
 IDLE = "idle"
 RECORDING = "recording"
-FINISHING = "finishing"
+# 80 ms frames: stop rather than accumulate more than ~30 s of unsent speech.
+MAX_QUEUED_FRAMES = 375
 
 # Esc from insert mode returns to the same caret; in normal/select mode Esc is a
 # no-op there and i enters insert at the caret (or before the selection).
@@ -41,53 +44,63 @@ def marker_steps(number: int) -> list[Step]:
     return [*INSERT_PREPARE, Text(f"[M{number}] "), *MARKER_TAIL]
 
 
-class Scheduler(Protocol):
-    def after(self, delay_s: float, callback: Callable[[], None]) -> Callable[[], None]: ...
+@dataclass
+class Boundary:
+    at_sample: int
+    next_tag: str | None
+    paragraph_end: bool = False
+    marker: int | None = None
 
 
-class ThreadScheduler:
-    def after(self, delay_s: float, callback: Callable[[], None]) -> Callable[[], None]:
-        timer = threading.Timer(delay_s, callback)
-        timer.daemon = True
-        timer.start()
-        return timer.cancel
+@dataclass
+class Segment:
+    id: int
+    tag: str
+    start_sample: int
+    formatter: IncrementalFormatter = field(init=False)
+    raw_fed: str = ""
+    ending: bool = False
+
+    def __post_init__(self) -> None:
+        self.formatter = IncrementalFormatter(self.tag)
 
 
 class Daemon:
+    """Owns live capture, streaming STT, segment boundaries and text injection."""
+
     def __init__(
         self,
         config: Config,
-        handy: Any,
+        capture: Any,
+        stt: Any,
         injector: Any,
         cues: Any,
         markers: Any,
-        scheduler: Scheduler | None = None,
         now: Callable[[], datetime] | None = None,
-        monotonic: Callable[[], float] | None = None,
         log: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
-        self.handy = handy
+        self.capture = capture
+        self.stt = stt
         self.injector = injector
         self.cues = cues
         self.markers = markers
-        self._scheduler = scheduler or ThreadScheduler()
         self._now = now or datetime.now
-        self._monotonic = monotonic or time.monotonic
         self._log = log or _stderr_log
         self._lock = threading.RLock()
         self.state = IDLE
         self._tag = "prose"
-        self._chunk_tag: str | None = None
-        self._paragraph_end = False
-        self._restart_with: str | None = None
-        self._chunk_marker: int | None = None
-        self._fallback_cancel: Callable[[], None] | None = None
-        self._restart_cancel: Callable[[], None] | None = None
-        self._late_cancel: Callable[[], None] | None = None
-        self._late: dict[str, Any] | None = None
-        self._stop_at: float | None = None
-        self._last_latency_s = 0.0
+        self._stt_started = False
+        self._stt_error: Exception | None = None
+        self._segment: Segment | None = None
+        self._next_segment_id = 0
+        self._next_boundary: Boundary | None = None
+        self._pending_boundaries: deque[Boundary] = deque()
+        self._queued_audio: deque[AudioFrame] = deque()
+        self._segment_sent_until = 0
+        self._captured_samples = 0
+        self._accepting_audio = False
+        self._stopping = False
 
     # ---- helpers -------------------------------------------------------
     def _reply(self, ok: bool = True, error: str | None = None, **extra: Any) -> dict[str, Any]:
@@ -97,146 +110,255 @@ class Daemon:
         reply.update(extra)
         return reply
 
-    def _cancel(self, attr: str) -> None:
-        cancel = getattr(self, attr)
-        setattr(self, attr, None)
-        if cancel is not None:
-            try:
-                cancel()
-            except Exception:
-                pass
+    def _new_segment(self, tag: str, start_sample: int) -> Segment:
+        segment = Segment(self._next_segment_id, tag, start_sample)
+        self._next_segment_id += 1
+        return segment
 
-    def _flush_late(self) -> None:
-        self._cancel("_late_cancel")
-        late, self._late = self._late, None
-        if late is not None:
-            self._log(f"flushed undelivered chunk (chunk_tag={late['chunk_tag']})")
-
-    def _fail(self, exc: Exception) -> dict[str, Any]:
-        self._cancel("_fallback_cancel")
-        self._cancel("_restart_cancel")
-        self._flush_late()
-        try:
-            self.handy.cancel()
-        except Exception:
-            pass
-        self.state = IDLE
-        self._tag = "prose"
-        self._chunk_tag = None
-        self._paragraph_end = False
-        self._restart_with = None
-        self._chunk_marker = None
-        self._stop_at = None
-        try:
-            self.cues.play("error")
-        except Exception:
-            pass
-        self._log(f"error: {exc}")
-        return self._reply(False, str(exc))
-
-    def _fallback_delay(self) -> float:
-        return max(self.config.empty_restart_ms / 1000, 1.5 * self._last_latency_s)
+    def _type(self, text: str) -> None:
+        if text:
+            self.injector.send(type_steps(text))
 
     def _write_marker(self, number: int, tag: str, text: str) -> None:
         self.injector.send(marker_steps(number))
         self.markers.log(number, tag, text, now=self._now())
 
-    def _begin_finish(
-        self,
-        chunk_tag: str,
-        paragraph_end: bool,
-        restart_with: str | None,
-        next_tag: str,
-        marker: int | None = None,
-    ) -> None:
-        self._cancel("_restart_cancel")
-        self._cancel("_fallback_cancel")
-        self._flush_late()
-        self.state = FINISHING
-        self._chunk_tag = chunk_tag
-        self._paragraph_end = paragraph_end
-        self._restart_with = restart_with
-        self._chunk_marker = marker
-        self._tag = next_tag
-        self._stop_at = self._monotonic()
-        delay = self._fallback_delay()
-        self._fallback_cancel = self._scheduler.after(delay, self._on_fallback_timeout)
-        self._log(
-            f"stop requested chunk_tag={chunk_tag} paragraph_end={paragraph_end} "
-            f"restart_with={restart_with} marker={marker} fallback_in={delay:.2f}s"
+    def _start_capture(self) -> None:
+        self._accepting_audio = True
+        self.capture.start(self._on_frame, self._on_capture_error)
+
+    def _stop_capture(self) -> None:
+        self._accepting_audio = False
+        try:
+            self.capture.stop()
+        except Exception:
+            pass
+
+    # ---- worker/capture lifecycle -------------------------------------
+    def _start_stt_callbacks(self) -> None:
+        self.stt.start(
+            on_update=self._on_update,
+            on_final=self._on_final,
+            on_error=self._on_stt_error,
+            on_ready=self._on_ready,
         )
-        self.handy.stop()
 
-    def _schedule_restart(self) -> None:
-        self._cancel("_restart_cancel")
-        delay = self.config.restart_delay_ms / 1000
-        self._log(f"scheduling restart in {delay:.2f}s")
-        self._restart_cancel = self._scheduler.after(delay, self._on_restart)
-
-    def _on_restart(self) -> None:
+    def prepare(self) -> None:
+        """Warm the worker/model without starting a session."""
         with self._lock:
-            self._restart_cancel = None
-            if self.state != FINISHING or self._restart_with is None:
+            if self._stt_started or self._stt_error is not None:
                 return
-            self._restart_with = None
             try:
-                self.handy.start()
-                self.state = RECORDING
-                self._log("restart fired; recording")
+                self._start_stt_callbacks()
+                self._stt_started = True
+            except Exception as exc:
+                self._stt_error = exc
+                self._log(f"stt worker failed to start: {exc}")
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop_capture()
+            self._accepting_audio = False
+        try:
+            self.stt.close()
+        except Exception:
+            pass
+
+    def _ensure_stt(self) -> None:
+        if self._stt_error is not None:
+            raise RuntimeError(f"stt worker unavailable: {self._stt_error}")
+        if not self._stt_started:
+            self._start_stt_callbacks()
+            self._stt_started = True
+
+    def _fail(self, exc: Exception) -> dict[str, Any]:
+        with self._lock:
+            segment, self._segment = self._segment, None
+            if segment is not None:
+                if not segment.ending:
+                    try:
+                        self.stt.cancel(segment.id)
+                    except Exception:
+                        pass
+                try:
+                    self._type(segment.formatter.finish())
+                except Exception:
+                    pass
+            self._stop_capture()
+            self._queued_audio.clear()
+            self._pending_boundaries.clear()
+            self._next_boundary = None
+            self._stopping = False
+            self._accepting_audio = False
+            self.state = IDLE
+            self._tag = "prose"
+            try:
+                self.cues.play("error")
+            except Exception:
+                pass
+            self._log(f"error: {exc}")
+            return self._reply(False, str(exc))
+
+    # ---- audio pump ----------------------------------------------------
+    def _pump(self) -> None:
+        while self._segment is not None and not self._segment.ending:
+            segment = self._segment
+            limit = self._next_boundary.at_sample if self._next_boundary is not None else None
+            while self._queued_audio:
+                frame = self._queued_audio[0]
+                if frame.end_sample <= self._segment_sent_until:
+                    self._queued_audio.popleft()
+                    continue
+                if limit is not None and frame.start_sample >= limit:
+                    break
+                send_start = max(frame.start_sample, self._segment_sent_until)
+                send_end = min(frame.end_sample, limit) if limit is not None else frame.end_sample
+                if send_end <= send_start:
+                    break
+                data = frame_samples(frame, send_start, send_end)
+                if data:
+                    self.stt.feed(segment.id, data)
+                self._segment_sent_until = send_end
+                if send_end >= frame.end_sample:
+                    self._queued_audio.popleft()
+                else:
+                    offset = (send_end - frame.start_sample) * 4
+                    self._queued_audio[0] = AudioFrame(send_end, frame.samples[offset:])
+                    break
+            if limit is not None and self._segment_sent_until >= limit:
+                segment.ending = True
+                self.stt.end(segment.id)
+                self._log(
+                    f"segment {segment.id} ending tag={segment.tag} "
+                    f"marker={self._next_boundary.marker if self._next_boundary else None} "
+                    f"at={limit}"
+                )
+                break
+            break
+
+    def _on_frame(self, frame: AudioFrame) -> None:
+        with self._lock:
+            try:
+                if not self._accepting_audio or self.state != RECORDING or self._stopping:
+                    return
+                if self._segment is None:
+                    return
+                self._captured_samples = max(self._captured_samples, frame.end_sample)
+                self._queued_audio.append(frame)
+                if len(self._queued_audio) > MAX_QUEUED_FRAMES:
+                    raise RuntimeError("streaming worker is more than 30 s behind; stopping")
+                self._pump()
             except Exception as exc:
                 self._fail(exc)
 
-    def _on_fallback_timeout(self) -> None:
+    def _on_capture_error(self, exc: Exception) -> None:
         with self._lock:
-            self._fallback_cancel = None
-            if self.state != FINISHING:
-                return
-            restart = self._restart_with
-            marker = self._chunk_marker
-            late = {"chunk_tag": self._chunk_tag or self._tag, "paragraph_end": self._paragraph_end}
-            self._chunk_tag = None
-            self._paragraph_end = False
-            self._restart_with = None
-            self._chunk_marker = None
-            self._stop_at = None
-            self._late = late
-            self._late_cancel = self._scheduler.after(self.config.late_hook_window_s, self._on_late_expiry)
-            self._log(
-                f"no hook before fallback; assuming empty chunk (chunk_tag={late['chunk_tag']}, marker={marker}); "
-                + (f"restarting under tag={self._tag}" if restart is not None else "going idle")
-            )
-            if marker is not None:
-                try:
-                    self._write_marker(marker, late["chunk_tag"], "")
-                except Exception as exc:
-                    self._fail(exc)
-                    return
-            if restart is not None:
-                try:
-                    self.handy.start()
-                    self.state = RECORDING
-                except Exception as exc:
-                    self._fail(exc)
+            if self.state == RECORDING:
+                self._fail(exc)
+
+    def _on_ready(self) -> None:
+        with self._lock:
+            self._log("stt worker ready")
+
+    def _on_stt_error(self, exc: Exception) -> None:
+        with self._lock:
+            self._stt_error = exc
+            if self.state == RECORDING:
+                self._fail(exc)
             else:
-                self.state = IDLE
-                self._tag = "prose"
+                self._log(f"stt worker error: {exc}")
 
-    def _on_late_expiry(self) -> None:
+    # ---- STT events ----------------------------------------------------
+    def _on_update(self, segment_id: int, committed: str, tentative: str) -> None:
         with self._lock:
-            self._late_cancel = None
-            late, self._late = self._late, None
-            if late is not None:
-                self._log(f"late hook window expired for chunk_tag={late['chunk_tag']}")
+            try:
+                segment = self._segment
+                if segment is None or segment.id != segment_id:
+                    return
+                if not self.config.live_typing:
+                    return
+                if not committed.startswith(segment.raw_fed):
+                    self._log(f"ignoring non-append committed text for segment {segment_id}")
+                    return
+                delta = committed[len(segment.raw_fed) :]
+                segment.raw_fed = committed
+                if delta:
+                    self._type(segment.formatter.feed(delta))
+            except Exception as exc:
+                self._fail(exc)
 
-    def _commit_late(self, text: str) -> dict[str, Any]:
-        self._cancel("_late_cancel")
-        late, self._late = self._late, None
-        assert late is not None
-        formatted = format_chunk(text, late["chunk_tag"], late["paragraph_end"])
-        self._log(f"late hook commit chunk_tag={late['chunk_tag']} paragraph_end={late['paragraph_end']} state={self.state}")
-        if formatted:
-            self.injector.send(type_steps(formatted))
-        return self._reply(True, text="")
+    def _complete_segment(self, segment: Segment, final_text: str) -> str:
+        delta = ""
+        stable = segment.raw_fed.strip()
+        if not segment.raw_fed:
+            delta = final_text
+        elif final_text.startswith(stable):
+            # Leading/trailing whitespace is held by the formatter, never typed.
+            # Any whitespace the final text needs is supplied by its suffix.
+            segment.formatter.discard_pending_whitespace()
+            delta = final_text[len(stable) :]
+        else:
+            self._log(
+                f"segment {segment.id} final text revised the typed prefix; "
+                "leaving already typed text and closing the wrapper"
+            )
+            try:
+                self.cues.play("error")
+            except Exception:
+                pass
+        out = segment.formatter.feed(delta) if delta else ""
+        return out + segment.formatter.finish()
+
+    def _on_final(self, segment_id: int, text: str) -> None:
+        with self._lock:
+            try:
+                segment = self._segment
+                if segment is None or segment.id != segment_id:
+                    self._log(f"ignoring final text for stale segment {segment_id}")
+                    return
+                boundary = self._next_boundary
+                if boundary is None:
+                    self._log(f"segment {segment_id} finalized without a boundary")
+                    return
+
+                output = self._complete_segment(segment, text)
+                if segment.formatter.content:
+                    output += "\n\n" if boundary.paragraph_end else " "
+                self._type(output)
+                if boundary.marker is not None:
+                    self._write_marker(boundary.marker, segment.tag, text)
+                self._segment = None
+
+                if boundary.next_tag is None:
+                    self.state = IDLE
+                    self._tag = "prose"
+                    self._next_boundary = None
+                    self._pending_boundaries.clear()
+                    self._queued_audio.clear()
+                    self._stopping = False
+                    self._accepting_audio = False
+                    self._log(f"segment {segment.id} committed; session stopped")
+                    return
+
+                self._tag = boundary.next_tag
+                self._segment = self._new_segment(self._tag, boundary.at_sample)
+                self._segment_sent_until = boundary.at_sample
+                self.stt.begin(
+                    self._segment.id,
+                    self.config.stt_left_ms,
+                    self.config.stt_chunk_ms,
+                    self.config.stt_right_ms,
+                )
+                self._next_boundary = (
+                    self._pending_boundaries.popleft() if self._pending_boundaries else None
+                )
+                self._log(
+                    f"segment {segment.id} committed under tag={segment.tag}; "
+                    f"next tag={self._tag}"
+                )
+                self._pump()
+            except Exception as exc:
+                self._fail(exc)
 
     # ---- commands ------------------------------------------------------
     def status(self) -> dict[str, Any]:
@@ -247,25 +369,55 @@ class Daemon:
         with self._lock:
             try:
                 if self.state == IDLE:
-                    self._flush_late()
-                    self.handy.start()
+                    self._ensure_stt()
+                    self._queued_audio.clear()
+                    self._pending_boundaries.clear()
+                    self._next_boundary = None
+                    self._stopping = False
+                    self._captured_samples = 0
+                    self._segment_sent_until = 0
+                    self._tag = self._tag if self._tag in TAGS else "prose"
+                    self._segment = self._new_segment(self._tag, 0)
                     self.state = RECORDING
+                    self.stt.begin(
+                        self._segment.id,
+                        self.config.stt_left_ms,
+                        self.config.stt_chunk_ms,
+                        self.config.stt_right_ms,
+                    )
+                    self._start_capture()
                     self.cues.play(self._tag)
                     self._log(f"session started tag={self._tag}")
                     return self._reply(True)
-                if self.state == RECORDING:
-                    self._begin_finish(self._tag, paragraph_end=True, restart_with=None, next_tag="prose")
-                    return self._reply(True)
+                if self.state == RECORDING and not self._stopping:
+                    self._stopping = True
+                    self._add_boundary(
+                        Boundary(at_sample=self._captured_samples, next_tag=None, paragraph_end=True)
+                    )
+                    self._stop_capture()
+                    self._log("session stop requested")
                 return self._reply(True)
             except Exception as exc:
                 return self._fail(exc)
 
+    def _add_boundary(self, boundary: Boundary) -> None:
+        if self._segment is None:
+            return
+        if self._next_boundary is None:
+            self._next_boundary = boundary
+        else:
+            self._pending_boundaries.append(boundary)
+        self._pump()
+
     def end_paragraph(self) -> dict[str, Any]:
         with self._lock:
             try:
-                if self.state != RECORDING:
+                if self.state != RECORDING or self._stopping:
                     return self._reply(True)
-                self._begin_finish(self._tag, paragraph_end=True, restart_with="prose", next_tag="prose")
+                self._tag = "prose"
+                self._add_boundary(
+                    Boundary(at_sample=self._captured_samples, next_tag="prose", paragraph_end=True)
+                )
                 return self._reply(True)
             except Exception as exc:
                 return self._fail(exc)
@@ -275,89 +427,44 @@ class Daemon:
             try:
                 if name not in TAGS:
                     raise ValueError(f"unknown tag: {name!r}")
-                if self.state == FINISHING or name == self._tag:
+                if self.state != RECORDING:
+                    if name != self._tag:
+                        self._tag = name
+                        self.cues.play(name)
                     return self._reply(True)
-                old = self._tag
+                if self._stopping or name == self._tag:
+                    return self._reply(True)
                 self._tag = name
                 self.cues.play(name)
-                if self.state == RECORDING:
-                    self._begin_finish(old, paragraph_end=False, restart_with=name, next_tag=name)
+                self._add_boundary(
+                    Boundary(at_sample=self._captured_samples, next_tag=name, paragraph_end=False)
+                )
                 return self._reply(True)
-            except Exception as exc:
-                return self._fail(exc)
-
-    def commit(self, text: str) -> dict[str, Any]:
-        with self._lock:
-            try:
-                now = self._monotonic()
-                if self.state == IDLE and self._late is None:
-                    return self._reply(True, text=text)
-                if self._late is not None:
-                    return self._commit_late(text)
-
-                if self.state == RECORDING:
-                    chunk_tag = self._tag
-                    paragraph_end = True
-                    restart_with = None
-                    marker = self._chunk_marker
-                    self.state = IDLE
-                    self._tag = "prose"
-                    self._chunk_tag = None
-                    self._paragraph_end = False
-                    self._restart_with = None
-                    self._chunk_marker = None
-                    self._log(f"commit while recording without stop request chunk_tag={chunk_tag}")
-                else:  # FINISHING
-                    chunk_tag = self._chunk_tag or self._tag
-                    paragraph_end = self._paragraph_end
-                    restart_with = self._restart_with
-                    marker = self._chunk_marker
-                    self._cancel("_fallback_cancel")
-                    self._chunk_tag = None
-                    self._paragraph_end = False
-                    self._chunk_marker = None
-                    latency = max(0.0, now - self._stop_at) if self._stop_at is not None else 0.0
-                    self._stop_at = None
-                    if self._last_latency_s == 0.0 or latency > 0:
-                        self._last_latency_s = latency
-                    self._log(
-                        f"hook commit after {latency:.2f}s chunk_tag={chunk_tag} "
-                        f"paragraph_end={paragraph_end} restart={restart_with is not None} marker={marker}"
-                    )
-                    if restart_with is None:
-                        self.state = IDLE
-                        self._restart_with = None
-
-                formatted = format_chunk(text, chunk_tag, paragraph_end=paragraph_end)
-                if formatted:
-                    self.injector.send(type_steps(formatted))
-                if marker is not None:
-                    self._write_marker(marker, chunk_tag, text)
-                if self.state == FINISHING and restart_with is not None:
-                    self._restart_with = restart_with
-                    self._schedule_restart()
-                return self._reply(True, text="")
             except Exception as exc:
                 return self._fail(exc)
 
     def marker(self) -> dict[str, Any]:
         with self._lock:
             try:
-                if self.state == FINISHING:
-                    return self._reply(True)
-                if self.state == RECORDING:
+                if self.state != RECORDING:
                     number = self.markers.next_number()
                     self.cues.play("marker")
-                    self._log(f"marker M{number} pressed; finishing chunk before writing it")
-                    self._begin_finish(
-                        self._tag, paragraph_end=False, restart_with=self._tag, next_tag=self._tag, marker=number
-                    )
+                    self._write_marker(number, self._tag, "")
+                    self._log(f"marker M{number} written while idle")
                     return self._reply(True, marker=number)
-                self._flush_late()
+                if self._stopping:
+                    return self._reply(True)
                 number = self.markers.next_number()
                 self.cues.play("marker")
-                self._write_marker(number, self._tag, "")
-                self._log(f"marker M{number} written while idle")
+                self._add_boundary(
+                    Boundary(
+                        at_sample=self._captured_samples,
+                        next_tag=self._tag,
+                        paragraph_end=False,
+                        marker=number,
+                    )
+                )
+                self._log(f"marker M{number} queued at sample {self._captured_samples}")
                 return self._reply(True, marker=number)
             except Exception as exc:
                 return self._fail(exc)
