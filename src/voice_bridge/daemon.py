@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -12,7 +12,9 @@ from voice_bridge.capture import BYTES_PER_SAMPLE, SAMPLE_RATE, AudioFrame, fram
 from voice_bridge.config import Config
 from voice_bridge.formatting import TAGS
 from voice_bridge.output import SegmentOutput
-from voice_bridge.plugin_api import EditorPlugin, SttToken
+from voice_bridge.pipeline import TextPipeline
+from voice_bridge.plugin_api import Action, EditorPlugin, SttToken, TextPlugin, Token
+from voice_bridge.tokens import TokenBuilder
 
 IDLE = "idle"
 RECORDING = "recording"
@@ -38,12 +40,14 @@ class Segment:
     tag: str
     start_sample: int
     output: SegmentOutput = field(init=False)
+    token_builder: TokenBuilder = field(init=False)
     raw_fed: str = ""
     ending: bool = False
     insert_ready: bool = False
 
     def __post_init__(self) -> None:
         self.output = SegmentOutput(self.tag)
+        self.token_builder = TokenBuilder(self.id, self.tag, self.start_sample)
 
 
 class Daemon:
@@ -60,6 +64,7 @@ class Daemon:
         now: Callable[[], datetime] | None = None,
         log: Callable[[str], None] | None = None,
         stt_factory: Callable[[], Any] | None = None,
+        plugins: Sequence[TextPlugin] = (),
     ) -> None:
         self.config = config
         self.capture = capture
@@ -70,6 +75,7 @@ class Daemon:
         self.markers = markers
         self._now = now or datetime.now
         self._log = log or _stderr_log
+        self.pipeline = TextPipeline(plugins, log=self._log)
         self._lock = threading.RLock()
         self.state = IDLE
         self._tag = "prose"
@@ -107,6 +113,25 @@ class Daemon:
             return
         self.editor.insert(text, prepare=not segment.insert_ready)
         segment.insert_ready = True
+
+    def _emit_token_text(self, segment: Segment, text: str) -> None:
+        formatted = segment.output.feed(text)
+        if formatted:
+            self._type_for_segment(segment, formatted)
+
+    def _feed_pipeline(
+        self, tokens: list[Token], actions_sink: list[Action]
+    ) -> list[Token]:
+        emitted: list[Token] = []
+        for token in tokens:
+            out, actions = self.pipeline.feed(token)
+            emitted.extend(out)
+            actions_sink.extend(actions)
+        return emitted
+
+    def _process_tokens(self, segment: Segment, tokens: list[Token], actions_sink: list[Action]) -> None:
+        for token in self._feed_pipeline(tokens, actions_sink):
+            self._emit_token_text(segment, token.text)
 
     def _write_marker(self, number: int, tag: str, text: str) -> None:
         self.editor.marker(number)
@@ -302,7 +327,6 @@ class Daemon:
         tentative: str,
         tokens: list[SttToken],
     ) -> None:
-        del tokens
         with self._lock:
             try:
                 segment = self._segment
@@ -316,11 +340,17 @@ class Daemon:
                 delta = committed[len(segment.raw_fed) :]
                 segment.raw_fed = committed
                 if delta:
-                    self._type_for_segment(segment, segment.output.feed(delta))
+                    derived = segment.token_builder.feed(
+                        delta, tokens, self._segment_sent_until
+                    )
+                    actions: list[Action] = []
+                    self._process_tokens(segment, derived, actions)
             except Exception as exc:
                 self._fail(exc)
 
-    def _complete_segment(self, segment: Segment, final_text: str) -> str:
+    def _complete_segment(
+        self, segment: Segment, final_text: str, final_tokens: list[SttToken]
+    ) -> str:
         delta = ""
         stable = segment.raw_fed.strip()
         if not segment.raw_fed:
@@ -339,11 +369,23 @@ class Daemon:
                 self.cues.play("error")
             except Exception:
                 pass
-        out = segment.output.feed(delta) if delta else ""
-        return out + segment.output.finish()
+        derived = segment.token_builder.feed(delta, final_tokens, self._segment_sent_until)
+        actions: list[Action] = []
+        emitted = self._feed_pipeline(derived, actions)
+        flushed, flush_actions = self.pipeline.flush()
+        actions.extend(flush_actions)
+        emitted.extend(flushed)
+        parts: list[str] = []
+        for token in emitted:
+            formatted = segment.output.feed(token.text)
+            if formatted:
+                parts.append(formatted)
+        closing = segment.output.finish()
+        if closing:
+            parts.append(closing)
+        return "".join(parts)
 
     def _on_final(self, segment_id: int, text: str, tokens: list[SttToken]) -> None:
-        del tokens
         with self._lock:
             try:
                 segment = self._segment
@@ -355,7 +397,7 @@ class Daemon:
                     self._log(f"segment {segment_id} finalized without a boundary")
                     return
 
-                output = self._complete_segment(segment, text)
+                output = self._complete_segment(segment, text, tokens)
                 if segment.output.content:
                     output += "\n\n" if boundary.paragraph_end else " "
                 self._type_for_segment(segment, output)

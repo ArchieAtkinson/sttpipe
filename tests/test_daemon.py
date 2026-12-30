@@ -132,7 +132,7 @@ class FakeStt:
 
 @pytest.fixture
 def make(config, tmp_path):
-    def _make(live_typing=True, **overrides):
+    def _make(live_typing=True, plugins=(), **overrides):
         settings = {"stt_feed_ms": 20, **overrides}
         cfg = replace(
             config,
@@ -155,6 +155,7 @@ def make(config, tmp_path):
             markers=markers,
             now=lambda: NOW,
             log=lambda message: None,
+            plugins=plugins,
         )
         return daemon, capture, stt, injector, cues, markers
 
@@ -471,3 +472,85 @@ def test_invalid_tag_is_an_error(make):
     reply = daemon.tag("nope")
     assert reply["ok"] is False
     assert daemon.status()["state"] == "idle"
+
+
+def test_text_plugin_rewrites_tokens_live(make):
+    from voice_bridge.plugin_api import TextResult, Token
+
+    class Upper:
+        def feed(self, token):
+            return TextResult([Token(token.text.upper(), token.segment, token.tag,
+                                      token.t0_sample, token.t1_sample)])
+        def flush(self):
+            return TextResult()
+
+    daemon, capture, stt, injector, _, _ = make(plugins=[Upper()])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("Hello world")
+    assert injector.text == "HELLO WORLD"
+    daemon.session_toggle()
+    stt.final("Hello world.")
+    assert injector.text == "HELLO WORLD.\n\n"
+
+
+def test_text_plugin_holdback_defers_typing(make):
+    from voice_bridge.plugin_api import TextResult
+
+    class Hold:
+        def __init__(self):
+            self.held = None
+        def feed(self, token):
+            if self.held is None:
+                self.held = token
+                return TextResult()
+            out = [self.held, token]
+            self.held = None
+            return TextResult(out)
+        def flush(self):
+            if self.held is None:
+                return TextResult()
+            held, self.held = self.held, None
+            return TextResult([held])
+
+    daemon, capture, stt, injector, _, _ = make(plugins=[Hold()])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("one")
+    assert injector.text == ""
+    stt.update("one two")
+    assert injector.text == "one two"
+    daemon.session_toggle()
+    stt.final("one two.")
+    assert injector.text == "one two.\n\n"
+
+
+def test_live_typing_false_runs_plugins_on_final_tokens(make):
+    from voice_bridge.plugin_api import TextResult, Token
+
+    class Upper:
+        def feed(self, token):
+            return TextResult([Token(token.text.upper(), token.segment, token.tag,
+                                      token.t0_sample, token.t1_sample)])
+        def flush(self):
+            return TextResult()
+
+    daemon, capture, stt, injector, cues, _ = make(live_typing=False, plugins=[Upper()])
+    start(daemon, capture)
+    capture.emit(16000)
+    stt.update("helo")
+    assert injector.text == ""
+    daemon.session_toggle()
+    stt.final("Hello.")
+    assert injector.text == "HELLO.\n\n"
+    assert "error" not in cues.played
+
+
+def test_failing_text_plugin_is_bypassed_in_daemon(make):
+    class Broken:
+        def feed(self, token): raise RuntimeError("boom")
+        def flush(self): raise RuntimeError("boom")
+    daemon, capture, stt, injector, _, _ = make(plugins=[Broken()])
+    start(daemon, capture); capture.emit(16000)
+    stt.update("Hello")
+    assert injector.text == "Hello"

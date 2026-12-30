@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
@@ -18,6 +18,27 @@ class Token:
     tag: str
     t0_sample: int | None = None
     t1_sample: int | None = None
+
+
+@dataclass(frozen=True)
+class Action:
+    kind: str
+    text: str = ""
+    count: int = 0
+    command: str = ""
+    args: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class TextResult:
+    tokens: list[Token] = field(default_factory=list)
+    actions: list[Action] = field(default_factory=list)
+
+
+class TextPlugin(Protocol):
+    def feed(self, token: Token) -> TextResult: ...
+
+    def flush(self) -> TextResult: ...
 
 
 class EditorPlugin(Protocol):
