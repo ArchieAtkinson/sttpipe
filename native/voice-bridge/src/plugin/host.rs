@@ -370,7 +370,10 @@ fn build_module(
                     "sleep seconds must be a non-negative number".to_string(),
                 ));
             }
-            std::thread::sleep(Duration::from_secs_f64(seconds));
+            let duration = Duration::try_from_secs_f64(seconds).map_err(|_| {
+                mlua::Error::RuntimeError("sleep seconds out of range".to_string())
+            })?;
+            std::thread::sleep(duration);
             Ok(())
         })?,
     )?;
@@ -574,7 +577,7 @@ pub fn run_process(argv: &[String], opts: &RunOptions) -> JobResult {
 
     let deadline = opts
         .timeout_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+        .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let mut timed_out = false;
     let mut wait_error: Option<String> = None;
     let mut status = None;
@@ -845,6 +848,46 @@ mod tests {
             .unwrap();
         assert!(host.is_fatal());
         assert_eq!(host.fatal_message().as_deref(), Some("fatal from lua"));
+    }
+
+    #[test]
+    fn sleep_huge_raises_lua_error_instead_of_panicking() {
+        let dir = temp_dir("sleep-huge");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        let (ok, err): (bool, String) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                local ok, err = pcall(function() vb.sleep(1e300) end)
+                return ok, tostring(err)
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(!ok);
+        assert!(err.contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn huge_timeout_ms_is_treated_as_no_deadline() {
+        let dir = temp_dir("huge-timeout");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        let (stdout, timed_out): (String, bool) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                local r = vb.run({"/bin/sh", "-c", "printf ok"}, { timeout_ms = 9223372036854775807 })
+                return r.stdout, r.timed_out
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(stdout, "ok");
+        assert!(!timed_out);
     }
 
     #[test]

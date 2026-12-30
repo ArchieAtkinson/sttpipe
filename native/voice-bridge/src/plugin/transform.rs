@@ -185,18 +185,8 @@ fn parse_result_value(lua: &Lua, value: Value, log: &LogFn) -> Result<TransformR
         }
     }
 
-    let actions = match table.get::<Value>("actions").map_err(|e| e.to_string())? {
-        Value::Nil => Vec::new(),
-        Value::Table(_) => {
-            parse_actions(lua, table.get::<Value>("actions").map_err(|e| e.to_string())?, log)
-        }
-        other => {
-            return Err(format!(
-                "actions must be a table, got {}",
-                other.type_name()
-            ))
-        }
-    };
+    let actions_value = table.get::<Value>("actions").map_err(|e| e.to_string())?;
+    let actions = parse_actions(lua, actions_value, log);
 
     Ok(TransformResult { tokens, actions })
 }
@@ -523,6 +513,36 @@ mod tests {
             "logs: {logs:?}"
         );
         assert!(!transformer.is_disabled());
+    }
+
+    #[test]
+    fn non_table_actions_field_logged_and_ignored() {
+        let dir = temp_dir("bad-actions-field");
+        let (log, logs) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "bad_actions",
+            r#"
+            return {
+              feed = function(token)
+                return { tokens = { token }, actions = "not a table" }
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let result = transformer.feed(tok("a")).unwrap();
+        assert_eq!(result.tokens.len(), 1);
+        assert_eq!(result.tokens[0].text, "a");
+        assert!(result.actions.is_empty());
+        assert!(!transformer.is_disabled());
+        let logs = logs.lock().unwrap();
+        assert!(
+            logs.iter()
+                .any(|line| line.starts_with("invalid plugin action: ") && line.contains("table")),
+            "logs: {logs:?}"
+        );
     }
 
     #[test]
