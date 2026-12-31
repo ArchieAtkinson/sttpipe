@@ -1,7 +1,9 @@
 use voice_bridge_toolkit::config::Config;
+use voice_bridge_toolkit::display::DisplayPrimitive;
 use crate::overlay::client::{fetch_snapshot, POLL_TIMEOUT};
 use crate::overlay::model::{
-    render_snapshot, resolve_overlay_binds, smooth_meter, OverlaySnapshot, ViewState,
+    build_panel, effective_level, parse_overlay_items, resolve_overlay_binds, smooth_meter,
+    InlineItem, OverlayItem, OverlaySnapshot, PanelModel, PanelRow,
 };
 use fontdue::{Font, FontSettings};
 use smithay_client_toolkit::delegate_layer;
@@ -28,12 +30,14 @@ use tiny_skia::{
 };
 
 const MIN_PANEL_WIDTH: u32 = 320;
-const HEADER_HEIGHT: u32 = 34;
-const BINDS_HEIGHT: u32 = 34;
+const ROW_HEIGHT: u32 = 34;
 const BOTTOM_PADDING: u32 = 10;
 const SIDE_PADDING: f32 = 12.0;
 const CELL_GAP: f32 = 14.0;
 const CELL_PADDING: f32 = 10.0;
+const INLINE_GAP: f32 = 12.0;
+const INLINE_METER_WIDTH: f32 = 64.0;
+const INLINE_BAR_HEIGHT: f32 = 7.0;
 const HEADLINE_FONT_PX: f32 = 15.0;
 const CAPTION_FONT_PX: f32 = 10.0;
 const KEY_FONT_PX: f32 = 12.0;
@@ -48,19 +52,64 @@ fn bind_cell_width(keys: &str, label: &str) -> f32 {
     mono_width(keys, KEY_FONT_PX).max(mono_width(label, LABEL_FONT_PX)) + CELL_PADDING
 }
 
-fn panel_width(binds: &[(String, String)]) -> u32 {
+fn binds_width(binds: &[(String, String)]) -> f32 {
     let cells: f32 = binds
         .iter()
         .map(|(keys, label)| bind_cell_width(keys, label))
         .sum();
     let gaps = CELL_GAP * binds.len().saturating_sub(1) as f32;
-    (SIDE_PADDING * 2.0 + cells + gaps)
-        .ceil()
-        .max(MIN_PANEL_WIDTH as f32) as u32
+    cells + gaps
 }
 
-fn panel_height() -> u32 {
-    HEADER_HEIGHT + BINDS_HEIGHT + BOTTOM_PADDING
+fn value_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn inline_item_width(item: &InlineItem) -> f32 {
+    match item {
+        InlineItem::State { text, .. } => 16.0 + mono_width(text, HEADLINE_FONT_PX),
+        InlineItem::Tag { text } => mono_width(text, HEADLINE_FONT_PX),
+        InlineItem::Level { .. } => {
+            mono_width("INPUT", CAPTION_FONT_PX) + 8.0 + INLINE_METER_WIDTH
+        }
+        InlineItem::Plugin { key, primitive } => match primitive {
+            DisplayPrimitive::Text(text) => mono_width(text, LABEL_FONT_PX),
+            DisplayPrimitive::Value(value) => {
+                let text = format!("{key}: {}", value_text(value));
+                mono_width(&text, LABEL_FONT_PX)
+            }
+            DisplayPrimitive::Badge(text) => mono_width(text, LABEL_FONT_PX) + CELL_PADDING,
+            DisplayPrimitive::Meter(_) => {
+                mono_width(key, CAPTION_FONT_PX) + 8.0 + INLINE_METER_WIDTH
+            }
+        },
+    }
+}
+
+fn inline_row_width(items: &[InlineItem]) -> f32 {
+    let elements: f32 = items.iter().map(inline_item_width).sum();
+    let gaps = INLINE_GAP * items.len().saturating_sub(1) as f32;
+    SIDE_PADDING * 2.0 + elements + gaps
+}
+
+fn panel_width(panel: &PanelModel) -> u32 {
+    let widest = panel
+        .rows
+        .iter()
+        .map(|row| match row {
+            PanelRow::Inline(items) => inline_row_width(items),
+            PanelRow::Keybinds(binds) => SIDE_PADDING * 2.0 + binds_width(binds),
+        })
+        .fold(0.0_f32, f32::max);
+    widest.ceil().max(MIN_PANEL_WIDTH as f32) as u32
+}
+
+fn panel_height(panel: &PanelModel) -> u32 {
+    let rows = panel.rows.len().max(1) as u32;
+    rows * ROW_HEIGHT + BOTTOM_PADDING
 }
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const METER_FRAME: Duration = Duration::from_millis(16);
@@ -75,9 +124,10 @@ struct App {
     surface: wl_surface::WlSurface,
     _layer: LayerSurface,
     font: Font,
+    items: Vec<OverlayItem>,
     binds: Vec<(String, String)>,
     snapshot: OverlaySnapshot,
-    view: ViewState,
+    panel: PanelModel,
     meter: f32,
     meter_target: f32,
     width: u32,
@@ -163,11 +213,15 @@ impl LayerShellHandler for App {
     ) {
         let (width, height) = configure.new_size;
         self.width = if width == 0 {
-            panel_width(&self.binds)
+            panel_width(&self.panel)
         } else {
             width
         };
-        self.height = if height == 0 { panel_height() } else { height };
+        self.height = if height == 0 {
+            panel_height(&self.panel)
+        } else {
+            height
+        };
         self.configured = true;
         self.needs_redraw = true;
     }
@@ -360,84 +414,50 @@ fn palette(style: &str) -> Palette {
     }
 }
 
-fn render_panel(
+fn draw_meter(
     pixmap: &mut Pixmap,
     font: &Font,
-    view: &ViewState,
-    meter: f32,
-    binds: &[(String, String)],
+    x: f32,
+    top: f32,
+    label: &str,
+    value: f32,
+    colors: &Palette,
     scale: f32,
 ) {
-    let width = pixmap.width();
-    let height = pixmap.height();
-    let colors = palette(&view.style);
-    draw_panel_frame(pixmap, width, height, scale);
-
-    let padding = SIDE_PADDING;
-    let dot_x = padding + 4.0;
-    let dot_y = HEADER_HEIGHT as f32 / 2.0;
-    if let Some(circle) = PathBuilder::from_circle(dot_x, dot_y, 4.0) {
-        let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(colors.dot.0, colors.dot.1, colors.dot.2, 255));
-        pixmap.fill_path(
-            &circle,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
-    let headline_x = padding + 16.0;
+    let center_y = top + ROW_HEIGHT as f32 / 2.0;
     draw_text(
         pixmap,
         font,
-        &view.headline,
-        headline_x,
-        dot_y + 5.0,
-        HEADLINE_FONT_PX,
-        colors.headline,
-        1.0,
-        scale,
-    );
-
-    let caption_x = headline_x + mono_width(&view.headline, HEADLINE_FONT_PX) + 12.0;
-    draw_text(
-        pixmap,
-        font,
-        "INPUT",
-        caption_x,
-        dot_y + 4.0,
+        label,
+        x,
+        center_y + 4.0,
         CAPTION_FONT_PX,
         (143, 150, 163),
         1.0,
         scale,
     );
-    let bar_x = caption_x + mono_width("INPUT", CAPTION_FONT_PX) + 8.0;
-    let bar_y = dot_y - 3.5;
-    let logical_width = width as f32 / scale;
-    let bar_width = (logical_width - bar_x - padding).max(0.0);
-    let bar_height = 7.0_f32;
-    let bar_radius = 3.5_f32;
+    let bar_x = x + mono_width(label, CAPTION_FONT_PX) + 8.0;
+    let bar_y = center_y - 3.5;
     fill_rounded(
         pixmap,
         bar_x,
         bar_y,
-        bar_width,
-        bar_height,
-        bar_radius,
+        INLINE_METER_WIDTH,
+        INLINE_BAR_HEIGHT,
+        3.5,
         Color::from_rgba8(255, 255, 255, 20),
         scale,
     );
-    let fraction = meter.clamp(0.0, 1.0);
-    let progress_width = bar_width * fraction;
+    let fraction = value.clamp(0.0, 1.0);
+    let progress_width = INLINE_METER_WIDTH * fraction;
     if progress_width > 0.0 {
         fill_rounded(
             pixmap,
             bar_x,
             bar_y,
             progress_width,
-            bar_height,
-            bar_radius.min(progress_width / 2.0),
+            INLINE_BAR_HEIGHT,
+            3.5_f32.min(progress_width / 2.0),
             Color::from_rgba8(
                 colors.progress.0,
                 colors.progress.1,
@@ -447,9 +467,144 @@ fn render_panel(
             scale,
         );
     }
+}
 
-    let rows_top = HEADER_HEIGHT as f32;
-    let mut x = padding;
+fn draw_inline_row(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    items: &[InlineItem],
+    top: f32,
+    colors: &Palette,
+    meter: f32,
+    scale: f32,
+) {
+    let center_y = top + ROW_HEIGHT as f32 / 2.0;
+    let mut x = SIDE_PADDING;
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            x += INLINE_GAP;
+        }
+        match item {
+            InlineItem::State { text, .. } => {
+                if let Some(circle) = PathBuilder::from_circle(x + 4.0, center_y, 4.0) {
+                    let mut paint = Paint::default();
+                    paint.set_color(Color::from_rgba8(
+                        colors.dot.0,
+                        colors.dot.1,
+                        colors.dot.2,
+                        255,
+                    ));
+                    pixmap.fill_path(
+                        &circle,
+                        &paint,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+                draw_text(
+                    pixmap,
+                    font,
+                    text,
+                    x + 16.0,
+                    center_y + 5.0,
+                    HEADLINE_FONT_PX,
+                    colors.headline,
+                    1.0,
+                    scale,
+                );
+                x += inline_item_width(item);
+            }
+            InlineItem::Tag { text } => {
+                draw_text(
+                    pixmap,
+                    font,
+                    text,
+                    x,
+                    center_y + 5.0,
+                    HEADLINE_FONT_PX,
+                    colors.headline,
+                    1.0,
+                    scale,
+                );
+                x += inline_item_width(item);
+            }
+            InlineItem::Level { .. } => {
+                draw_meter(pixmap, font, x, top, "INPUT", meter, colors, scale);
+                x += inline_item_width(item);
+            }
+            InlineItem::Plugin { key, primitive } => match primitive {
+                DisplayPrimitive::Text(text) => {
+                    draw_text(
+                        pixmap,
+                        font,
+                        text,
+                        x,
+                        center_y + 4.0,
+                        LABEL_FONT_PX,
+                        (215, 218, 224),
+                        1.0,
+                        scale,
+                    );
+                    x += inline_item_width(item);
+                }
+                DisplayPrimitive::Value(value) => {
+                    let text = format!("{key}: {}", value_text(value));
+                    draw_text(
+                        pixmap,
+                        font,
+                        &text,
+                        x,
+                        center_y + 4.0,
+                        LABEL_FONT_PX,
+                        (215, 218, 224),
+                        1.0,
+                        scale,
+                    );
+                    x += inline_item_width(item);
+                }
+                DisplayPrimitive::Badge(text) => {
+                    let width = mono_width(text, LABEL_FONT_PX) + CELL_PADDING;
+                    fill_rounded(
+                        pixmap,
+                        x,
+                        center_y - 10.0,
+                        width,
+                        20.0,
+                        10.0,
+                        Color::from_rgba8(196, 181, 253, 45),
+                        scale,
+                    );
+                    draw_text(
+                        pixmap,
+                        font,
+                        text,
+                        x + CELL_PADDING / 2.0,
+                        center_y + 4.0,
+                        LABEL_FONT_PX,
+                        (215, 218, 224),
+                        1.0,
+                        scale,
+                    );
+                    x += inline_item_width(item);
+                }
+                DisplayPrimitive::Meter(value) => {
+                    draw_meter(pixmap, font, x, top, key, *value as f32, colors, scale);
+                    x += inline_item_width(item);
+                }
+            },
+        }
+    }
+}
+
+fn draw_keybinds_row(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    binds: &[(String, String)],
+    top: f32,
+    scale: f32,
+) {
+    let mut x = SIDE_PADDING;
     for (keys, label) in binds {
         let cell_width = bind_cell_width(keys, label);
         let key_width = mono_width(keys, KEY_FONT_PX);
@@ -458,7 +613,7 @@ fn render_panel(
             font,
             keys,
             x + (cell_width - key_width) / 2.0,
-            rows_top + 13.0,
+            top + 13.0,
             KEY_FONT_PX,
             (196, 181, 253),
             1.0,
@@ -470,13 +625,35 @@ fn render_panel(
             font,
             label,
             x + (cell_width - label_width) / 2.0,
-            rows_top + 29.0,
+            top + 29.0,
             LABEL_FONT_PX,
             (215, 218, 224),
             1.0,
             scale,
         );
         x += cell_width + CELL_GAP;
+    }
+}
+
+fn render_panel(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    panel: &PanelModel,
+    meter: f32,
+    scale: f32,
+) {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let colors = palette(&panel.style);
+    draw_panel_frame(pixmap, width, height, scale);
+    for (index, row) in panel.rows.iter().enumerate() {
+        let top = index as f32 * ROW_HEIGHT as f32;
+        match row {
+            PanelRow::Inline(items) => {
+                draw_inline_row(pixmap, font, items, top, &colors, meter, scale)
+            }
+            PanelRow::Keybinds(binds) => draw_keybinds_row(pixmap, font, binds, top, scale),
+        }
     }
 }
 
@@ -502,14 +679,7 @@ impl App {
         let height = self.height.max(1) * scale;
         let mut pixmap =
             Pixmap::new(width, height).ok_or_else(|| "failed to allocate overlay pixmap".to_string())?;
-        render_panel(
-            &mut pixmap,
-            &self.font,
-            &self.view,
-            self.meter,
-            &self.binds,
-            scale_f,
-        );
+        render_panel(&mut pixmap, &self.font, &self.panel, self.meter, scale_f);
         let stride = (width * 4) as i32;
         let (buffer, canvas) = self
             .pool
@@ -549,6 +719,11 @@ impl App {
 
 pub fn run(config: &Config) -> Result<(), String> {
     let debug = std::env::var_os("VOICE_BRIDGE_OVERLAY_DEBUG").is_some();
+    let selected = parse_overlay_items(&config.overlay_items);
+    for skipped in &selected.skipped {
+        eprintln!("voice-bridge overlay: ignoring unknown overlay item: {skipped}");
+    }
+    let items = selected.items;
     let binds = resolve_overlay_binds(config);
     debug_log(debug, &format!("starting with {} keybinds", binds.len()));
 
@@ -576,8 +751,10 @@ pub fn run(config: &Config) -> Result<(), String> {
         Some("voice-bridge-overlay"),
         None,
     );
-    let width = panel_width(&binds);
-    let height = panel_height();
+    let snapshot = OverlaySnapshot::offline();
+    let panel = build_panel(&snapshot, &items, &binds);
+    let width = panel_width(&panel);
+    let height = panel_height(&panel);
     // Anchoring to TOP alone makes the compositor center the surface
     // horizontally at its requested size; adding LEFT|RIGHT would stretch it.
     layer.set_anchor(Anchor::TOP);
@@ -598,8 +775,6 @@ pub fn run(config: &Config) -> Result<(), String> {
     .map_err(|error| format!("failed to allocate Wayland shared memory pool: {error}"))?;
     let font = Font::from_bytes(FONT_BYTES, FontSettings::default())
         .map_err(|error| format!("failed to load embedded overlay font: {error}"))?;
-    let snapshot = OverlaySnapshot::offline();
-    let view = render_snapshot(&snapshot);
     let mut app = App {
         shm,
         _layer_shell: layer_shell,
@@ -608,9 +783,10 @@ pub fn run(config: &Config) -> Result<(), String> {
         surface,
         _layer: layer,
         font,
+        items,
         binds,
         snapshot,
-        view,
+        panel,
         meter: 0.0,
         meter_target: 0.0,
         width,
@@ -641,12 +817,20 @@ pub fn run(config: &Config) -> Result<(), String> {
                 debug_log(
                     debug,
                     &format!(
-                        "snapshot connected={} state={} tag={} level={:.3}",
+                        "snapshot connected={} state={} tag={:?} level={:.3}",
                         fetched.connected, fetched.state, fetched.tag, fetched.input_level
                     ),
                 );
-                app.view = render_snapshot(&fetched);
-                app.meter_target = app.view.meter;
+                let panel = build_panel(&fetched, &app.items, &app.binds);
+                let width = panel_width(&panel);
+                let height = panel_height(&panel);
+                if width != app.width || height != app.height {
+                    app.width = width;
+                    app.height = height;
+                    app._layer.set_size(width, height);
+                }
+                app.meter_target = effective_level(&fetched);
+                app.panel = panel;
                 app.snapshot = fetched;
                 app.needs_redraw = true;
             }

@@ -16,15 +16,14 @@ pub const DEFAULT_OVERLAY_BINDS: &[(&str, &str)] = &[
     ("Mod+Alt+Return", "paragraph"),
     ("Mod+Alt+M", "marker"),
 ];
+/// Ordered display items shown by the overlay by default (matches the original
+/// panel). Other entries name plugin-published items as `<plugin>.<item>`.
+/// Unknown names are skipped and logged by the overlay; plugin items that are
+/// not currently published are skipped.
+pub const DEFAULT_OVERLAY_ITEMS: &[&str] = &["state", "tag", "level", "keybinds"];
 pub const DEFAULT_PLUGINS: &[&str] = &[
     "dictation", "markdown", "helix", "hooks", "cues", "silence",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OverlayBind {
-    pub keys: String,
-    pub label: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CommandsConfig {
@@ -54,7 +53,7 @@ pub struct Config {
     pub stt_right_ms: i64,
     pub stream_output: bool,
     pub niri_config_path: PathBuf,
-    pub overlay_binds: Option<Vec<OverlayBind>>,
+    pub overlay_items: Vec<String>,
     pub plugin_dir: PathBuf,
     pub plugins: Vec<String>,
     pub hook_timeout_ms: i64,
@@ -211,39 +210,28 @@ pub fn resolve_worker_bin(binary: &str) -> String {
     )
 }
 
-fn parse_overlay_binds(value: &toml::Value) -> Result<Vec<OverlayBind>, ConfigError> {
+fn parse_overlay_items(value: &toml::Value) -> Result<Vec<String>, ConfigError> {
     let Some(entries) = value.as_array() else {
         return Err(ConfigError(
-            "overlay_binds must be a list of { keys, label } tables".to_string(),
+            "overlay_items must be a list of item names".to_string(),
         ));
     };
-    let mut binds = Vec::with_capacity(entries.len());
+    let mut items = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Some(table) = entry.as_table() else {
+        let toml::Value::String(name) = entry else {
             return Err(ConfigError(
-                "overlay_binds entries must be { keys, label } tables".to_string(),
+                "overlay_items entries must be non-empty strings".to_string(),
             ));
         };
-        let keys = table.get("keys").and_then(toml::Value::as_str);
-        let label = table.get("label").and_then(toml::Value::as_str);
-        let (Some(keys), Some(label)) = (keys, label) else {
+        let name = name.trim();
+        if name.is_empty() {
             return Err(ConfigError(
-                "overlay_binds entries need non-empty string keys and label".to_string(),
-            ));
-        };
-        let keys = keys.trim();
-        let label = label.trim();
-        if keys.is_empty() || label.is_empty() {
-            return Err(ConfigError(
-                "overlay_binds entries need non-empty string keys and label".to_string(),
+                "overlay_items entries must be non-empty strings".to_string(),
             ));
         }
-        binds.push(OverlayBind {
-            keys: keys.to_string(),
-            label: label.to_string(),
-        });
+        items.push(name.to_string());
     }
-    Ok(binds)
+    Ok(items)
 }
 
 fn string_field<'a>(
@@ -334,7 +322,7 @@ fn default_config(env: &Env) -> Config {
         stt_right_ms: 1040,
         stream_output: true,
         niri_config_path,
-        overlay_binds: None,
+        overlay_items: DEFAULT_OVERLAY_ITEMS.iter().map(|s| s.to_string()).collect(),
         plugin_dir: config_home.join("voice-bridge").join("plugins"),
         plugins: DEFAULT_PLUGINS.iter().map(|s| s.to_string()).collect(),
         hook_timeout_ms: 2000,
@@ -554,28 +542,14 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     if let Some(value) = bool_field(data, "stt_perf_log")? {
         config.stt_perf_log = value;
     }
-    if let Some(value) = data.get("overlay_binds") {
-        config.overlay_binds = Some(parse_overlay_binds(value)?);
+    if let Some(value) = data.get("overlay_items") {
+        config.overlay_items = parse_overlay_items(value)?;
     }
     Ok(config)
 }
 
 impl Config {
     pub fn config_view(&self, env: &Env) -> JsonValue {
-        let overlay_binds = match &self.overlay_binds {
-            None => JsonValue::Null,
-            Some(binds) => JsonValue::Array(
-                binds
-                    .iter()
-                    .map(|bind| {
-                        serde_json::json!({
-                            "keys": bind.keys,
-                            "label": bind.label,
-                        })
-                    })
-                    .collect(),
-            ),
-        };
         let hooks: serde_json::Map<String, JsonValue> = self
             .hooks
             .iter()
@@ -616,7 +590,7 @@ impl Config {
             "stt_right_ms": self.stt_right_ms,
             "stream_output": self.stream_output,
             "niri_config_path": self.niri_config_path.to_string_lossy().into_owned(),
-            "overlay_binds": overlay_binds,
+            "overlay_items": self.overlay_items,
             "plugin_dir": self.plugin_dir.to_string_lossy().into_owned(),
             "plugins": self.plugins,
             "hook_timeout_ms": self.hook_timeout_ms,
@@ -752,7 +726,15 @@ mod tests {
             config.niri_config_path,
             root.join("home").join(".config").join("niri").join("config.kdl")
         );
-        assert_eq!(config.overlay_binds, None);
+        assert_eq!(
+            config.overlay_items,
+            vec![
+                "state".to_string(),
+                "tag".to_string(),
+                "level".to_string(),
+                "keybinds".to_string()
+            ]
+        );
         assert_eq!(config.hook_timeout_ms, 2000);
         assert!(config.hooks.is_empty());
     }
@@ -819,68 +801,42 @@ mod tests {
     }
 
     #[test]
-    fn overlay_binds_override() {
-        let root = temp_dir("overlay-binds");
+    fn overlay_items_override_in_order() {
+        let root = temp_dir("overlay-items");
         let env = fixture(&root);
         let path = write_config(
             &root,
-            "overlay_binds = [\n\
-               { keys = \"Ctrl+Space\", label = \"dictate\" },\n\
-               { keys = \"Ctrl+P\", label = \"prose\" },\n\
-             ]\n",
+            "overlay_items = [\"tag\", \"cues.active\", \"state\", \"level\"]\n",
         );
         let config = load_config(Some(&path), &env).unwrap();
         assert_eq!(
-            config.overlay_binds,
-            Some(vec![
-                OverlayBind {
-                    keys: "Ctrl+Space".to_string(),
-                    label: "dictate".to_string()
-                },
-                OverlayBind {
-                    keys: "Ctrl+P".to_string(),
-                    label: "prose".to_string()
-                },
-            ])
+            config.overlay_items,
+            vec![
+                "tag".to_string(),
+                "cues.active".to_string(),
+                "state".to_string(),
+                "level".to_string()
+            ]
         );
         let view = config.config_view(&env);
         assert_eq!(
-            view["overlay_binds"],
-            json!([
-                {"keys": "Ctrl+Space", "label": "dictate"},
-                {"keys": "Ctrl+P", "label": "prose"}
-            ])
+            view["overlay_items"],
+            json!(["tag", "cues.active", "state", "level"])
         );
     }
 
     #[test]
-    fn invalid_overlay_binds_rejected() {
+    fn invalid_overlay_items_rejected() {
         let root = temp_dir("overlay-invalid");
         let env = fixture(&root);
         let cases = [
-            (
-                "\"not a list\"",
-                "overlay_binds must be a list of { keys, label } tables",
-            ),
-            (
-                "[{ keys = \"Ctrl+Space\" }]",
-                "overlay_binds entries need non-empty string keys and label",
-            ),
-            (
-                "[{ keys = \"Ctrl+Space\", label = \"\" }]",
-                "overlay_binds entries need non-empty string keys and label",
-            ),
-            (
-                "[{ keys = \"\", label = \"dictate\" }]",
-                "overlay_binds entries need non-empty string keys and label",
-            ),
-            (
-                "[{ keys = 1, label = \"dictate\" }]",
-                "overlay_binds entries need non-empty string keys and label",
-            ),
+            ("\"not a list\"", "overlay_items must be a list of item names"),
+            ("[1]", "overlay_items entries must be non-empty strings"),
+            ("[\"\"]", "overlay_items entries must be non-empty strings"),
+            ("[\"  \"]", "overlay_items entries must be non-empty strings"),
         ];
         for (value, expected) in cases {
-            let path = write_config(&root, &format!("overlay_binds = {value}\n"));
+            let path = write_config(&root, &format!("overlay_items = {value}\n"));
             let err = load_config(Some(&path), &env).unwrap_err();
             assert_eq!(err.0, expected, "value: {value}");
         }
@@ -1084,7 +1040,7 @@ mod tests {
         let path = write_config(
             &root,
             "capture_target = \"mic\"\n\
-             overlay_binds = [{ keys = \"Ctrl+O\", label = \"overlay\" }]\n",
+             overlay_items = [\"state\", \"tag\"]\n",
         );
         let config = load_config(Some(&path), &env).unwrap();
         let view = config.config_view(&env);
@@ -1109,7 +1065,7 @@ mod tests {
             "stt_right_ms",
             "stream_output",
             "niri_config_path",
-            "overlay_binds",
+            "overlay_items",
             "plugin_dir",
             "plugins",
             "hook_timeout_ms",
@@ -1123,7 +1079,7 @@ mod tests {
         }
         assert!(view.get("editor").is_none());
         assert_eq!(view["capture_target"], json!("mic"));
-        assert_eq!(view["overlay_binds"][0]["keys"], json!("Ctrl+O"));
+        assert_eq!(view["overlay_items"], json!(["state", "tag"]));
         assert_eq!(
             view["plugins"],
             json!(["dictation", "markdown", "helix", "hooks", "cues", "silence"])

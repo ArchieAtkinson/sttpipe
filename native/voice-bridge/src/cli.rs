@@ -21,14 +21,13 @@ use voice_bridge_toolkit::plugin::transform::LuaTransformer;
 use voice_bridge_toolkit::server::{send_command, BroadcastSink, Broadcaster, Server};
 use voice_bridge_toolkit::stream::{Action, CoreSink, Transformer};
 
-const USAGE: &str = "usage: voice-bridge [--config PATH] {serve,overlay,session-toggle,end-paragraph,status,tag,command} ...";
+const USAGE: &str = "usage: voice-bridge [--config PATH] {serve [--overlay],overlay,session-toggle,tag,command,status} ...";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Serve { overlay: bool },
     Overlay,
     SessionToggle,
-    EndParagraph,
     Status,
     Tag(String),
     Custom { name: String, args: Map<String, Value> },
@@ -85,23 +84,6 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 Command::SessionToggle
             } else {
                 return Err("invalid arguments for session-toggle".to_string());
-            }
-        }
-        "end-paragraph" => {
-            if rest.is_empty() {
-                Command::EndParagraph
-            } else {
-                return Err("invalid arguments for end-paragraph".to_string());
-            }
-        }
-        "marker" => {
-            if rest.is_empty() {
-                Command::Custom {
-                    name: "marker".to_string(),
-                    args: Map::new(),
-                }
-            } else {
-                return Err("invalid arguments for marker".to_string());
             }
         }
         "status" => {
@@ -287,12 +269,6 @@ pub fn run(argv: Vec<String>, env: &Env) -> i32 {
             }
         },
         Command::SessionToggle => send_simple(&config, "session-toggle", Map::new()),
-        Command::EndParagraph => {
-            let mut fields = Map::new();
-            fields.insert("name".to_string(), Value::String("end-paragraph".to_string()));
-            fields.insert("args".to_string(), Value::Object(Map::new()));
-            send_simple(&config, "command", fields)
-        }
         Command::Status => send_simple(&config, "status", Map::new()),
         Command::Tag(name) => {
             let mut fields = Map::new();
@@ -645,14 +621,11 @@ fn dispatch_request(daemon: &Daemon, request: Value) -> Value {
         return error_reply(format!("unknown command: {display}"));
     };
     match command {
-        "tag" => {
-            let name = match object.get("tag") {
-                Some(Value::String(value)) => value.clone(),
-                Some(Value::Null) | None => String::new(),
-                Some(other) => other.to_string(),
-            };
-            daemon.tag(&name)
-        }
+        "tag" => match object.get("tag") {
+            Some(Value::String(value)) => daemon.tag(value),
+            Some(Value::Null) | None => error_reply("tag requires a name".to_string()),
+            Some(_) => error_reply("tag must be a string".to_string()),
+        },
         "session-toggle" => daemon.session_toggle(),
         "status" => daemon.status(),
         "timeline" => daemon.timeline(),
@@ -1006,6 +979,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_arguments_return_clear_errors() {
+        let cases: [(&[&str], &str); 9] = [
+            (&["--config"], "--config requires a path"),
+            (&["serve", "--bogus"], "invalid arguments for serve"),
+            (&["overlay", "x"], "invalid arguments for overlay"),
+            (
+                &["session-toggle", "x"],
+                "invalid arguments for session-toggle",
+            ),
+            (&["status", "x"], "invalid arguments for status"),
+            (&["tag"], "tag requires a name"),
+            (&["tag", ""], "tag must not be empty"),
+            (&["command"], "command requires a name"),
+            (&["command", "x", "bad"], "key=value"),
+        ];
+        for (args, needle) in cases {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            let err = parse_args(&args).unwrap_err();
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
     fn parse_global_config_and_simple_commands() {
         let parsed = parse_args(&[
             "--config=/tmp/a.toml".to_string(),
@@ -1017,19 +1013,23 @@ mod tests {
         assert_eq!(parsed.command, Command::Tag("thought".to_string()));
         for (arg, expected) in [
             ("session-toggle", Command::SessionToggle),
-            ("end-paragraph", Command::EndParagraph),
-            (
-                "marker",
-                Command::Custom {
-                    name: "marker".to_string(),
-                    args: Map::new(),
-                },
-            ),
             ("status", Command::Status),
         ] {
             let parsed = parse_args(&[arg.to_string()]).unwrap();
             assert_eq!(parsed.command, expected);
         }
+        for legacy in ["end-paragraph", "marker"] {
+            let err = parse_args(&[legacy.to_string()]).unwrap_err();
+            assert!(err.contains("unknown command"), "{legacy}: {err}");
+        }
+        let parsed = parse_args(&["command".to_string(), "end-paragraph".to_string()]).unwrap();
+        assert_eq!(
+            parsed.command,
+            Command::Custom {
+                name: "end-paragraph".to_string(),
+                args: Map::new(),
+            }
+        );
         let parsed = parse_args(&[
             "command".to_string(),
             "marker".to_string(),
@@ -1174,6 +1174,18 @@ mod tests {
         assert_eq!(
             dispatch_request(&daemon, serde_json::json!({"cmd": "end-paragraph"})),
             serde_json::json!({"ok": false, "error": "unknown command: end-paragraph"})
+        );
+        assert_eq!(
+            dispatch_request(&daemon, serde_json::json!({"cmd": "marker"})),
+            serde_json::json!({"ok": false, "error": "unknown command: marker"})
+        );
+        assert_eq!(
+            dispatch_request(&daemon, serde_json::json!({"cmd": "tag"})),
+            serde_json::json!({"ok": false, "error": "tag requires a name"})
+        );
+        assert_eq!(
+            dispatch_request(&daemon, serde_json::json!({"cmd": "tag", "tag": 3})),
+            serde_json::json!({"ok": false, "error": "tag must be a string"})
         );
     }
 }

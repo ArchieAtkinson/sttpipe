@@ -28,7 +28,7 @@ fn toml_string(path: &Path) -> String {
 #[derive(Default)]
 struct FakeState {
     state: String,
-    tag: String,
+    tag: Option<String>,
     calls: Vec<String>,
 }
 
@@ -51,7 +51,7 @@ impl Drop for TestServer {
 fn start_fake_server(socket: &Path) -> (TestServer, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState {
         state: "idle".to_string(),
-        tag: "prose".to_string(),
+        tag: Some("prose".to_string()),
         calls: Vec::new(),
     }));
     let handler_state = Arc::clone(&state);
@@ -83,10 +83,6 @@ fn start_fake_server(socket: &Path) -> (TestServer, Arc<Mutex<FakeState>>) {
                     .to_string();
                 guard.calls.push(format!("command:{name}"));
             }
-            "marker" => {
-                guard.calls.push("marker".to_string());
-                extra.insert("marker".to_string(), json!(1));
-            }
             "tag" => {
                 let name = object
                     .get("tag")
@@ -94,7 +90,7 @@ fn start_fake_server(socket: &Path) -> (TestServer, Arc<Mutex<FakeState>>) {
                     .unwrap_or_default()
                     .to_string();
                 guard.calls.push(format!("tag:{name}"));
-                guard.tag = name;
+                guard.tag = Some(name);
             }
             other => {
                 return json!({"ok": false, "error": format!("unknown command: {other}")});
@@ -105,6 +101,7 @@ fn start_fake_server(socket: &Path) -> (TestServer, Arc<Mutex<FakeState>>) {
         reply.insert("state".to_string(), json!(guard.state));
         reply.insert("tag".to_string(), json!(guard.tag));
         reply.insert("input_level".to_string(), json!(0.0));
+        reply.insert("display".to_string(), json!({}));
         for (key, value) in extra {
             reply.insert(key, value);
         }
@@ -146,6 +143,59 @@ fn status_prints_state_and_tag() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "idle prose");
+}
+
+#[test]
+fn status_with_null_tag_prints_state_only() {
+    let dir = temp_dir("status-null-tag");
+    let socket = dir.join("vb.sock");
+    let (_server, state) = start_fake_server(&socket);
+    state.lock().unwrap().tag = None;
+    let config = dir.join("config.toml");
+    fs::write(&config, format!("socket_path = {}\n", toml_string(&socket))).unwrap();
+    let output = run_cli(&config, &["status"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "idle");
+}
+
+#[test]
+fn legacy_end_paragraph_and_marker_aliases_are_removed() {
+    let dir = temp_dir("legacy-verbs");
+    let socket = dir.join("vb.sock");
+    let (_server, state) = start_fake_server(&socket);
+    let config = dir.join("config.toml");
+    fs::write(&config, format!("socket_path = {}\n", toml_string(&socket))).unwrap();
+    for legacy in ["end-paragraph", "marker"] {
+        let output = run_cli(&config, &[legacy]);
+        assert_eq!(output.status.code(), Some(2), "{legacy}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("unknown command"), "{legacy}: {stderr:?}");
+    }
+    assert!(state.lock().unwrap().calls.is_empty());
+}
+
+#[test]
+fn command_verb_routes_end_paragraph_and_marker_as_plugin_commands() {
+    let dir = temp_dir("command-verbs");
+    let socket = dir.join("vb.sock");
+    let (_server, state) = start_fake_server(&socket);
+    let config = dir.join("config.toml");
+    fs::write(&config, format!("socket_path = {}\n", toml_string(&socket))).unwrap();
+    for name in ["end-paragraph", "marker"] {
+        let output = run_cli(&config, &["command", name]);
+        assert!(
+            output.status.success(),
+            "{name} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        state.lock().unwrap().calls,
+        vec![
+            "command:end-paragraph".to_string(),
+            "command:marker".to_string()
+        ]
+    );
 }
 
 #[test]

@@ -1528,7 +1528,7 @@ mod tests {
             "state_dir": dir.to_string_lossy(),
             "plugins": [],
             "capture_target": null,
-            "overlay_binds": null,
+            "overlay_items": null,
             "nested": { "missing": null },
         });
         let host = LuaHost::new(config, log).unwrap();
@@ -1538,7 +1538,7 @@ mod tests {
                 r#"
                 local vb = require("voice_bridge")
                 return vb.config.capture_target == nil,
-                  vb.config.overlay_binds == nil,
+                  vb.config.overlay_items == nil,
                   vb.config.nested.missing == nil,
                   not vb.config.capture_target
                 "#,

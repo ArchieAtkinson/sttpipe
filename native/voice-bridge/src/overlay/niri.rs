@@ -426,11 +426,9 @@ fn label(arguments: &[String]) -> Option<String> {
     match command {
         "session-toggle" => Some("talk".to_string()),
         "tag" if args.len() >= 2 && !args[1].is_empty() => Some(args[1].clone()),
-        "end-paragraph" => Some("paragraph".to_string()),
-        "marker" => Some("marker".to_string()),
         "command" if args.len() >= 2 && !args[1].is_empty() => {
-            if args[1] == "marker" {
-                Some("marker".to_string())
+            if args[1] == "end-paragraph" {
+                Some("paragraph".to_string())
             } else {
                 Some(args[1].clone())
             }
@@ -587,15 +585,15 @@ mod tests {
 
     const CONFIG: &str = r#"
 binds {
-    // Mod+Alt+X { spawn "voice-bridge" "marker"; }
+    // Mod+Alt+X { spawn "voice-bridge" "command" "marker"; }
     Mod+Alt+V { spawn "/home/archie/empty/.venv/bin/voice-bridge" "session-toggle"; }
     Mod+Alt+1 { spawn "voice-bridge" "tag" "prose"; }
     Mod+Alt+2 repeat=false {
         spawn "/home/archie/empty/.venv/bin/voice-bridge" "tag" "comment";
     }
     Mod+Alt+3 { spawn "sh" "-c" "echo voice-bridge marker"; }
-    Mod+Alt+Return { spawn "/home/archie/empty/.venv/bin/voice-bridge" "end-paragraph"; }
-    Mod+Alt+M { spawn-sh "cd /home/archie/empty && .venv/bin/voice-bridge marker"; }
+    Mod+Alt+Return { spawn "/home/archie/empty/.venv/bin/voice-bridge" "command" "end-paragraph"; }
+    Mod+Alt+M { spawn-sh "cd /home/archie/empty && .venv/bin/voice-bridge command marker"; }
     Mod+Alt+C { spawn "sh" "-c" "cd /home/archie/empty && .venv/bin/voice-bridge tag comment"; }
     Mod+Alt+T hotkey-overlay-title="Thought" {
         spawn "voice-bridge" "tag" "thought";
@@ -645,7 +643,7 @@ binds {
         let text = r#"
         binds {
             Mod+Alt+1 { spawn "voice-bridge" "tag" "prose"; }
-            Mod+Alt+1 { spawn "voice-bridge" "marker"; }
+            Mod+Alt+1 { spawn "voice-bridge" "command" "marker"; }
         }
         "#;
         assert_eq!(
@@ -658,7 +656,7 @@ binds {
     fn niri_ignores_non_voice_bridge_and_other_commands() {
         let text = r#"
         layout { gaps 8; }
-        Mod+Alt+1 { spawn "voice-bridge" "marker"; }
+        Mod+Alt+1 { spawn "voice-bridge" "command" "marker"; }
         binds {
             Mod+Alt+Q { spawn "voice-bridge" "serve" "--overlay"; }
             Mod+Alt+W { spawn "alacritty"; }
@@ -668,6 +666,21 @@ binds {
         }
         "#;
         assert_eq!(parse_niri_binds(text), pairs(&[("Mod+Alt+E", "bogus")]));
+    }
+
+    #[test]
+    fn niri_ignores_removed_legacy_verbs() {
+        let text = r#"
+        binds {
+            Mod+Alt+M { spawn "voice-bridge" "marker"; }
+            Mod+Alt+Return { spawn "voice-bridge" "end-paragraph"; }
+            Mod+Alt+C { spawn "voice-bridge" "command" "end-paragraph"; }
+        }
+        "#;
+        assert_eq!(
+            parse_niri_binds(text),
+            pairs(&[("Mod+Alt+C", "paragraph")])
+        );
     }
 
     #[test]
@@ -694,7 +707,7 @@ binds {
         let dir = temp_dir("includes");
         fs::write(
             dir.join("binds.kdl"),
-            "binds {\n    Mod+Alt+M { spawn \"voice-bridge\" \"marker\"; }\n}\n",
+            "binds {\n    Mod+Alt+M { spawn \"voice-bridge\" \"command\" \"marker\"; }\n}\n",
         )
         .unwrap();
         let main = dir.join("config.kdl");
@@ -720,9 +733,9 @@ binds {
         fs::write(
             dir.join("a.kdl"),
             "/* outer /* nested */ still comment\n\
-                 Mod+Alt+X { spawn \"voice-bridge\" \"marker\"; }\n\
+                 Mod+Alt+X { spawn \"voice-bridge\" \"command\" \"marker\"; }\n\
              */\n\
-             // Mod+Alt+Y { spawn \"voice-bridge\" \"marker\"; }\n\
+             // Mod+Alt+Y { spawn \"voice-bridge\" \"command\" \"marker\"; }\n\
              include \"sub/b.kdl\"\n\
              binds {\n\
                  Mod+Alt+C { spawn \"sh\" \"-c\" \"echo '/* not comment */' && voice-bridge tag comment\"; }\n\
@@ -733,7 +746,7 @@ binds {
             sub.join("b.kdl"),
             "include \"../a.kdl\"\n\
              binds {\n\
-                 Mod+Alt+M { spawn \"voice-bridge\" \"marker\"; }\n\
+                 Mod+Alt+M { spawn \"voice-bridge\" \"command\" \"marker\"; }\n\
              }\n",
         )
         .unwrap();
