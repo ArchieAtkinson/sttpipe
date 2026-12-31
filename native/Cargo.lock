@@ -876,8 +876,8 @@ dependencies = [
  "serde_json",
  "smithay-client-toolkit",
  "tiny-skia",
- "toml",
  "voice-bridge-core",
+ "voice-bridge-toolkit",
  "wayland-client",
 ]
 
@@ -900,6 +900,18 @@ dependencies = [
  "serde",
  "serde_json",
  "transcribe-cpp",
+]
+
+[[package]]
+name = "voice-bridge-toolkit"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mlua",
+ "serde",
+ "serde_json",
+ "toml",
+ "voice-bridge-core",
 ]
 
 [[package]]

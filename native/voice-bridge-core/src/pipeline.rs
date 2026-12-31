@@ -114,7 +114,7 @@ impl TextPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formatting::Tag;
+    use crate::tag::Tag;
     use crate::stream::{Action, TransformResult, Transformer};
     use crate::tokens::Token;
     use serde_json::Map;

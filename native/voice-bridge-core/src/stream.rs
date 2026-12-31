@@ -1,4 +1,4 @@
-use crate::formatting::Tag;
+use crate::tag::Tag;
 use crate::tokens::Token;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -214,14 +214,14 @@ mod tests {
             "session_toggle",
             16,
             "recording",
-            crate::formatting::Tag::prose(),
+            crate::tag::Tag::prose(),
             data.clone(),
             timeline.clone(),
         );
         assert_eq!(event.name, "session_toggle");
         assert_eq!(event.at_sample, 16);
         assert_eq!(event.state, "recording");
-        assert_eq!(event.tag, crate::formatting::Tag::prose());
+        assert_eq!(event.tag, crate::tag::Tag::prose());
         assert_eq!(event.data, data);
         assert_eq!(event.timeline, timeline);
 
@@ -229,7 +229,7 @@ mod tests {
             "session_start",
             0,
             "recording",
-            crate::formatting::Tag::prose(),
+            crate::tag::Tag::prose(),
             data,
             timeline,
         );

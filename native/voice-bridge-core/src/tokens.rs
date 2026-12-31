@@ -1,4 +1,4 @@
-use crate::formatting::Tag;
+use crate::tag::Tag;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +141,7 @@ impl TokenBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formatting::Tag;
+    use crate::tag::Tag;
 
     fn stt(text: &str, t0: Option<i64>, t1: Option<i64>) -> SttToken {
         SttToken {

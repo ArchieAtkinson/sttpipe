@@ -539,7 +539,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    use voice_bridge_core::formatting::Tag;
+    use crate::formatting::Tag;
     use voice_bridge_core::stream::{Action, CoreSink, Event, OutputOp};
 
     fn temp_dir(tag: &str) -> PathBuf {

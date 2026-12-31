@@ -2,7 +2,7 @@ use crate::overlay::model::{snapshot_from_reply, OverlaySnapshot};
 use serde_json::Map;
 use std::path::Path;
 use std::time::Duration;
-use voice_bridge_core::server::send_command;
+use voice_bridge_toolkit::server::send_command;
 
 pub const POLL_TIMEOUT: Duration = Duration::from_secs(1);
 

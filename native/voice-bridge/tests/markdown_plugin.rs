@@ -1,18 +1,15 @@
-#[path = "../src/plugin/mod.rs"]
-mod plugin;
-
-use plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
-use plugin::format::LuaFormatter;
-use plugin::host::LogFn;
-use plugin::loader::{load_plugin, load_plugins};
-use voice_bridge_core::formatting::{Formatter, FormatterChain};
+use voice_bridge_toolkit::formatting::{Formatter, FormatterChain};
+use voice_bridge_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use voice_bridge_toolkit::plugin::format::LuaFormatter;
+use voice_bridge_toolkit::plugin::host::LogFn;
+use voice_bridge_toolkit::plugin::loader::{load_plugin, load_plugins};
 use serde_json::{json, Map as JsonMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use voice_bridge_core::formatting::Tag;
+use voice_bridge_toolkit::formatting::Tag;
 use voice_bridge_core::stream::{Action, CoreSink, Event};
 
 fn temp_dir(tag: &str) -> PathBuf {

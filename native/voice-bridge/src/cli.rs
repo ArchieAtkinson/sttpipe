@@ -1,10 +1,3 @@
-use crate::config::{load_config, resolve_worker_bin, Config, Env};
-use crate::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
-use crate::plugin::format::LuaFormatter;
-use crate::plugin::host::{LogFn, TimelineFn};
-use crate::plugin::host::StatusFn;
-use crate::plugin::loader::{load_plugins, LoadedPlugin};
-use crate::plugin::transform::LuaTransformer;
 use serde_json::{Map, Value};
 use std::fs;
 use std::io;
@@ -14,12 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use voice_bridge_core::capture::{AudioFrame, Capture, PwRecordCapture};
-use voice_bridge_core::daemon::Daemon;
-use voice_bridge_core::formatting::{Formatter, FormatterChain};
 use voice_bridge_core::pipeline::TextPipeline;
-use voice_bridge_core::server::{send_command, Server};
 use voice_bridge_core::stream::{Action, CoreSink, Transformer};
 use voice_bridge_core::stt::SttProcess;
+use voice_bridge_toolkit::config::{load_config, resolve_worker_bin, Config, Env};
+use voice_bridge_toolkit::daemon::Daemon;
+use voice_bridge_toolkit::formatting::{Formatter, FormatterChain};
+use voice_bridge_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use voice_bridge_toolkit::plugin::format::LuaFormatter;
+use voice_bridge_toolkit::plugin::host::{LogFn, StatusFn, TimelineFn};
+use voice_bridge_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
+use voice_bridge_toolkit::plugin::transform::LuaTransformer;
+use voice_bridge_toolkit::server::{send_command, Server};
 
 const USAGE: &str = "usage: voice-bridge [--config PATH] {serve,overlay,session-toggle,end-paragraph,status,tag,command} ...";
 
@@ -854,7 +853,7 @@ mod tests {
         let token = voice_bridge_core::tokens::Token {
             text: "a".to_string(),
             segment: 0,
-            tag: voice_bridge_core::formatting::Tag::prose(),
+            tag: voice_bridge_toolkit::formatting::Tag::prose(),
             t0_sample: None,
             t1_sample: None,
         };
@@ -911,7 +910,7 @@ mod tests {
             "ping",
             0,
             "recording",
-            voice_bridge_core::formatting::Tag::prose(),
+            voice_bridge_toolkit::formatting::Tag::prose(),
             Map::new(),
             serde_json::json!({}),
         );
@@ -929,7 +928,7 @@ mod tests {
         let token = |text: &str| voice_bridge_core::tokens::Token {
             text: text.to_string(),
             segment: 0,
-            tag: voice_bridge_core::formatting::Tag::prose(),
+            tag: voice_bridge_toolkit::formatting::Tag::prose(),
             t0_sample: None,
             t1_sample: None,
         };

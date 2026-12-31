@@ -1,38 +1,6 @@
-use serde::{Deserialize, Serialize};
-use std::fmt;
+pub use voice_bridge_core::tag::Tag;
+
 use std::sync::Arc;
-
-/// Opaque tag name attached to tokens and segments. The core only defaults it
-/// to "prose" and otherwise treats it as a string.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Tag(String);
-
-impl Tag {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
-    }
-
-    pub fn prose() -> Self {
-        Self("prose".to_string())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Default for Tag {
-    fn default() -> Self {
-        Self::prose()
-    }
-}
-
-impl fmt::Display for Tag {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// Pure segment formatter. Returns `None` to let the next formatter (or the
 /// plain fallback) handle the tag. `final_` is true once the segment ends.
@@ -84,16 +52,6 @@ impl Formatter for FormatterChain {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tag_is_transparent_string() {
-        let tag = Tag::new("thought");
-        assert_eq!(tag.as_str(), "thought");
-        assert_eq!(Tag::prose().as_str(), "prose");
-        assert_eq!(serde_json::to_value(&tag).unwrap(), serde_json::json!("thought"));
-        let parsed: Tag = serde_json::from_value(serde_json::json!("note")).unwrap();
-        assert_eq!(parsed.as_str(), "note");
-    }
 
     #[test]
     fn plain_formatter_trims() {

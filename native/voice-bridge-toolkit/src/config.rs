@@ -690,8 +690,8 @@ impl Config {
         })
     }
 
-    pub fn core_config(&self) -> voice_bridge_core::daemon::CoreConfig {
-        use voice_bridge_core::daemon::{CoreConfig, SttStreamMode};
+    pub fn core_config(&self) -> crate::daemon::CoreConfig {
+        use crate::daemon::{CoreConfig, SttStreamMode};
         CoreConfig {
             socket_path: self.socket_path.clone(),
             capture_bin: self.capture_bin.clone(),

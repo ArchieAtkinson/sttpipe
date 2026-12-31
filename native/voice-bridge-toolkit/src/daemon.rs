@@ -1,13 +1,13 @@
-use crate::capture::{
+use voice_bridge_core::capture::{
     frame_level, frame_samples, AudioFrame, Capture, BYTES_PER_SAMPLE, SAMPLE_RATE,
 };
 use crate::formatting::{Formatter, Tag};
 use crate::output::SegmentOutput;
-use crate::pipeline::TextPipeline;
-use crate::stt::{SttCallbacks, SttProcess};
-use crate::stream::{Action, CoreSink, ErrorSource, Event, OutputOp};
 use crate::timeline::Timeline;
-use crate::tokens::{SttToken, Token, TokenBuilder};
+use voice_bridge_core::pipeline::TextPipeline;
+use voice_bridge_core::stt::{SttCallbacks, SttProcess};
+use voice_bridge_core::stream::{Action, CoreSink, ErrorSource, Event, OutputOp};
+use voice_bridge_core::tokens::{SttToken, Token, TokenBuilder};
 use serde_json::{json, Map, Value};
 use std::io;
 use std::path::PathBuf;
@@ -129,7 +129,7 @@ struct Segment {
     id: u64,
     tag: Tag,
     output: SegmentOutput,
-    token_builder: crate::tokens::TokenBuilder,
+    token_builder: voice_bridge_core::tokens::TokenBuilder,
     raw_fed: String,
     ending: bool,
 }
@@ -1263,9 +1263,9 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::AudioFrame;
-    use crate::stream::{Action, CoreSink, Event, OutputOp, TransformResult, Transformer};
-    use crate::tokens::{SttToken, Token};
+    use voice_bridge_core::capture::AudioFrame;
+    use voice_bridge_core::stream::{Action, CoreSink, Event, OutputOp, TransformResult, Transformer};
+    use voice_bridge_core::tokens::{SttToken, Token};
     use serde_json::{json, Map, Value};
     use std::collections::HashMap;
     use std::path::PathBuf;

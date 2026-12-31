@@ -2,7 +2,7 @@ use crate::plugin::host::{json_to_lua, InstructionBudget, LogFn, MessageInbox};
 use crate::plugin::loader::LoadedPlugin;
 use mlua::{Function, Lua, Value};
 use std::sync::{Arc, Mutex};
-use voice_bridge_core::formatting::Formatter;
+use crate::formatting::Formatter;
 
 struct FormatterInner {
     _lua: Lua,

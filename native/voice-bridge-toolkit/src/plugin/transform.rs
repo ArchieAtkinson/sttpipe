@@ -3,7 +3,7 @@ use crate::plugin::loader::LoadedPlugin;
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::sync::Arc;
-use voice_bridge_core::formatting::Tag;
+use crate::formatting::Tag;
 use voice_bridge_core::stream::{Action, TransformResult, Transformer};
 use voice_bridge_core::tokens::Token;
 

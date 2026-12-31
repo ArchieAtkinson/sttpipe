@@ -1,14 +1,11 @@
-#[path = "../src/plugin/mod.rs"]
-mod plugin;
-
-use plugin::host::LogFn;
-use plugin::loader::{load_plugin, LoadError};
-use plugin::transform::LuaTransformer;
+use voice_bridge_toolkit::plugin::host::LogFn;
+use voice_bridge_toolkit::plugin::loader::{load_plugin, LoadError};
+use voice_bridge_toolkit::plugin::transform::LuaTransformer;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use voice_bridge_core::formatting::Tag;
+use voice_bridge_toolkit::formatting::Tag;
 use voice_bridge_core::stream::{Action, TransformResult, Transformer};
 use voice_bridge_core::tokens::Token;
 

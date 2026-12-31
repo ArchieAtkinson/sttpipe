@@ -1,7 +1,5 @@
 mod cli;
-mod config;
 mod overlay;
-mod plugin;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,7 +51,7 @@ pub fn now_timestamp() -> String {
 fn main() {
     let code = cli::run(
         std::env::args().skip(1).collect(),
-        &config::Env::from_process(),
+        &voice_bridge_toolkit::config::Env::from_process(),
     );
     std::process::exit(code);
 }

@@ -1,4 +1,4 @@
-use crate::config::Config;
+use voice_bridge_toolkit::config::Config;
 use crate::overlay::client::{fetch_snapshot, POLL_TIMEOUT};
 use crate::overlay::model::{
     render_snapshot, resolve_overlay_binds, smooth_meter, OverlaySnapshot, ViewState,

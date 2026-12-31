@@ -1,4 +1,4 @@
-use crate::config::Config;
+use voice_bridge_toolkit::config::Config;
 use crate::overlay::niri::read_niri_binds;
 use serde_json::Value;
 
@@ -134,7 +134,7 @@ pub fn resolve_overlay_binds(config: &Config) -> Vec<(String, String)> {
     if !binds.is_empty() {
         return binds;
     }
-    crate::config::DEFAULT_OVERLAY_BINDS
+    voice_bridge_toolkit::config::DEFAULT_OVERLAY_BINDS
         .iter()
         .map(|(keys, label)| (keys.to_string(), label.to_string()))
         .collect()
@@ -143,7 +143,7 @@ pub fn resolve_overlay_binds(config: &Config) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{load_config, Env};
+    use voice_bridge_toolkit::config::{load_config, Env};
     use serde_json::json;
     use std::fs;
     use std::path::PathBuf;
@@ -296,7 +296,7 @@ mod tests {
 
         config.overlay_binds = None;
         config.niri_config_path = dir.join("missing.kdl");
-        let defaults: Vec<(String, String)> = crate::config::DEFAULT_OVERLAY_BINDS
+        let defaults: Vec<(String, String)> = voice_bridge_toolkit::config::DEFAULT_OVERLAY_BINDS
             .iter()
             .map(|(keys, label)| (keys.to_string(), label.to_string()))
             .collect();
@@ -326,7 +326,7 @@ mod tests {
             pairs(&[("Ctrl+D", "talk"), ("Ctrl+M", "marker")])
         );
 
-        config.overlay_binds = Some(vec![crate::config::OverlayBind {
+        config.overlay_binds = Some(vec![voice_bridge_toolkit::config::OverlayBind {
             keys: "Ctrl+O".to_string(),
             label: "overlay".to_string(),
         }]);

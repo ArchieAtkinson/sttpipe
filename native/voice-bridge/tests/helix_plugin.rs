@@ -1,10 +1,7 @@
-#[path = "../src/plugin/mod.rs"]
-mod plugin;
-
 use mlua::LuaSerdeExt;
-use plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
-use plugin::host::LogFn;
-use plugin::loader::load_plugin;
+use voice_bridge_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use voice_bridge_toolkit::plugin::host::LogFn;
+use voice_bridge_toolkit::plugin::loader::load_plugin;
 use serde_json::{json, Value as JsonValue};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
