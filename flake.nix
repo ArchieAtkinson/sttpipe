@@ -11,15 +11,14 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
-        "aarch64-darwin"
       ];
+      version = (builtins.fromTOML (builtins.readFile ./native/Cargo.toml)).workspace.package.version;
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       mkVoiceBridge =
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "voice-bridge";
-          version = "0.1.0";
+          inherit version;
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
@@ -56,7 +55,7 @@
         pkgs:
         let
           voice-bridge = mkVoiceBridge pkgs;
-          voice-bridge-stt-worker = pkgs.runCommand "voice-bridge-stt-worker-0.1.0" { } ''
+          voice-bridge-stt-worker = pkgs.runCommand "voice-bridge-stt-worker-${version}" { } ''
             mkdir -p $out/bin
             ln -s ${voice-bridge}/bin/voice-bridge-stt-worker $out/bin/voice-bridge-stt-worker
           '';
