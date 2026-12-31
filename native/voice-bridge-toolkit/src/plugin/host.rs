@@ -25,7 +25,7 @@ pub type JobHandlerFn = Arc<dyn Fn(Job, JobResult) + Send + Sync>;
 pub type FatalHandlerFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type StatusFn = Arc<dyn Fn() -> JsonValue + Send + Sync>;
 pub type TimelineFn = Arc<dyn Fn() -> JsonValue + Send + Sync>;
-pub type DeliverFn = Arc<dyn Fn(String, JsonValue) -> bool + Send + Sync>;
+pub type DeliverFn = Arc<dyn Fn(String, u64, JsonValue) -> bool + Send + Sync>;
 
 pub(crate) struct MessageInbox {
     queue: Mutex<VecDeque<(String, JsonValue)>>,
@@ -75,7 +75,9 @@ impl MessageBus {
             inboxes.insert(role.clone(), Arc::clone(&inbox));
             deliverers.insert(
                 role.clone(),
-                Arc::new(move |from: String, value: JsonValue| inbox.push(from, value)),
+                Arc::new(move |from: String, _session: u64, value: JsonValue| {
+                    inbox.push(from, value)
+                }),
             );
         }
         Self {
@@ -99,6 +101,16 @@ impl MessageBus {
     }
 
     pub fn send(&self, from: &str, to: &str, value: JsonValue) -> Result<bool, String> {
+        self.send_with_session(from, to, 0, value)
+    }
+
+    pub fn send_with_session(
+        &self,
+        from: &str,
+        to: &str,
+        session: u64,
+        value: JsonValue,
+    ) -> Result<bool, String> {
         if !self.roles.iter().any(|role| role == to) {
             return Err(format!("unknown plugin role: {to}"));
         }
@@ -109,7 +121,7 @@ impl MessageBus {
             .get(to)
             .cloned();
         match deliverer {
-            Some(deliverer) => Ok(deliverer(from.to_string(), value)),
+            Some(deliverer) => Ok(deliverer(from.to_string(), session, value)),
             None => Ok(false),
         }
     }
@@ -157,6 +169,8 @@ impl InstructionBudget {
 pub struct Job {
     pub id: u64,
     pub argv: Vec<String>,
+    #[serde(default)]
+    pub session: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +212,7 @@ pub struct HostShared {
     bus: Mutex<Option<Arc<MessageBus>>>,
     status_provider: Mutex<Option<StatusFn>>,
     timeline_provider: Mutex<Option<TimelineFn>>,
+    callback_session: AtomicU64,
 }
 
 impl HostShared {
@@ -218,7 +233,16 @@ impl HostShared {
             bus: Mutex::new(None),
             status_provider: Mutex::new(None),
             timeline_provider: Mutex::new(None),
+            callback_session: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn set_callback_session(&self, session: u64) {
+        self.callback_session.store(session, Ordering::SeqCst);
+    }
+
+    pub(crate) fn callback_session(&self) -> u64 {
+        self.callback_session.load(Ordering::SeqCst)
     }
 
     pub fn set_role(&self, role: &str) {
@@ -672,7 +696,8 @@ fn build_module(
                 let bus = send_shared.message_bus().ok_or_else(|| {
                     mlua::Error::RuntimeError("plugin messaging is not available".to_string())
                 })?;
-                bus.send(&from, &role, json)
+                let session = send_shared.callback_session();
+                bus.send_with_session(&from, &role, session, json)
                     .map_err(mlua::Error::RuntimeError)
             },
         )?,
@@ -786,6 +811,7 @@ fn build_module(
                 let job = Job {
                     id,
                     argv: argv.clone(),
+                    session: spawn_shared.callback_session(),
                 };
                 let shared = spawn_shared.clone();
                 spawn_shared.active_jobs.fetch_add(1, Ordering::SeqCst);

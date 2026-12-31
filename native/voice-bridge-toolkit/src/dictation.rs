@@ -120,6 +120,7 @@ pub struct Daemon {
     status: Arc<RwLock<StatusSnapshot>>,
     display: Arc<DisplayStore>,
     engine: OnceLock<Arc<CoreEngine>>,
+    self_ref: OnceLock<Weak<Daemon>>,
 }
 
 fn stream_spec(config: &CoreConfig) -> Value {
@@ -273,7 +274,9 @@ impl Daemon {
             status: status_snapshot,
             display,
             engine: OnceLock::new(),
+            self_ref: OnceLock::new(),
         });
+        let _ = daemon.self_ref.set(Arc::downgrade(&daemon));
         let weak = Arc::downgrade(&daemon);
         let engine = CoreEngine::new(
             engine_config,
@@ -312,7 +315,12 @@ impl Daemon {
                 && !draining
                 && matches!(
                     &event,
-                    EngineEvent::Tokens { .. } | EngineEvent::Level { .. }
+                    EngineEvent::Tokens { .. }
+                        | EngineEvent::Level { .. }
+                        | EngineEvent::SessionState {
+                            state: CoreSessionState::Idle,
+                            ..
+                        }
                 )
             {
                 inner.deferred_events.push_back(event);
@@ -362,10 +370,35 @@ impl Daemon {
             self.engine().cancel_session();
         }
         for control in controls {
-            match control {
-                Control::SessionToggle => {
+            self.schedule_control(control);
+        }
+    }
+
+    fn schedule_control(&self, control: Control) {
+        match control {
+            Control::SessionToggle => {
+                let is_idle = {
+                    let inner = self.lock();
+                    inner.state == IDLE
+                };
+                if !is_idle {
+                    // Stopping does not wait on plugin workers, so it can run
+                    // synchronously on the returning worker.
                     self.session_toggle();
+                    return;
                 }
+                let Some(daemon) = self
+                    .self_ref
+                    .get()
+                    .and_then(Weak::upgrade)
+                else {
+                    return;
+                };
+                let _ = std::thread::Builder::new()
+                    .name("voice-bridge-control".to_string())
+                    .spawn(move || {
+                        daemon.session_toggle();
+                    });
             }
         }
     }
@@ -573,11 +606,7 @@ impl Daemon {
             inner.pending_controls.drain(..).collect()
         };
         for control in controls {
-            match control {
-                Control::SessionToggle => {
-                    self.session_toggle();
-                }
-            }
+            self.schedule_control(control);
         }
     }
 
@@ -1330,7 +1359,7 @@ impl Inner {
             }
             return Ok(self.reply(true, None, Map::new()));
         }
-        if self.stopping || self.tag.as_ref() == Some(&new_tag) {
+        if self.tag.as_ref() == Some(&new_tag) {
             return Ok(self.reply(true, None, Map::new()));
         }
         let at = self.sample;
@@ -1345,6 +1374,9 @@ impl Inner {
                         && segment.buffered.is_empty()
                 })
                 .unwrap_or(false);
+        if self.stopping && !(self.startup_pending && clean_initial) {
+            return Ok(self.reply(true, None, Map::new()));
+        }
         self.tag = Some(new_tag.clone());
         self.publish_status();
         if clean_initial {
@@ -3626,6 +3658,230 @@ mod tests {
         std::fs::set_permissions(path, perms).unwrap();
     }
 
+    struct PluginFlow {
+        daemon: Arc<Daemon>,
+        capture: FakeCapture,
+        stt: FakeStt,
+        dispatcher: Arc<crate::plugin::dispatch::Dispatcher>,
+        logs: Arc<Mutex<Vec<String>>>,
+        root: PathBuf,
+    }
+
+    impl Drop for PluginFlow {
+        fn drop(&mut self) {
+            self.daemon.close();
+            self.dispatcher.close();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn make_plugin_flow(
+        plugin_defs: &[(&str, &str)],
+        configure: impl FnOnce(&mut crate::config::Config),
+    ) -> PluginFlow {
+        use crate::config::{load_config, Env};
+        use crate::formatting::FormatterChain;
+        use crate::plugin::dispatch::{Dispatcher, LuaConsumer};
+        use crate::plugin::format::LuaFormatter;
+        use crate::plugin::loader::load_plugins;
+        use crate::plugin::transform::LuaTransformer;
+
+        let root = std::env::temp_dir().join(format!(
+            "voice-bridge-plugin-flow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        let home = root.join("home").to_string_lossy().into_owned();
+        let runtime = root.join("run").to_string_lossy().into_owned();
+        let state = root.join("state").to_string_lossy().into_owned();
+        let cache = root.join("cache").to_string_lossy().into_owned();
+        let env = Env::from_pairs(&[
+            ("HOME", home.as_str()),
+            ("XDG_RUNTIME_DIR", runtime.as_str()),
+            ("XDG_STATE_HOME", state.as_str()),
+            ("XDG_CACHE_HOME", cache.as_str()),
+        ]);
+        let mut config = load_config(Some(&root.join("missing.toml")), &env).unwrap();
+        config.plugin_dir = root.join("plugins");
+        config.plugins = plugin_defs
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        config.cue_dir = root.join("cues");
+        config.markers_path = root.join("markers.md");
+        config.player_cmd = vec!["/bin/true".to_string()];
+        configure(&mut config);
+        for (name, source) in plugin_defs {
+            std::fs::write(config.plugin_dir.join(format!("{name}.lua")), source).unwrap();
+        }
+        let view = config.config_view(&env);
+
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_capture = logs.clone();
+        let log: LogFn = Arc::new(move |line: &str| {
+            logs_capture.lock().unwrap().push(line.to_string());
+        });
+        let loaded = load_plugins(&view, log.clone()).unwrap();
+        let display = Arc::new(DisplayStore::new());
+        let actions = Arc::new(PluginActions::new());
+        let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
+        let mut formatters: Vec<Arc<dyn Formatter>> = Vec::new();
+        let mut consumers: Vec<LuaConsumer> = Vec::new();
+        for plugin in loaded {
+            plugin.host.set_display_store(Arc::clone(&display));
+            if plugin.roles.transformer {
+                transformers.push(Box::new(LuaTransformer::from_plugin(&plugin).unwrap()));
+            } else if plugin.roles.formatter {
+                formatters.push(Arc::new(LuaFormatter::from_plugin(&plugin).unwrap()));
+            } else if plugin.roles.consumer {
+                consumers.push(LuaConsumer::from_plugin(plugin));
+            }
+        }
+        let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
+        let capture = FakeCapture::new();
+        let stt = FakeStt::new();
+        let factory_stts: Arc<Mutex<Vec<FakeStt>>> = Arc::new(Mutex::new(Vec::new()));
+        let factory_capture = factory_stts.clone();
+        let stt_factory = Box::new(move || -> Box<dyn SttBackend> {
+            let fresh = FakeStt::new();
+            factory_capture.lock().unwrap().push(fresh.clone());
+            Box::new(fresh)
+        });
+        let core_config = CoreConfig {
+            socket_path: root.join("unused.sock"),
+            capture_bin: "pw-record".to_string(),
+            capture_target: None,
+            stt_worker_bin: "stt-worker".to_string(),
+            model_path: root.join("model"),
+            stt_stream_mode: SttStreamMode::CacheAware,
+            stt_att_right: 6,
+            stt_feed_ms: 20,
+            stt_left_ms: 5600,
+            stt_chunk_ms: 1040,
+            stt_right_ms: 1040,
+            stt_backend: "auto".to_string(),
+            stt_perf_log: false,
+            stream_output: true,
+        };
+        let pipeline = TextPipeline::new(transformers, log.clone());
+        let formatter: Arc<dyn Formatter> = Arc::new(FormatterChain::new(formatters));
+        let daemon = Daemon::build(
+            core_config,
+            display,
+            Box::new(capture.clone()),
+            Box::new(stt.clone()),
+            stt_factory,
+            pipeline,
+            formatter,
+            dispatcher.clone(),
+            log,
+        );
+        actions.attach(&daemon);
+        PluginFlow {
+            daemon,
+            capture,
+            stt,
+            dispatcher,
+            logs,
+            root,
+        }
+    }
+
+    #[test]
+    fn plugin_triggered_session_start_does_not_deadlock_worker() {
+        let flow = make_plugin_flow(
+            &[(
+                "toggle",
+                r#"
+                local vb = require("voice_bridge")
+                return {
+                  on_event = function(event)
+                    if event.event == "command" and event.data.name == "go" then
+                      return { { op = "trigger", command = "session-toggle", args = {} } }
+                    end
+                    if event.event == "session_start" and event.tag ~= "prose" then
+                      return { { op = "trigger", command = "tag", args = { name = "prose" } } }
+                    end
+                  end,
+                }
+                "#,
+            )],
+            |_| {},
+        );
+        assert_eq!(flow.daemon.command("go", Map::new())["ok"], json!(true));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if flow.daemon.status()["state"] == json!("recording") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(flow.daemon.status()["state"], json!("recording"));
+        assert_eq!(flow.daemon.status()["tag"], json!("prose"));
+        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        assert!(!flow
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("session-start actions timed out")));
+    }
+
+    #[test]
+    fn stopping_while_startup_pending_processes_final_tokens_before_idle() {
+        let flow = make_plugin_flow(
+            &[(
+                "slow",
+                r#"
+                local vb = require("voice_bridge")
+                return {
+                  on_event = function(event)
+                    if event.event == "session_start" then
+                      vb.sleep(0.15)
+                      if event.tag ~= "prose" then
+                        return { { op = "trigger", command = "tag", args = { name = "prose" } } }
+                      end
+                    end
+                  end,
+                }
+                "#,
+            )],
+            |_| {},
+        );
+        let starter = flow.daemon.clone();
+        let start_thread = std::thread::spawn(move || starter.session_toggle());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if flow.daemon.status()["state"] == json!("recording") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        flow.capture.emit(8000);
+        flow.stt.update("hello");
+        assert_eq!(flow.daemon.session_toggle()["ok"], json!(true));
+        flow.stt.final_text("hello");
+        let start_reply = start_thread.join().unwrap();
+        assert_eq!(start_reply["ok"], json!(true));
+        assert!(flow.dispatcher.drain(Duration::from_secs(5)));
+        assert_eq!(flow.daemon.status()["state"], json!("idle"));
+        assert_eq!(flow.daemon.status()["tag"], json!("prose"));
+        let payload = flow.daemon.timeline();
+        let finals: Vec<_> = payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["name"] == "segment_final")
+            .collect();
+        assert_eq!(finals.len(), 1, "{finals:?}");
+        assert_eq!(finals[0]["data"]["text"], json!("hello"));
+        assert_eq!(finals[0]["data"]["tag"], json!("prose"));
+    }
+
     #[test]
     fn default_plugins_real_recording_session_is_prose_without_empty_segments() {
         use crate::config::{load_config, Env};
@@ -3840,6 +4096,44 @@ mod tests {
             }),
             "markers: {markers:?}"
         );
+
+        // Fast stop -> start without draining must still start in prose.
+        assert_eq!(daemon.session_toggle()["ok"], json!(true));
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        assert_eq!(daemon.tag("thought")["ok"], json!(true));
+        assert_eq!(daemon.status()["tag"], json!("thought"));
+        assert_eq!(daemon.session_toggle()["ok"], json!(true));
+        stt.final_text("bye");
+        assert_eq!(daemon.status()["state"], json!("idle"));
+        // Restart immediately: the queued stop-reset action belongs to the
+        // previous generation and is dropped; session_start re-establishes prose.
+        assert_eq!(daemon.session_toggle()["ok"], json!(true));
+        assert_eq!(daemon.status()["state"], json!("recording"));
+        assert_eq!(daemon.status()["tag"], json!("prose"));
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        capture.emit(8000);
+        stt.update("again");
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        let payload = daemon.timeline();
+        let token = payload["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|token| token["text"].as_str().unwrap_or("").trim() == "again")
+            .expect("restarted session token recorded");
+        assert_eq!(token["tag"], json!("prose"));
+        let slow_finals: Vec<_> = payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event["name"] == "segment_final"
+                    && event["data"]["tag"] == Value::Null
+                    && event["data"]["text"] == json!("")
+            })
+            .collect();
+        assert!(slow_finals.is_empty(), "empty nil segment_final: {slow_finals:?}");
 
         daemon.close();
         dispatcher.close();

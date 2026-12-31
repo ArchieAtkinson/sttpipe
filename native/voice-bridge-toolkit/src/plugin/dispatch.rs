@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 use crate::stream::{Action, CoreSink, Event, OutputOp};
 
 pub enum Message {
-    Ops(Vec<OutputOp>),
+    Ops { ops: Vec<OutputOp>, session: u64 },
     Event(Event),
     Level { level: f32, at_sample: i64, session: u64 },
-    Command { name: String, args: JsonValue },
+    Command { name: String, args: JsonValue, session: u64 },
     JobDone { job: Job, result: JobResult },
-    PluginMessage { from: String, message: JsonValue },
+    PluginMessage { from: String, message: JsonValue, session: u64 },
     Barrier { signal: Arc<BarrierSignal> },
     Shutdown,
 }
@@ -101,7 +101,7 @@ impl WorkerQueue {
         }
     }
 
-    fn drain_consecutive_ops(&self, first: Vec<OutputOp>) -> Vec<OutputOp> {
+    fn drain_consecutive_ops(&self, first: Vec<OutputOp>, session: u64) -> Vec<OutputOp> {
         let mut ops = Vec::new();
         let mut state = self.state.lock().unwrap();
         let mut pending = Some(first);
@@ -109,8 +109,11 @@ impl WorkerQueue {
             let batch = match pending.take() {
                 Some(batch) => batch,
                 None => match state.deque.front() {
-                    Some(Message::Ops(_)) => match state.deque.pop_front() {
-                        Some(Message::Ops(batch)) => batch,
+                    Some(Message::Ops {
+                        session: next_session,
+                        ..
+                    }) if *next_session == session => match state.deque.pop_front() {
+                        Some(Message::Ops { ops: batch, .. }) => batch,
                         _ => break,
                     },
                     _ => break,
@@ -240,7 +243,12 @@ pub struct ConsumerWorker {
 }
 
 impl ConsumerWorker {
-    fn spawn(consumer: LuaConsumer, actions: Arc<dyn ActionSink>, log: LogFn) -> Self {
+    fn spawn(
+        consumer: LuaConsumer,
+        actions: Arc<dyn ActionSink>,
+        log: LogFn,
+        session: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         let worker_name = consumer.name.clone();
         let queue = Arc::new(WorkerQueue::new());
         let shared = consumer.host.shared();
@@ -248,10 +256,16 @@ impl ConsumerWorker {
         let on_level = consumer.on_level;
         if let Some(bus) = shared.message_bus() {
             let deliver_queue = queue.clone();
+            let deliver_session = session.clone();
             bus.set_deliverer(
                 ROLE_CONSUMER,
-                Arc::new(move |from, message| {
-                    deliver_queue.enqueue(Message::PluginMessage { from, message });
+                Arc::new(move |from, _session, message| {
+                    use std::sync::atomic::Ordering;
+                    deliver_queue.enqueue(Message::PluginMessage {
+                        from,
+                        message,
+                        session: deliver_session.load(Ordering::SeqCst),
+                    });
                     true
                 }),
             );
@@ -305,9 +319,10 @@ impl ConsumerWorker {
                     let message = thread_queue.pop_wait();
                     let shutdown = matches!(message, Message::Shutdown);
                     let message = match message {
-                        Message::Ops(first) => {
-                            Message::Ops(thread_queue.drain_consecutive_ops(first))
-                        }
+                        Message::Ops { ops: first, session } => Message::Ops {
+                            ops: thread_queue.drain_consecutive_ops(first, session),
+                            session,
+                        },
                         other => other,
                     };
                     let result = match &message {
@@ -376,16 +391,17 @@ impl WorkerCtx {
     fn process_message(&mut self, message: Message) -> Result<(), String> {
         match message {
             Message::Shutdown | Message::Barrier { .. } => Ok(()),
-            Message::Ops(ops) => {
+            Message::Ops { ops, session } => {
                 let Some(callback) = self.on_ops.clone() else {
                     return Ok(());
                 };
+                self._host.shared().set_callback_session(session);
                 let lua_ops = ops_to_lua(&self.lua, &ops).map_err(|e| e.to_string())?;
                 self.budget.reset();
                 let value = callback
                     .call::<Value>(Value::Table(lua_ops))
                     .map_err(|e| e.to_string())?;
-                self.apply_returned_actions(value)?;
+                self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())
             }
             Message::Event(event) => {
@@ -393,6 +409,7 @@ impl WorkerCtx {
                     return Ok(());
                 };
                 let session = event.session;
+                self._host.shared().set_callback_session(session);
                 let lua_event = event_to_lua(&self.lua, &event).map_err(|e| e.to_string())?;
                 self.budget.reset();
                 let value = callback
@@ -409,6 +426,7 @@ impl WorkerCtx {
                 let Some(callback) = self.on_level.clone() else {
                     return Ok(());
                 };
+                self._host.shared().set_callback_session(session);
                 self.budget.reset();
                 let value = callback
                     .call::<Value>((level as f64, at_sample))
@@ -416,10 +434,15 @@ impl WorkerCtx {
                 self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())
             }
-            Message::Command { name, args } => {
+            Message::Command {
+                name,
+                args,
+                session,
+            } => {
                 let Some(callback) = self.on_command.clone() else {
                     return Ok(());
                 };
+                self._host.shared().set_callback_session(session);
                 let lua_args = json_to_lua(&self.lua, &args).map_err(|e| e.to_string())?;
                 self.budget.reset();
                 // false/nil is ignored; the consumer owns any unsupported log.
@@ -427,7 +450,7 @@ impl WorkerCtx {
                     .call::<Value>((name, lua_args))
                     .map_err(|e| e.to_string())?;
                 if matches!(value, Value::Table(_)) {
-                    self.apply_returned_actions(value)?;
+                    self.apply_returned_actions_for_session(value, Some(session))?;
                 }
                 Ok(())
             }
@@ -435,6 +458,8 @@ impl WorkerCtx {
                 let Some(callback) = self.on_job.clone() else {
                     return Ok(());
                 };
+                let session = job.session;
+                self._host.shared().set_callback_session(session);
                 let lua_job = job_to_lua(&self.lua, &job).map_err(|e| e.to_string())?;
                 let lua_result =
                     result_to_lua_table(&self.lua, &result).map_err(|e| e.to_string())?;
@@ -442,26 +467,27 @@ impl WorkerCtx {
                 let value = callback
                     .call::<Value>((lua_job, lua_result))
                     .map_err(|e| e.to_string())?;
-                self.apply_returned_actions(value)?;
+                self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())
             }
-            Message::PluginMessage { from, message } => {
+            Message::PluginMessage {
+                from,
+                message,
+                session,
+            } => {
                 let Some(callback) = self.on_message.clone() else {
                     return Ok(());
                 };
+                self._host.shared().set_callback_session(session);
                 let lua_message = json_to_lua(&self.lua, &message).map_err(|e| e.to_string())?;
                 self.budget.reset();
                 let value = callback
                     .call::<Value>((from, lua_message))
                     .map_err(|e| e.to_string())?;
-                self.apply_returned_actions(value)?;
+                self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())
             }
         }
-    }
-
-    fn apply_returned_actions(&self, value: Value) -> Result<(), String> {
-        self.apply_returned_actions_for_session(value, None)
     }
 
     fn apply_returned_actions_for_session(
@@ -538,22 +564,29 @@ fn event_to_lua(lua: &Lua, event: &Event) -> mlua::Result<Table> {
 
 pub struct Dispatcher {
     workers: Vec<ConsumerWorker>,
-    session: std::sync::atomic::AtomicU64,
+    session: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Dispatcher {
     pub fn new(workers: Vec<LuaConsumer>, actions: Arc<dyn ActionSink>, log: LogFn) -> Self {
+        let session = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let workers = workers
             .into_iter()
-            .map(|consumer| ConsumerWorker::spawn(consumer, actions.clone(), log.clone()))
+            .map(|consumer| {
+                ConsumerWorker::spawn(
+                    consumer,
+                    actions.clone(),
+                    log.clone(),
+                    Arc::clone(&session),
+                )
+            })
             .collect();
-        Self {
-            workers,
-            session: std::sync::atomic::AtomicU64::new(0),
-        }
+        Self { workers, session }
     }
 
     pub fn command(&self, name: &str, args: JsonValue) {
+        use std::sync::atomic::Ordering;
+        let session = self.session.load(Ordering::SeqCst);
         for worker in &self.workers {
             if !worker.accepts_command(name) {
                 continue;
@@ -561,6 +594,7 @@ impl Dispatcher {
             worker.queue.enqueue(Message::Command {
                 name: name.to_string(),
                 args: args.clone(),
+                session,
             });
         }
     }
@@ -629,11 +663,16 @@ impl Dispatcher {
 
 impl CoreSink for Dispatcher {
     fn output(&self, op: OutputOp) {
+        use std::sync::atomic::Ordering;
         match op {
             OutputOp::Command { name, args } => self.command(&name, args),
             other => {
+                let session = self.session.load(Ordering::SeqCst);
                 for worker in &self.workers {
-                    worker.queue.enqueue(Message::Ops(vec![other.clone()]));
+                    worker.queue.enqueue(Message::Ops {
+                        ops: vec![other.clone()],
+                        session,
+                    });
                 }
             }
         }
@@ -737,6 +776,45 @@ mod tests {
                 .iter()
                 .any(|line| line.contains(needle))
         })
+    }
+
+    struct SessionSink {
+        current: std::sync::atomic::AtomicU64,
+        applied: Mutex<Vec<(u64, Action)>>,
+        dropped: Mutex<Vec<(u64, Action)>>,
+    }
+
+    impl SessionSink {
+        fn new(current: u64) -> Self {
+            Self {
+                current: std::sync::atomic::AtomicU64::new(current),
+                applied: Mutex::new(Vec::new()),
+                dropped: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ActionSink for SessionSink {
+        fn apply(&self, actions: Vec<Action>) {
+            self.applied.lock().unwrap().extend(actions.into_iter().map(|a| (0, a)));
+        }
+
+        fn apply_for_session(&self, session: u64, actions: Vec<Action>) {
+            use std::sync::atomic::Ordering;
+            if session == self.current.load(Ordering::SeqCst) {
+                self.applied
+                    .lock()
+                    .unwrap()
+                    .extend(actions.into_iter().map(|a| (session, a)));
+            } else {
+                self.dropped
+                    .lock()
+                    .unwrap()
+                    .extend(actions.into_iter().map(|a| (session, a)));
+            }
+        }
+
+        fn fatal(&self, _message: String) {}
     }
 
     #[derive(Default)]
@@ -1714,6 +1792,63 @@ mod tests {
             "only on_level consumers receive levels: {captured:?}"
         );
         drop(captured);
+        dispatcher.close();
+    }
+
+    #[test]
+    fn stale_level_action_is_dropped_via_apply_for_session() {
+        let dir = temp_dir("stale-level-session");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "leveler",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_level = function(level, at_sample)
+                if at_sample ~= 1280 then
+                  return nil
+                end
+                vb.log("level-start")
+                vb.sleep(0.1)
+                return {
+                  {
+                    op = "event",
+                    name = "silence_start",
+                    data = {},
+                    at_sample = 0,
+                  },
+                }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(SessionSink::new(1));
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+        let mut event = Event::lifecycle(
+            "session_start",
+            0,
+            "recording",
+            Tag::prose(),
+            JsonMap::new(),
+            json!({}),
+        );
+        event.session = 1;
+        dispatcher.event(event);
+        dispatcher.level(0.0, 1280);
+        assert!(wait_log(&logs, "level-start", Duration::from_secs(2)));
+        // Simulate the session generation advancing while the level callback
+        // is still running; its returned action must be dropped.
+        sink.current
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert!(sink.applied.lock().unwrap().is_empty());
+        let dropped = sink.dropped.lock().unwrap();
+        assert_eq!(dropped.len(), 1, "dropped: {dropped:?}");
+        assert_eq!(dropped[0].0, 1);
+        assert!(matches!(&dropped[0].1, Action::Event { name, .. } if name == "silence_start"));
+        drop(dropped);
         dispatcher.close();
     }
 }

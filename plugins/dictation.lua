@@ -19,7 +19,7 @@ end
 local function on_event(event)
   local kind = event.event
   if kind == "session_start" then
-    if current_tag(event) == nil then
+    if current_tag(event) ~= DEFAULT_TAG then
       return { set_tag_action() }
     end
   elseif kind == "session_stop" then

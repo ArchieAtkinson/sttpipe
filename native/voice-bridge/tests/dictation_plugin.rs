@@ -138,7 +138,8 @@ fn dictation_defaults_session_start_to_prose() {
         }]
     );
 
-    // An explicitly selected tag survives session start.
+    // Any non-prose tag observed at session start is reset to prose, so a
+    // fast stop -> start cannot keep the previous tag.
     let dir = temp_dir("start-existing");
     let harness = Harness::new(&dir);
     harness.send_event(event(
@@ -147,7 +148,15 @@ fn dictation_defaults_session_start_to_prose() {
         Some(Tag::new("comment")),
         JsonMap::new(),
     ));
-    assert!(harness.sink.actions().is_empty());
+    assert_eq!(
+        harness.sink.actions(),
+        vec![Action::Trigger {
+            command: "tag".to_string(),
+            args: [("name".to_string(), json!("prose"))]
+                .into_iter()
+                .collect(),
+        }]
+    );
 }
 
 #[test]
@@ -157,7 +166,7 @@ fn dictation_reset_to_prose_on_stop_and_idle_error() {
     harness.send_event(event(
         "session_start",
         "recording",
-        Some(Tag::new("thought")),
+        Some(Tag::new("prose")),
         JsonMap::new(),
     ));
     harness.send_event(event(
