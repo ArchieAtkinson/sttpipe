@@ -292,14 +292,26 @@ def test_default_plugins_marker_log_and_helix_typing(tmp_path):
         encoding="utf-8",
     )
     wtype.chmod(0o755)
+    stt_worker = bindir / "fake-stt-worker"
+    stt_worker.write_text(
+        "#!/bin/sh\n"
+        "printf '{\"event\":\"ready\"}\\n'\n"
+        "while IFS= read -r line; do\n"
+        "  case \"$line\" in *'\"shutdown\"'*) exit 0 ;; esac\n"
+        "done\n",
+        encoding="utf-8",
+    )
+    stt_worker.chmod(0o755)
     plugin_dir = tmp_path / "plugins"
     plugin_dir.mkdir()
     markers_path = tmp_path / "markers.md"
+    (tmp_path / "run").mkdir()
     socket_path = tmp_path / "run" / "voice-bridge.sock"
     config = tmp_path / "config.toml"
     config.write_text(
         f'plugin_dir = "{plugin_dir}"\n'
         f'wtype_bin = "{wtype}"\n'
+        f'stt_worker_bin = "{stt_worker}"\n'
         f'markers_path = "{markers_path}"\n'
         "key_delay_ms = 0\n"
         'player_cmd = ["/bin/true"]\n'
