@@ -207,6 +207,7 @@ local function on_command(name, args)
 end
 
 return {
+  commands = { "jumplist", "type_marker", "marker" },
   on_ops = on_ops,
   on_command = on_command,
 }

@@ -1,7 +1,8 @@
 use crate::config::{load_config, resolve_worker_bin, Config, Env};
 use crate::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use crate::plugin::format::LuaFormatter;
-use crate::plugin::host::LogFn;
+use crate::plugin::host::{LogFn, TimelineFn};
+use crate::plugin::host::StatusFn;
 use crate::plugin::loader::{load_plugins, LoadedPlugin};
 use crate::plugin::transform::LuaTransformer;
 use serde_json::{Map, Value};
@@ -382,9 +383,49 @@ impl ActionSink for DaemonActions {
     }
 }
 
+struct DaemonQueries {
+    daemon: Mutex<Option<Weak<Daemon>>>,
+}
+
+impl DaemonQueries {
+    fn new() -> Self {
+        Self {
+            daemon: Mutex::new(None),
+        }
+    }
+
+    fn attach(&self, daemon: &Arc<Daemon>) {
+        *self
+            .daemon
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(daemon));
+    }
+
+    fn upgrade(&self) -> Option<Arc<Daemon>> {
+        self.daemon
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    fn status(&self) -> Value {
+        self.upgrade()
+            .map(|daemon| daemon.plugin_status())
+            .unwrap_or(Value::Null)
+    }
+
+    fn timeline(&self) -> Value {
+        self.upgrade()
+            .map(|daemon| daemon.plugin_timeline())
+            .unwrap_or(Value::Null)
+    }
+}
+
 fn build_plugins(
     loaded: Vec<LoadedPlugin>,
     actions: Arc<dyn ActionSink>,
+    queries: &Arc<DaemonQueries>,
     log: LogFn,
 ) -> (
     Vec<Box<dyn Transformer>>,
@@ -409,6 +450,12 @@ fn build_plugins(
         plugin.host.set_fatal_handler(Arc::new(move |message| {
             fatal_actions.fatal(message.to_string());
         }));
+        let status_queries = Arc::clone(queries);
+        let status_provider: StatusFn = Arc::new(move || status_queries.status());
+        plugin.host.set_status_provider(status_provider);
+        let timeline_queries = Arc::clone(queries);
+        let timeline_provider: TimelineFn = Arc::new(move || timeline_queries.timeline());
+        plugin.host.set_timeline_provider(timeline_provider);
         if plugin.roles.transformer {
             match LuaTransformer::from_plugin(&plugin) {
                 Ok(transformer) => transformers.push(Box::new(transformer)),
@@ -469,8 +516,9 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
         }
     };
     let actions = Arc::new(DaemonActions::new());
+    let queries = Arc::new(DaemonQueries::new());
     let (transformers, formatters, consumers) =
-        build_plugins(loaded, actions.clone(), log.clone());
+        build_plugins(loaded, actions.clone(), &queries, log.clone());
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
     let pipeline = TextPipeline::new(transformers, log.clone());
     let formatter: Arc<dyn Formatter> = Arc::new(FormatterChain::new(formatters));
@@ -509,6 +557,7 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
         log.clone(),
     );
     actions.attach(&daemon);
+    queries.attach(&daemon);
     daemon.prepare();
 
     let handler_daemon = Arc::clone(&daemon);
@@ -797,8 +846,9 @@ mod tests {
         let sink = Arc::new(FatalSink {
             fatals: Mutex::new(Vec::new()),
         });
+        let queries = Arc::new(DaemonQueries::new());
         let (transformers, _formatters, consumers) =
-            build_plugins(loaded, sink.clone(), log.clone());
+            build_plugins(loaded, sink.clone(), &queries, log.clone());
         assert!(consumers.is_empty());
         let mut pipeline = TextPipeline::new(transformers, log.clone());
         let token = voice_bridge_core::tokens::Token {
@@ -849,8 +899,9 @@ mod tests {
         let sink = Arc::new(FatalSink {
             fatals: Mutex::new(Vec::new()),
         });
+        let queries = Arc::new(DaemonQueries::new());
         let (transformers, _formatters, consumers) =
-            build_plugins(loaded, sink.clone(), log.clone());
+            build_plugins(loaded, sink.clone(), &queries, log.clone());
         assert_eq!(transformers.len(), 1);
         assert_eq!(consumers.len(), 1);
         let mut pipeline = TextPipeline::new(transformers, log.clone());

@@ -1,6 +1,6 @@
 use crate::plugin::host::{
     job_to_lua, json_to_lua, result_to_lua_table, HostShared, InstructionBudget, Job, JobResult,
-    LogFn, LuaHost,
+    LogFn, LuaHost, ROLE_CONSUMER,
 };
 use crate::plugin::loader::LoadedPlugin;
 use crate::plugin::transform::parse_actions;
@@ -17,6 +17,7 @@ pub enum Message {
     Event(Event),
     Command { name: String, args: JsonValue },
     JobDone { job: Job, result: JobResult },
+    PluginMessage { from: String, message: JsonValue },
     Shutdown,
 }
 
@@ -30,6 +31,7 @@ pub trait ActionSink: Send + Sync {
 pub struct LuaConsumer {
     pub name: String,
     pub table: Table,
+    pub commands: Option<Vec<String>>,
     pub host: LuaHost,
 }
 
@@ -38,6 +40,7 @@ impl LuaConsumer {
         Self {
             name: plugin.name,
             table: plugin.table,
+            commands: plugin.commands,
             host: plugin.host,
         }
     }
@@ -181,6 +184,7 @@ impl Drop for FinishGuard {
 pub struct ConsumerWorker {
     queue: Arc<WorkerQueue>,
     shared: Arc<HostShared>,
+    commands: Option<Vec<String>>,
     handle: Mutex<Option<JoinHandle<()>>>,
     finished: Arc<FinishSignal>,
 }
@@ -190,6 +194,17 @@ impl ConsumerWorker {
         let worker_name = consumer.name.clone();
         let queue = Arc::new(WorkerQueue::new());
         let shared = consumer.host.shared();
+        let commands = consumer.commands.clone();
+        if let Some(bus) = shared.message_bus() {
+            let deliver_queue = queue.clone();
+            bus.set_deliverer(
+                ROLE_CONSUMER,
+                Arc::new(move |from, message| {
+                    deliver_queue.enqueue(Message::PluginMessage { from, message });
+                    true
+                }),
+            );
+        }
         let job_queue = queue.clone();
         consumer.host.set_job_handler(Arc::new(move |job, result| {
             job_queue.enqueue(Message::JobDone { job, result });
@@ -205,13 +220,19 @@ impl ConsumerWorker {
             .name(format!("plugin-consumer-{worker_name}"))
             .spawn(move || {
                 let _finish_guard = FinishGuard(thread_finished);
-                let LuaConsumer { name, table, host } = consumer;
+                let LuaConsumer {
+                    name, table, host, ..
+                } = consumer;
                 let lua = host.lua().clone();
                 let budget = host.budget();
                 let on_ops = table.get::<Option<Function>>("on_ops").ok().flatten();
                 let on_event = table.get::<Option<Function>>("on_event").ok().flatten();
                 let on_command = table.get::<Option<Function>>("on_command").ok().flatten();
                 let on_job = table.get::<Option<Function>>("on_job").ok().flatten();
+                let on_message = table
+                    .get::<Option<Function>>("on_message")
+                    .ok()
+                    .flatten();
                 let mut ctx = WorkerCtx {
                     _host: host,
                     lua,
@@ -219,6 +240,7 @@ impl ConsumerWorker {
                     on_event,
                     on_command,
                     on_job,
+                    on_message,
                     budget,
                     log: log.clone(),
                     actions,
@@ -254,8 +276,16 @@ impl ConsumerWorker {
         Self {
             queue,
             shared,
+            commands,
             handle: Mutex::new(Some(handle)),
             finished,
+        }
+    }
+
+    fn accepts_command(&self, name: &str) -> bool {
+        match &self.commands {
+            Some(commands) => commands.iter().any(|command| command == name),
+            None => true,
         }
     }
 }
@@ -267,6 +297,7 @@ struct WorkerCtx {
     on_event: Option<Function>,
     on_command: Option<Function>,
     on_job: Option<Function>,
+    on_message: Option<Function>,
     budget: InstructionBudget,
     log: LogFn,
     actions: Arc<dyn ActionSink>,
@@ -326,6 +357,18 @@ impl WorkerCtx {
                 self.budget.reset();
                 let value = callback
                     .call::<Value>((lua_job, lua_result))
+                    .map_err(|e| e.to_string())?;
+                self.apply_returned_actions(value)?;
+                Ok(())
+            }
+            Message::PluginMessage { from, message } => {
+                let Some(callback) = self.on_message.clone() else {
+                    return Ok(());
+                };
+                let lua_message = json_to_lua(&self.lua, &message).map_err(|e| e.to_string())?;
+                self.budget.reset();
+                let value = callback
+                    .call::<Value>((from, lua_message))
                     .map_err(|e| e.to_string())?;
                 self.apply_returned_actions(value)?;
                 Ok(())
@@ -410,6 +453,9 @@ impl Dispatcher {
 
     pub fn command(&self, name: &str, args: JsonValue) {
         for worker in &self.workers {
+            if !worker.accepts_command(name) {
+                continue;
+            }
             worker.queue.enqueue(Message::Command {
                 name: name.to_string(),
                 args: args.clone(),
@@ -1369,6 +1415,69 @@ mod tests {
             "logs: {logs:?}"
         );
         drop(logs);
+        dispatcher.close();
+    }
+
+    #[test]
+    fn consumer_on_message_receives_cross_role_message_and_returns_actions() {
+        let dir = temp_dir("on-message");
+        let (log, _logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "messenger",
+            r#"
+            return {
+              on_message = function(from, message)
+                return {
+                  { op = "append", text = tostring(from) .. ":" .. tostring(message.n) },
+                }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let bus = consumer
+            .host
+            .shared()
+            .message_bus()
+            .expect("loader installs a message bus");
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+        assert!(bus.send("transformer", "consumer", json!({"n": 3})).unwrap());
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert_eq!(
+            sink.actions(),
+            vec![Action::Append {
+                text: "transformer:3".to_string(),
+            }]
+        );
+        dispatcher.close();
+    }
+
+    #[test]
+    fn declared_commands_filter_dispatch() {
+        let dir = temp_dir("declared-commands");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "declared",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              commands = { "only" },
+              on_command = function(name)
+                vb.log("got:" .. name)
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink, log.clone());
+        dispatcher.command("only", json!({}));
+        dispatcher.command("other", json!({}));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert_eq!(logs.lock().unwrap().clone(), vec!["got:only".to_string()]);
         dispatcher.close();
     }
 }

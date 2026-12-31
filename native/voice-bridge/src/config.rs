@@ -15,6 +15,11 @@ pub const HOOK_EVENTS: &[&str] = &[
     "command",
     "end_paragraph",
     "session_toggle",
+    "error",
+    "silence",
+    "silence_start",
+    "silence_tick",
+    "silence_end",
 ];
 pub const WORKER_RELATIVE_PATH: &str =
     "native/target/release/voice-bridge-stt-worker";
@@ -40,7 +45,7 @@ pub struct CommandsConfig {
     pub phrases: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub socket_path: PathBuf,
     pub wtype_bin: String,
@@ -68,6 +73,9 @@ pub struct Config {
     pub hook_timeout_ms: i64,
     pub hooks: BTreeMap<String, Vec<String>>,
     pub commands: CommandsConfig,
+    pub silence_threshold: f64,
+    pub silence_tick_ms: i64,
+    pub plugin_config: serde_json::Map<String, JsonValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +355,9 @@ fn default_config(env: &Env) -> Config {
         hook_timeout_ms: 2000,
         hooks: BTreeMap::new(),
         commands: CommandsConfig::default(),
+        silence_threshold: 0.05,
+        silence_tick_ms: 250,
+        plugin_config: serde_json::Map::new(),
     }
 }
 
@@ -513,6 +524,68 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
         }
         config.commands = parsed;
     }
+    if let Some(value) = data.get("silence") {
+        let toml::Value::Table(table) = value else {
+            return Err(ConfigError(
+                "silence must be a table with threshold and tick_ms".to_string(),
+            ));
+        };
+        for (key, value) in table {
+            match key.as_str() {
+                "threshold" => {
+                    let threshold = match value {
+                        toml::Value::Float(value) => *value,
+                        toml::Value::Integer(value) => *value as f64,
+                        _ => {
+                            return Err(ConfigError(
+                                "silence.threshold must be a number".to_string(),
+                            ))
+                        }
+                    };
+                    if !threshold.is_finite() || threshold <= 0.0 || threshold > 1.0 {
+                        return Err(ConfigError(
+                            "silence.threshold must be between 0 and 1".to_string(),
+                        ));
+                    }
+                    config.silence_threshold = threshold;
+                }
+                "tick_ms" => match value {
+                    toml::Value::Integer(value) if *value > 0 => {
+                        config.silence_tick_ms = *value
+                    }
+                    _ => {
+                        return Err(ConfigError(
+                            "silence.tick_ms must be a positive integer".to_string(),
+                        ))
+                    }
+                },
+                other => {
+                    return Err(ConfigError(format!(
+                        "unknown silence key: {other}"
+                    )))
+                }
+            }
+        }
+    }
+    if let Some(value) = data.get("plugin_config") {
+        let toml::Value::Table(table) = value else {
+            return Err(ConfigError(
+                "plugin_config must be a table of plugin sections".to_string(),
+            ));
+        };
+        let mut parsed = serde_json::Map::new();
+        for (name, value) in table {
+            if !matches!(value, toml::Value::Table(_)) {
+                return Err(ConfigError(format!(
+                    "plugin_config.{name} must be a table"
+                )));
+            }
+            let json = serde_json::to_value(value)
+                .map_err(|error| ConfigError(format!("plugin_config.{name}: {error}")))?;
+            parsed.insert(name.clone(), json);
+        }
+        config.plugin_config = parsed;
+    }
     for key in [
         "key_delay_ms",
         "hook_timeout_ms",
@@ -609,6 +682,11 @@ impl Config {
             "hook_timeout_ms": self.hook_timeout_ms,
             "hooks": hooks,
             "commands": commands,
+            "silence": {
+                "threshold": self.silence_threshold,
+                "tick_ms": self.silence_tick_ms,
+            },
+            "plugin_config": self.plugin_config,
         })
     }
 
@@ -633,6 +711,8 @@ impl Config {
             stt_backend: self.stt_backend.clone(),
             stt_perf_log: self.stt_perf_log,
             live_typing: self.live_typing,
+            silence_threshold: self.silence_threshold as f32,
+            silence_tick_ms: self.silence_tick_ms.max(1) as u64,
         }
     }
 }
@@ -1096,6 +1176,7 @@ mod tests {
             "hook_timeout_ms",
             "hooks",
             "commands",
+            "plugin_config",
             "state_dir",
         ];
         for key in keys {
@@ -1147,5 +1228,95 @@ mod tests {
         let path = write_config(&root, "stt_backend = \"rocm\"\n");
         let err = load_config(Some(&path), &env).unwrap_err();
         assert!(err.0.starts_with("unknown stt_backend:"), "{err}");
+    }
+
+    #[test]
+    fn silence_defaults_and_overrides() {
+        let root = temp_dir("silence");
+        let env = fixture(&root);
+        let config = load_config(Some(&root.join("missing.toml")), &env).unwrap();
+        assert_eq!(config.silence_threshold, 0.05);
+        assert_eq!(config.silence_tick_ms, 250);
+        let path = write_config(&root, "[silence]\nthreshold = 0.2\ntick_ms = 500\n");
+        let config = load_config(Some(&path), &env).unwrap();
+        assert_eq!(config.silence_threshold, 0.2);
+        assert_eq!(config.silence_tick_ms, 500);
+        let view = config.config_view(&env);
+        assert_eq!(view["silence"]["threshold"], json!(0.2));
+        assert_eq!(view["silence"]["tick_ms"], json!(500));
+        let core = config.core_config();
+        assert_eq!(core.silence_threshold, 0.2);
+        assert_eq!(core.silence_tick_ms, 500);
+    }
+
+    #[test]
+    fn invalid_silence_config_rejected() {
+        let root = temp_dir("silence-invalid");
+        let env = fixture(&root);
+        let cases = [
+            ("silence = \"nope\"\n", "silence must be a table with threshold and tick_ms"),
+            ("[silence]\nthreshold = 0\n", "silence.threshold must be between 0 and 1"),
+            ("[silence]\nthreshold = 2\n", "silence.threshold must be between 0 and 1"),
+            ("[silence]\ntick_ms = 0\n", "silence.tick_ms must be a positive integer"),
+            ("[silence]\nwat = 1\n", "unknown silence key: wat"),
+        ];
+        for (body, expected) in cases {
+            let path = write_config(&root, body);
+            let err = load_config(Some(&path), &env).unwrap_err();
+            assert_eq!(err.0, expected, "body: {body}");
+        }
+    }
+
+    #[test]
+    fn plugin_config_is_parsed_into_config_view() {
+        let root = temp_dir("plugin-config");
+        let env = fixture(&root);
+        let path = write_config(
+            &root,
+            "[plugin_config.pause]\n\
+             pause_ms = 1200\n\
+             action = \"marker\"\n\
+             [plugin_config.cues]\n\
+             tag_cues = { note = { freq = 600, duration_ms = 80 } }\n\
+             [plugin_config.unused]\n\
+             value = true\n",
+        );
+        let config = load_config(Some(&path), &env).unwrap();
+        let view = config.config_view(&env);
+        assert_eq!(
+            view["plugin_config"]["pause"],
+            json!({"pause_ms": 1200, "action": "marker"})
+        );
+        assert_eq!(
+            view["plugin_config"]["cues"]["tag_cues"]["note"],
+            json!({"freq": 600, "duration_ms": 80})
+        );
+        assert_eq!(view["plugin_config"]["unused"]["value"], json!(true));
+
+        let empty_root = temp_dir("plugin-config-empty");
+        let empty_env = fixture(&empty_root);
+        let empty = load_config(Some(&empty_root.join("missing.toml")), &empty_env).unwrap();
+        assert_eq!(empty.config_view(&empty_env)["plugin_config"], json!({}));
+    }
+
+    #[test]
+    fn invalid_plugin_config_rejected() {
+        let root = temp_dir("plugin-config-invalid");
+        let env = fixture(&root);
+        let cases = [
+            (
+                "plugin_config = \"nope\"\n",
+                "plugin_config must be a table of plugin sections",
+            ),
+            (
+                "[plugin_config]\npause = 1\n",
+                "plugin_config.pause must be a table",
+            ),
+        ];
+        for (body, expected) in cases {
+            let path = write_config(&root, body);
+            let err = load_config(Some(&path), &env).unwrap_err();
+            assert_eq!(err.0, expected, "body: {body}");
+        }
     }
 }

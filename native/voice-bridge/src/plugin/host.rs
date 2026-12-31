@@ -1,6 +1,7 @@
 use mlua::{HookTriggers, Lua, LuaSerdeExt, Table, Value, VmState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,10 +12,111 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Default per-callback Lua VM instruction budget.
 pub const INSTRUCTION_BUDGET: u64 = 5_000_000;
 const HOOK_INTERVAL: u32 = 1_000;
+const MESSAGE_QUEUE_CAP: usize = 64;
+
+pub const API_VERSION: u32 = 1;
+pub const ROLE_FORMATTER: &str = "formatter";
+pub const ROLE_TRANSFORMER: &str = "transformer";
+pub const ROLE_CONSUMER: &str = "consumer";
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type JobHandlerFn = Arc<dyn Fn(Job, JobResult) + Send + Sync>;
 pub type FatalHandlerFn = Arc<dyn Fn(&str) + Send + Sync>;
+pub type StatusFn = Arc<dyn Fn() -> JsonValue + Send + Sync>;
+pub type TimelineFn = Arc<dyn Fn() -> JsonValue + Send + Sync>;
+pub type DeliverFn = Arc<dyn Fn(String, JsonValue) -> bool + Send + Sync>;
+
+pub(crate) struct MessageInbox {
+    queue: Mutex<VecDeque<(String, JsonValue)>>,
+}
+
+impl MessageInbox {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn push(&self, from: String, value: JsonValue) -> bool {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= MESSAGE_QUEUE_CAP {
+            return false;
+        }
+        queue.push_back((from, value));
+        true
+    }
+
+    pub(crate) fn drain(&self) -> Vec<(String, JsonValue)> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.drain(..).collect()
+    }
+}
+
+/// Per-plugin message routing between its role VMs.
+pub struct MessageBus {
+    roles: Vec<String>,
+    deliverers: Mutex<HashMap<String, DeliverFn>>,
+    inboxes: HashMap<String, Arc<MessageInbox>>,
+}
+
+impl MessageBus {
+    pub fn new(roles: impl IntoIterator<Item = String>) -> Self {
+        let mut unique_roles: Vec<String> = Vec::new();
+        for role in roles {
+            if !unique_roles.contains(&role) {
+                unique_roles.push(role);
+            }
+        }
+        let mut deliverers: HashMap<String, DeliverFn> = HashMap::new();
+        let mut inboxes = HashMap::new();
+        for role in &unique_roles {
+            let inbox = Arc::new(MessageInbox::new());
+            inboxes.insert(role.clone(), Arc::clone(&inbox));
+            deliverers.insert(
+                role.clone(),
+                Arc::new(move |from: String, value: JsonValue| inbox.push(from, value)),
+            );
+        }
+        Self {
+            roles: unique_roles,
+            deliverers: Mutex::new(deliverers),
+            inboxes,
+        }
+    }
+
+    pub fn roles(&self) -> &[String] {
+        &self.roles
+    }
+
+    pub fn set_deliverer(&self, role: &str, deliverer: DeliverFn) {
+        if self.roles.iter().any(|candidate| candidate == role) {
+            self.deliverers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(role.to_string(), deliverer);
+        }
+    }
+
+    pub fn send(&self, from: &str, to: &str, value: JsonValue) -> Result<bool, String> {
+        if !self.roles.iter().any(|role| role == to) {
+            return Err(format!("unknown plugin role: {to}"));
+        }
+        let deliverer = self
+            .deliverers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(to)
+            .cloned();
+        match deliverer {
+            Some(deliverer) => Ok(deliverer(from.to_string(), value)),
+            None => Ok(false),
+        }
+    }
+
+    fn inbox(&self, role: &str) -> Option<Arc<MessageInbox>> {
+        self.inboxes.get(role).cloned()
+    }
+}
 
 /// A per-callback VM instruction counter.
 #[derive(Clone, Debug)]
@@ -89,6 +191,10 @@ pub struct HostShared {
     next_job: AtomicU64,
     active_jobs: AtomicU64,
     cancelled: AtomicBool,
+    role: Mutex<Option<String>>,
+    bus: Mutex<Option<Arc<MessageBus>>>,
+    status_provider: Mutex<Option<StatusFn>>,
+    timeline_provider: Mutex<Option<TimelineFn>>,
 }
 
 impl HostShared {
@@ -103,7 +209,63 @@ impl HostShared {
             next_job: AtomicU64::new(0),
             active_jobs: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
+            role: Mutex::new(None),
+            bus: Mutex::new(None),
+            status_provider: Mutex::new(None),
+            timeline_provider: Mutex::new(None),
         }
+    }
+
+    pub fn set_role(&self, role: &str) {
+        *self.role.lock().unwrap_or_else(|e| e.into_inner()) = Some(role.to_string());
+    }
+
+    pub fn role(&self) -> Option<String> {
+        self.role.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_message_bus(&self, bus: Arc<MessageBus>) {
+        *self.bus.lock().unwrap_or_else(|e| e.into_inner()) = Some(bus);
+    }
+
+    pub fn message_bus(&self) -> Option<Arc<MessageBus>> {
+        self.bus.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_status_provider(&self, provider: StatusFn) {
+        *self
+            .status_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    pub fn set_timeline_provider(&self, provider: TimelineFn) {
+        *self
+            .timeline_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    fn status(&self) -> Result<JsonValue, String> {
+        let provider = self
+            .status_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        provider
+            .ok_or_else(|| "status is not available".to_string())
+            .map(|provider| provider())
+    }
+
+    fn timeline(&self) -> Result<JsonValue, String> {
+        let provider = self
+            .timeline_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        provider
+            .ok_or_else(|| "timeline is not available".to_string())
+            .map(|provider| provider())
     }
 
     pub fn log(&self, message: &str) {
@@ -187,6 +349,7 @@ impl HostShared {
 pub struct LuaHost {
     lua: Lua,
     shared: Arc<HostShared>,
+    module: Table,
     config: JsonValue,
     config_table: Table,
     plugin_dir: PathBuf,
@@ -268,12 +431,13 @@ impl LuaHost {
             .get("loaded")
             .map_err(|e| format!("failed to read package.loaded: {e}"))?;
         loaded
-            .set("voice_bridge", module)
+            .set("voice_bridge", &module)
             .map_err(|e| format!("failed to register voice_bridge module: {e}"))?;
 
         Ok(Self {
             lua,
             shared,
+            module,
             config: view,
             config_table,
             plugin_dir,
@@ -321,6 +485,35 @@ impl LuaHost {
         self.shared.set_fatal_handler(handler);
     }
 
+    pub fn set_role(&self, role: &str) {
+        self.shared.set_role(role);
+        let _ = self.module.set("role", role);
+    }
+
+    pub fn set_message_bus(&self, bus: Arc<MessageBus>) {
+        self.shared.set_message_bus(bus);
+    }
+
+    pub fn set_status_provider(&self, provider: StatusFn) {
+        self.shared.set_status_provider(provider);
+    }
+
+    pub fn set_timeline_provider(&self, provider: TimelineFn) {
+        self.shared.set_timeline_provider(provider);
+    }
+
+    pub(crate) fn message_inbox(&self) -> Option<Arc<MessageInbox>> {
+        let role = self.shared.role()?;
+        let bus = self.shared.message_bus()?;
+        bus.inbox(&role)
+    }
+
+    pub(crate) fn drain_messages(&self) -> Vec<(String, JsonValue)> {
+        self.message_inbox()
+            .map(|inbox| inbox.drain())
+            .unwrap_or_default()
+    }
+
     pub fn is_fatal(&self) -> bool {
         self.shared.is_fatal()
     }
@@ -357,7 +550,56 @@ fn build_module(
     state_dir: &Path,
 ) -> mlua::Result<Table> {
     let module = lua.create_table()?;
+    module.set("api_version", API_VERSION)?;
+    let features = lua.create_table()?;
+    features.set("status", true)?;
+    features.set("timeline", true)?;
+    features.set("send", true)?;
+    features.set("role", true)?;
+    module.set("features", features)?;
     module.set("config", Value::Table(config_table.clone()))?;
+
+    let status_shared = shared.clone();
+    module.set(
+        "status",
+        lua.create_function(move |lua, ()| -> mlua::Result<Value> {
+            let value = status_shared
+                .status()
+                .map_err(mlua::Error::RuntimeError)?;
+            json_to_lua(lua, &value)
+        })?,
+    )?;
+    let timeline_shared = shared.clone();
+    module.set(
+        "timeline",
+        lua.create_function(move |lua, ()| -> mlua::Result<Value> {
+            let value = timeline_shared
+                .timeline()
+                .map_err(mlua::Error::RuntimeError)?;
+            json_to_lua(lua, &value)
+        })?,
+    )?;
+    let send_shared = shared.clone();
+    module.set(
+        "send",
+        lua.create_function(
+            move |lua, (role, value): (String, Value)| -> mlua::Result<bool> {
+                let json: JsonValue = lua.from_value(value).map_err(|e| {
+                    mlua::Error::RuntimeError(format!(
+                        "send message must be JSON-serializable: {e}"
+                    ))
+                })?;
+                let from = send_shared.role().ok_or_else(|| {
+                    mlua::Error::RuntimeError("plugin role is not configured".to_string())
+                })?;
+                let bus = send_shared.message_bus().ok_or_else(|| {
+                    mlua::Error::RuntimeError("plugin messaging is not available".to_string())
+                })?;
+                bus.send(&from, &role, json)
+                    .map_err(mlua::Error::RuntimeError)
+            },
+        )?,
+    )?;
 
     let json_table = lua.create_table()?;
     json_table.set(
@@ -455,6 +697,13 @@ fn build_module(
         "spawn",
         lua.create_function(
             move |_, (argv, opts): (Vec<String>, Option<Table>)| -> mlua::Result<u64> {
+                if let Some(role) = spawn_shared.role() {
+                    if role != ROLE_CONSUMER {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "spawn is only available to consumer plugins (role is {role})"
+                        )));
+                    }
+                }
                 let opts = parse_run_options(opts.as_ref())?;
                 let id = spawn_shared.next_job_id();
                 let job = Job {
@@ -1169,5 +1418,124 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(result, (true, true, true, true));
+    }
+
+    #[test]
+    fn host_module_exposes_version_features_and_role() {
+        let dir = temp_dir("api-surface");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        host.set_role(ROLE_TRANSFORMER);
+        let (version, status, timeline, send, role): (u32, bool, bool, bool, String) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                return vb.api_version, vb.features.status, vb.features.timeline,
+                  vb.features.send, vb.role
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(version, API_VERSION);
+        assert!(status && timeline && send);
+        assert_eq!(role, "transformer");
+    }
+
+    #[test]
+    fn host_status_and_timeline_read_providers() {
+        let dir = temp_dir("providers");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        host.set_status_provider(Arc::new(|| {
+            json!({"state": "recording", "tag": "thought", "input_level": 0.5})
+        }));
+        host.set_timeline_provider(Arc::new(|| {
+            json!({"events": [{"name": "tag"}], "tokens": []})
+        }));
+        let (state, tag, event): (String, String, String) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                local status = vb.status()
+                local timeline = vb.timeline()
+                return status.state, status.tag, timeline.events[1].name
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(state, "recording");
+        assert_eq!(tag, "thought");
+        assert_eq!(event, "tag");
+    }
+
+    #[test]
+    fn host_send_routes_between_registered_roles() {
+        let dir = temp_dir("send");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        let bus = Arc::new(MessageBus::new(vec![
+            ROLE_TRANSFORMER.to_string(),
+            ROLE_CONSUMER.to_string(),
+        ]));
+        host.set_role(ROLE_TRANSFORMER);
+        host.set_message_bus(Arc::clone(&bus));
+        let (sent, unknown_rejected): (bool, bool) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                local ok = pcall(vb.send, "nope", {})
+                return vb.send("consumer", { n = 7 }), not ok
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(sent);
+        assert!(unknown_rejected);
+        let messages = bus.inbox(ROLE_CONSUMER).unwrap().drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, ROLE_TRANSFORMER);
+        assert_eq!(messages[0].1, json!({"n": 7}));
+    }
+
+    #[test]
+    fn host_spawn_rejected_outside_consumer_role() {
+        let dir = temp_dir("spawn-role");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        host.set_role(ROLE_FORMATTER);
+        let (ok, message): (bool, String) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                local ok, err = pcall(vb.spawn, {"/bin/true"}, {})
+                return ok, tostring(err)
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(!ok);
+        assert!(message.contains("consumer"), "unexpected error: {message}");
+    }
+
+    #[test]
+    fn host_send_reports_full_inbox() {
+        let dir = temp_dir("send-full");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        let bus = Arc::new(MessageBus::new(vec![ROLE_CONSUMER.to_string()]));
+        host.set_role(ROLE_TRANSFORMER);
+        host.set_message_bus(Arc::clone(&bus));
+        for _ in 0..MESSAGE_QUEUE_CAP {
+            assert!(bus
+                .send(ROLE_TRANSFORMER, ROLE_CONSUMER, json!(1))
+                .unwrap());
+        }
+        assert!(!bus
+            .send(ROLE_TRANSFORMER, ROLE_CONSUMER, json!(1))
+            .unwrap());
     }
 }

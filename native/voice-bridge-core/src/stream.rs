@@ -110,6 +110,9 @@ pub enum Action {
         next_tag: Option<String>,
         after: Vec<Action>,
     },
+    Silence {
+        duration_ms: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

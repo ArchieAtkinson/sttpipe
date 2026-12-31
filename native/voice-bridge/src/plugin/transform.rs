@@ -1,7 +1,8 @@
-use crate::plugin::host::{InstructionBudget, LogFn};
+use crate::plugin::host::{json_to_lua, InstructionBudget, LogFn, MessageInbox};
 use crate::plugin::loader::LoadedPlugin;
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::sync::Arc;
 use voice_bridge_core::formatting::Tag;
 use voice_bridge_core::stream::{Action, TransformResult, Transformer};
 use voice_bridge_core::tokens::Token;
@@ -64,6 +65,21 @@ pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
                 next_tag,
                 after,
             })
+        }
+        "silence" => {
+            let duration_ms = match table.get::<Value>("duration_ms").map_err(|e| e.to_string())? {
+                Value::Nil => None,
+                Value::Integer(value) if value >= 0 => Some(value as u64),
+                Value::Number(value) if value >= 0.0 && value.fract() == 0.0 => {
+                    Some(value as u64)
+                }
+                _ => {
+                    return Err(
+                        "action field 'duration_ms' must be a non-negative integer".to_string(),
+                    )
+                }
+            };
+            Ok(Action::Silence { duration_ms })
         }
         other => Err(format!("unknown action op: {other}")),
     }
@@ -231,6 +247,8 @@ pub struct LuaTransformer {
     lua: Lua,
     feed_fn: Option<Function>,
     flush_fn: Option<Function>,
+    on_message: Option<Function>,
+    inbox: Option<Arc<MessageInbox>>,
     budget: InstructionBudget,
     log: LogFn,
     disabled: bool,
@@ -243,6 +261,7 @@ impl LuaTransformer {
         table: &Table,
         budget: InstructionBudget,
         log: LogFn,
+        inbox: Option<Arc<MessageInbox>>,
     ) -> Result<Self, String> {
         let feed_fn = table
             .get::<Option<Function>>("feed")
@@ -250,11 +269,16 @@ impl LuaTransformer {
         let flush_fn = table
             .get::<Option<Function>>("flush")
             .map_err(|e| e.to_string())?;
+        let on_message = table
+            .get::<Option<Function>>("on_message")
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             name: name.to_string(),
             lua: lua.clone(),
             feed_fn,
             flush_fn,
+            on_message,
+            inbox,
             budget,
             log,
             disabled: false,
@@ -268,7 +292,26 @@ impl LuaTransformer {
             &plugin.table,
             plugin.host.budget(),
             plugin.host.log_fn(),
+            plugin.host.message_inbox(),
         )
+    }
+
+    fn drain_messages(&mut self) -> Result<(), String> {
+        let Some(inbox) = self.inbox.clone() else {
+            return Ok(());
+        };
+        let messages = inbox.drain();
+        let Some(callback) = self.on_message.clone() else {
+            return Ok(());
+        };
+        for (from, value) in messages {
+            let lua_value = json_to_lua(&self.lua, &value).map_err(|e| e.to_string())?;
+            self.budget.reset();
+            callback
+                .call::<Value>((from, lua_value))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn is_disabled(&self) -> bool {
@@ -318,6 +361,10 @@ impl Transformer for LuaTransformer {
         if self.disabled {
             return Ok(Self::passthrough(token));
         }
+        if let Err(err) = self.drain_messages() {
+            self.disable(&err);
+            return Ok(Self::passthrough(token));
+        }
         let Some(function) = self.feed_fn.clone() else {
             return Ok(Self::passthrough(token));
         };
@@ -338,6 +385,10 @@ impl Transformer for LuaTransformer {
 
     fn flush(&mut self) -> Result<TransformResult, String> {
         if self.disabled {
+            return Ok(TransformResult::default());
+        }
+        if let Err(err) = self.drain_messages() {
+            self.disable(&err);
             return Ok(TransformResult::default());
         }
         let Some(function) = self.flush_fn.clone() else {
@@ -364,7 +415,7 @@ impl Transformer for LuaTransformer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::loader::{load_plugin, LoadedPlugin};
+    use crate::plugin::loader::{load_plugin, load_plugins, LoadedPlugin};
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -722,5 +773,49 @@ mod tests {
         let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
         let result = transformer.feed(tok("a")).unwrap();
         assert_eq!(result.tokens[0].text, "yes");
+    }
+
+    #[test]
+    fn transformer_drains_role_messages_before_feed() {
+        let dir = temp_dir("message");
+        let (log, _) = capture_logs();
+        std::fs::write(
+            dir.join("receiver.lua"),
+            r#"
+            local suffix = ""
+            return {
+              on_message = function(from, message)
+                suffix = tostring(from) .. ":" .. tostring(message.suffix)
+              end,
+              feed = function(token)
+                token.text = token.text .. suffix
+                return { tokens = { token } }
+              end,
+              flush = function() return {} end,
+            }
+            "#,
+        )
+        .unwrap();
+        let config = json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": ["receiver"],
+        });
+        let loaded = load_plugins(&config, log).unwrap();
+        let plugin = loaded
+            .iter()
+            .find(|plugin| plugin.roles.transformer)
+            .expect("transformer VM");
+        let mut transformer = LuaTransformer::from_plugin(plugin).unwrap();
+        let bus = plugin
+            .host
+            .shared()
+            .message_bus()
+            .expect("loader installs a message bus");
+        assert!(bus
+            .send("consumer", "transformer", json!({"suffix": "!"}))
+            .unwrap());
+        let result = transformer.feed(tok("hi")).unwrap();
+        assert_eq!(result.tokens[0].text, "hiconsumer:!");
     }
 }

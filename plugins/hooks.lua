@@ -11,6 +11,11 @@ local HOOK_EVENTS = {
   command = true,
   end_paragraph = true,
   session_toggle = true,
+  error = true,
+  silence = true,
+  silence_start = true,
+  silence_tick = true,
+  silence_end = true,
 }
 
 local job_commands = {}
@@ -142,6 +147,12 @@ local function parse_actions(text)
       local name = require_string(item, "name")
       local args = require_args(item, "args")
       actions[#actions + 1] = { op = "command", name = name, args = args }
+    elseif op == "silence" then
+      local action = { op = "silence" }
+      if item.duration_ms ~= nil then
+        action.duration_ms = require_count(item, "duration_ms")
+      end
+      actions[#actions + 1] = action
     else
       error("unknown hook action op: '" .. op .. "'", 0)
     end

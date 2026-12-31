@@ -190,6 +190,7 @@ local function on_command(name, args)
 end
 
 return {
+  commands = { "marker" },
   format = format,
   on_event = on_event,
   on_command = on_command,

@@ -210,6 +210,50 @@ fn hooks_parse_actions_all_ops() {
 }
 
 #[test]
+fn hooks_parse_silence_action() {
+    let dir = temp_dir("silence-action");
+    let out = r#"[{"op":"silence"},{"op":"silence","duration_ms":120}]"#;
+    let script = write_script(
+        &dir,
+        "silence.sh",
+        &format!("#!/bin/sh\nprintf '%s' '{}'\n", out),
+    );
+    let harness = Harness::new(&dir, json!({"marker": [quoted(&script)]}), 2000);
+    harness.send(event("marker", JsonMap::new()));
+    assert_eq!(
+        harness.sink.actions(),
+        vec![
+            Action::Silence { duration_ms: None },
+            Action::Silence {
+                duration_ms: Some(120)
+            },
+        ]
+    );
+    assert!(harness.logs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn hooks_accept_error_and_silence_events() {
+    let dir = temp_dir("silence-events");
+    let (log, _) = capture_logs();
+    let config = json!({
+        "plugin_dir": dir.to_string_lossy(),
+        "state_dir": dir.to_string_lossy(),
+        "plugins": ["hooks"],
+        "hook_timeout_ms": 2000,
+        "hooks": {
+            "error": ["/bin/true"],
+            "silence": ["/bin/true"],
+            "silence_start": ["/bin/true"],
+            "silence_tick": ["/bin/true"],
+            "silence_end": ["/bin/true"],
+        },
+    });
+    let loaded = load_plugins(&config, log).expect("silence and error events are valid");
+    assert_eq!(loaded.len(), 1);
+}
+
+#[test]
 fn hooks_empty_action_list_returns_no_actions() {
     let dir = temp_dir("empty-list");
     let script = write_script(

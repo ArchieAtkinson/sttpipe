@@ -310,6 +310,73 @@ fn cues_unknown_player_failure_swallowed() {
 }
 
 #[test]
+fn cues_reads_tag_cues_from_plugin_config() {
+    let dir = temp_dir("tag-cues");
+    let (script, player_log) = write_player(&dir);
+    let cue_dir = dir.join("cues");
+    let (log, _) = capture_logs();
+    let config = json!({
+        "plugin_dir": dir.to_string_lossy(),
+        "state_dir": dir.to_string_lossy(),
+        "plugins": ["cues"],
+        "player_cmd": [script.to_string_lossy()],
+        "cue_dir": cue_dir.to_string_lossy(),
+        "plugin_config": {
+            "cues": {
+                "tag_cues": {
+                    "note": { "freq": 600, "duration_ms": 80 }
+                }
+            }
+        },
+    });
+    let plugin = load_plugin(&config, "cues", log.clone()).unwrap();
+    let consumer = LuaConsumer::from_plugin(plugin);
+    let sink = Arc::new(RecordingSink::default());
+    let dispatcher = Dispatcher::new(vec![consumer], sink, log);
+    let mut data = JsonMap::new();
+    data.insert("name".to_string(), json!("note"));
+    dispatcher.event(event("tag", Tag::prose(), data));
+    assert!(dispatcher.drain(Duration::from_secs(5)));
+    dispatcher.close();
+    assert!(cue_dir.join("note.wav").is_file());
+    assert_eq!(
+        player_calls(&player_log),
+        vec![cue_dir.join("note.wav").to_string_lossy().into_owned()]
+    );
+}
+
+#[test]
+fn cues_invalid_plugin_config_fails_loading() {
+    let dir = temp_dir("tag-cues-invalid");
+    let (log, _) = capture_logs();
+    let cases = [
+        (
+            json!({"tag_cues": {"note": {"freq": 0, "duration_ms": 80}}}),
+            ".freq must be a positive number",
+        ),
+        (
+            json!({"tag_cues": {"note": {"freq": 600, "duration_ms": 80, "wat": 1}}}),
+            "unknown plugin_config.cues.tag_cues.note key: wat",
+        ),
+        (json!({"wat": 1}), "unknown plugin_config.cues key: wat"),
+    ];
+    for (cues_config, expected) in cases {
+        let config = json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": ["cues"],
+            "cue_dir": dir.join("cues").to_string_lossy(),
+            "plugin_config": { "cues": cues_config },
+        });
+        let err = match load_plugin(&config, "cues", log.clone()) {
+            Ok(_) => panic!("invalid cues config should fail loading: {cues_config}"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains(expected), "expected {expected:?}, got {err:?}");
+    }
+}
+
+#[test]
 fn cues_ignores_ops() {
     let dir = temp_dir("ops");
     let harness = Harness::with_fake_player(&dir);

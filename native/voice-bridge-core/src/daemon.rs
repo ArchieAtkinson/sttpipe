@@ -11,7 +11,7 @@ use crate::tokens::{SttToken, Token, TokenBuilder};
 use serde_json::{json, Map, Value};
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 
 fn value_map(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
     let mut map = Map::new();
@@ -60,6 +60,15 @@ pub struct CoreConfig {
     pub stt_backend: String,
     pub stt_perf_log: bool,
     pub live_typing: bool,
+    pub silence_threshold: f32,
+    pub silence_tick_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StatusSnapshot {
+    state: String,
+    tag: Tag,
+    input_level: f32,
 }
 
 pub trait SttBackend: Send {
@@ -127,6 +136,8 @@ struct Segment {
 
 pub struct Daemon {
     inner: Mutex<Inner>,
+    timeline: Arc<Mutex<Timeline>>,
+    status: Arc<RwLock<StatusSnapshot>>,
 }
 
 struct Inner {
@@ -140,7 +151,10 @@ struct Inner {
     log: LogFn,
     self_ref: Weak<Daemon>,
     closed: bool,
-    timeline: Timeline,
+    timeline: Arc<Mutex<Timeline>>,
+    status_snapshot: Arc<RwLock<StatusSnapshot>>,
+    silence_started_sample: Option<i64>,
+    silence_next_tick_sample: i64,
     state: String,
     tag: Tag,
     stt_started: bool,
@@ -195,6 +209,12 @@ impl Daemon {
         log: LogFn,
     ) -> Arc<Self> {
         let tag = Tag::prose();
+        let timeline = Arc::new(Mutex::new(Timeline::new()));
+        let status_snapshot = Arc::new(RwLock::new(StatusSnapshot {
+            state: IDLE.to_string(),
+            tag: tag.clone(),
+            input_level: 0.0,
+        }));
         let inner = Inner {
             config,
             capture,
@@ -206,7 +226,10 @@ impl Daemon {
             log,
             self_ref: Weak::new(),
             closed: false,
-            timeline: Timeline::new(),
+            timeline: Arc::clone(&timeline),
+            status_snapshot: Arc::clone(&status_snapshot),
+            silence_started_sample: None,
+            silence_next_tick_sample: 0,
             state: IDLE.to_string(),
             tag,
             stt_started: false,
@@ -225,6 +248,8 @@ impl Daemon {
         };
         let daemon = Arc::new(Daemon {
             inner: Mutex::new(inner),
+            timeline,
+            status: status_snapshot,
         });
         daemon.inner.lock().unwrap().self_ref = Arc::downgrade(&daemon);
         daemon
@@ -247,6 +272,7 @@ impl Daemon {
         inner.closed = true;
         inner.stop_capture();
         inner.accepting_audio = false;
+        inner.clear_silence();
         // Close the STT process after releasing the daemon lock: its reader
         // thread invokes callbacks that lock the daemon.
         let mut stt = std::mem::replace(&mut inner.stt, Box::new(ClosedStt));
@@ -257,6 +283,24 @@ impl Daemon {
     pub fn status(&self) -> Value {
         let inner = self.lock();
         inner.reply(true, None, Map::new())
+    }
+
+    /// Lock-free status snapshot for plugin callbacks, which may run while
+    /// the daemon lock is already held.
+    pub fn plugin_status(&self) -> Value {
+        let snapshot = self.status.read().unwrap_or_else(|e| e.into_inner());
+        let level = ((snapshot.input_level as f64) * 1000.0).round() / 1000.0;
+        json!({
+            "state": snapshot.state,
+            "tag": snapshot.tag.as_str(),
+            "input_level": level,
+        })
+    }
+
+    /// Timeline snapshot usable from plugin callbacks without the daemon lock.
+    pub fn plugin_timeline(&self) -> Value {
+        let timeline = self.timeline.lock().unwrap_or_else(|e| e.into_inner());
+        timeline.payload()
     }
 
     pub fn session_toggle(&self) -> Value {
@@ -309,6 +353,16 @@ impl Daemon {
 }
 
 impl Inner {
+    fn publish_status(&self) {
+        let mut snapshot = self
+            .status_snapshot
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        snapshot.state = self.state.clone();
+        snapshot.tag = self.tag.clone();
+        snapshot.input_level = self.input_level;
+    }
+
     fn reply(&self, ok: bool, error: Option<&str>, extra: Map<String, Value>) -> Value {
         let mut reply = Map::new();
         reply.insert("ok".to_string(), Value::Bool(ok));
@@ -329,8 +383,11 @@ impl Inner {
     }
 
     fn emit_event(&mut self, name: &str, at_sample: i64, data: Map<String, Value>) {
-        self.timeline.event(name, at_sample, data.clone());
-        let timeline = self.timeline.payload();
+        let timeline = {
+            let mut timeline = self.timeline.lock().unwrap_or_else(|e| e.into_inner());
+            timeline.event(name, at_sample, data.clone());
+            timeline.payload()
+        };
         let event = Event::lifecycle(
             name,
             at_sample,
@@ -340,6 +397,54 @@ impl Inner {
             timeline,
         );
         self.sink.event(event);
+    }
+
+    fn end_silence(&mut self, at: i64, reason: &str) {
+        if let Some(start) = self.silence_started_sample.take() {
+            let at = at.max(start);
+            let data = value_map(vec![
+                ("silent_ms", json!(at.saturating_sub(start) as f64 / 16.0)),
+                ("reason", json!(reason)),
+            ]);
+            self.emit_event("silence_end", at, data);
+        }
+        self.silence_next_tick_sample = 0;
+    }
+
+    fn clear_silence(&mut self) {
+        self.silence_started_sample = None;
+        self.silence_next_tick_sample = 0;
+    }
+
+    fn detect_silence(&mut self, frame_start: i64, frame_end: i64, level: f32) {
+        let threshold = self.config.silence_threshold;
+        let tick_ms = self.config.silence_tick_ms.max(1);
+        let tick_samples = (tick_ms * 16) as i64;
+        if level < threshold {
+            if self.silence_started_sample.is_none() {
+                self.silence_started_sample = Some(frame_start);
+                self.silence_next_tick_sample = frame_start + tick_samples;
+                self.emit_event("silence_start", frame_start, Map::new());
+            }
+            while self.silence_next_tick_sample <= frame_end {
+                let start = self.silence_started_sample.unwrap_or(frame_start);
+                let at = self.silence_next_tick_sample;
+                let data = value_map(vec![(
+                    "silent_ms",
+                    json!(at.saturating_sub(start) as f64 / 16.0),
+                )]);
+                self.emit_event("silence_tick", at, data);
+                self.silence_next_tick_sample += tick_samples;
+            }
+        } else if let Some(start) = self.silence_started_sample.take() {
+            self.silence_next_tick_sample = 0;
+            let at = frame_start.max(start);
+            let data = value_map(vec![
+                ("silent_ms", json!(at.saturating_sub(start) as f64 / 16.0)),
+                ("reason", json!("speech")),
+            ]);
+            self.emit_event("silence_end", at, data);
+        }
     }
 
     fn stream_spec(&self) -> Value {
@@ -444,6 +549,14 @@ impl Inner {
             }
             Action::Command { name, args } => {
                 self.dispatch_command(&name, args);
+            }
+            Action::Silence { duration_ms } => {
+                let data = match duration_ms {
+                    Some(duration_ms) => value_map(vec![("duration_ms", json!(duration_ms))]),
+                    None => Map::new(),
+                };
+                let at = self.captured_samples;
+                self.emit_event("silence", at, data);
             }
             Action::Boundary {
                 paragraph_end,
@@ -575,6 +688,8 @@ impl Inner {
             });
             self.state = RECORDING.to_string();
             self.input_level = 0.0;
+            self.clear_silence();
+            self.publish_status();
             self.stt.begin(id, self.stream_spec());
             if let Err(error) = self.start_capture() {
                 return Err((error, ErrorSource::Capture));
@@ -590,6 +705,8 @@ impl Inner {
             self.stopping = true;
             self.input_level = 0.0;
             let at = self.captured_samples;
+            self.end_silence(at, "session_stop");
+            self.publish_status();
             let data = value_map(vec![("action", json!("stop"))]);
             self.emit_event("session_toggle", at, data);
             self.add_boundary(Boundary {
@@ -628,6 +745,7 @@ impl Inner {
         if self.state != RECORDING {
             if new_tag != self.tag {
                 self.tag = new_tag;
+                self.publish_status();
                 let data = value_map(vec![("name", json!(name))]);
                 self.emit_event("tag", 0, data);
             }
@@ -637,6 +755,7 @@ impl Inner {
             return Ok(self.reply(true, None, Map::new()));
         }
         self.tag = new_tag.clone();
+        self.publish_status();
         let at = self.captured_samples;
         let data = value_map(vec![("name", json!(name))]);
         self.emit_event("tag", at, data);
@@ -776,7 +895,11 @@ impl Inner {
         if target == 0.0 && self.input_level < 0.02 {
             self.input_level = 0.0;
         }
-        self.captured_samples = self.captured_samples.max(frame.end_sample());
+        self.publish_status();
+        let frame_start = frame.start_sample;
+        let frame_end = frame.end_sample();
+        self.detect_silence(frame_start, frame_end, target);
+        self.captured_samples = self.captured_samples.max(frame_end);
         self.queued_audio.push_back(frame);
         if self.queued_audio.len() > MAX_UNSENT_FRAMES {
             return Err(
@@ -827,7 +950,10 @@ impl Inner {
                 segment.token_builder.feed(&delta, &tokens, sent_until)
             };
             for token in &derived {
-                self.timeline.token(token.clone());
+                self.timeline
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .token(token.clone());
             }
             self.process_tokens(derived)?;
         }
@@ -881,6 +1007,7 @@ impl Inner {
             self.state = IDLE.to_string();
             self.tag = Tag::prose();
             self.input_level = 0.0;
+            self.publish_status();
             self.next_boundary = None;
             self.pending_boundaries.clear();
             self.feed_buffer.clear();
@@ -899,6 +1026,7 @@ impl Inner {
         }
         let next_tag = boundary.next_tag.clone().unwrap();
         self.tag = next_tag.clone();
+        self.publish_status();
         let new_id = self.next_segment_id;
         self.next_segment_id += 1;
         let start = boundary.at_sample;
@@ -966,7 +1094,10 @@ impl Inner {
                 .feed(&delta, final_tokens, sent_until)
         };
         for token in &derived {
-            self.timeline.token(token.clone());
+            self.timeline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .token(token.clone());
         }
 
         fn flush_pending(inner: &mut Inner, seg_id: u64, pending: &mut String) {
@@ -1037,6 +1168,8 @@ impl Inner {
         self.state = IDLE.to_string();
         self.tag = Tag::prose();
         self.input_level = 0.0;
+        self.clear_silence();
+        self.publish_status();
         (self.log)(&format!("error: {message}"));
         let at = self.captured_samples;
         self.emit_event("error", at, error_data(message, source));
@@ -1486,12 +1619,7 @@ mod tests {
             self.logs().iter().any(|line| line.contains(needle))
         }
         fn timeline_payload(&self) -> Value {
-            self.daemon
-                .inner
-                .lock()
-                .unwrap()
-                .timeline
-                .payload()
+            self.daemon.plugin_timeline()
         }
         fn finish_open_segment_output(&self) {
             let mut inner = self.daemon.inner.lock().unwrap();
@@ -1525,6 +1653,8 @@ mod tests {
             stt_backend: "auto".to_string(),
             stt_perf_log: false,
             live_typing,
+            silence_threshold: 0.05,
+            silence_tick_ms: 250,
         };
         configure(&mut config);
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2669,5 +2799,78 @@ mod tests {
         h.stt.update("b");
         assert_eq!(h.rendered(), "a1\n\nb2");
         assert_eq!(*count.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn silence_start_tick_and_end_follow_audio_levels() {
+        let h = make();
+        h.start();
+        h.capture.emit(1280);
+        h.capture.emit(1280);
+        h.capture.emit(1280);
+        h.capture.emit(1280);
+        h.capture.emit_audio(0.5, 1280);
+        let events: Vec<Event> = h
+            .events()
+            .into_iter()
+            .filter(|event| event.name.starts_with("silence"))
+            .collect();
+        assert_eq!(
+            events.iter().map(|event| event.name.as_str()).collect::<Vec<_>>(),
+            vec!["silence_start", "silence_tick", "silence_end"]
+        );
+        assert_eq!(events[0].at_sample, 0);
+        assert_eq!(events[1].at_sample, 4000);
+        assert_eq!(events[1].data["silent_ms"], json!(250.0));
+        assert_eq!(events[2].at_sample, 5120);
+        assert_eq!(events[2].data["silent_ms"], json!(320.0));
+        assert_eq!(events[2].data["reason"], json!("speech"));
+    }
+
+    #[test]
+    fn stopping_session_closes_active_silence() {
+        let h = make();
+        h.start();
+        h.capture.emit(1280);
+        h.daemon.session_toggle();
+        let events: Vec<Event> = h
+            .events()
+            .into_iter()
+            .filter(|event| event.name == "silence_end")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].at_sample, 1280);
+        assert_eq!(events[0].data["silent_ms"], json!(80.0));
+        assert_eq!(events[0].data["reason"], json!("session_stop"));
+    }
+
+    #[test]
+    fn silence_action_emits_silence_event() {
+        let h = make();
+        h.daemon
+            .apply_actions(vec![Action::Silence { duration_ms: Some(420) }]);
+        let events: Vec<Event> = h
+            .events()
+            .into_iter()
+            .filter(|event| event.name == "silence")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data["duration_ms"], json!(420));
+    }
+
+    #[test]
+    fn plugin_status_and_timeline_are_available_without_daemon_lock() {
+        let h = make();
+        assert_eq!(h.daemon.plugin_status()["state"], json!("idle"));
+        h.start();
+        h.daemon.tag("thought");
+        assert_eq!(h.daemon.plugin_status()["state"], json!("recording"));
+        assert_eq!(h.daemon.plugin_status()["tag"], json!("thought"));
+        let timeline = h.daemon.plugin_timeline();
+        assert!(timeline["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["name"] == json!("tag")));
     }
 }

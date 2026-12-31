@@ -1,0 +1,114 @@
+# voice-bridge API contract
+
+This document is the normative description of the plugin, hook, event and action surface. Additions are versioned through `voice_bridge.api_version` (currently `1`).
+
+## Lua host module
+
+`require("voice_bridge")` exposes:
+
+| Name | Contract |
+|---|---|
+| `api_version` | Integer contract version (`1`). |
+| `features` | Table of capability flags: `status`, `timeline`, `send`, `role` are `true`. |
+| `role` | Read-only role name of the current VM: `"formatter"`, `"transformer"` or `"consumer"`; `nil` only for unsplit test loaders. Set before callbacks run. |
+| `config` | Read-only deep proxy of the configuration JSON view, including `plugin_config`. |
+| `json.encode` / `json.decode` | JSON conversion; `null` becomes `nil` in Lua. |
+| `log(message)` | Writes a daemon log line. |
+| `paths.state_dir` / `paths.plugin_dir` | Read-only configured paths. |
+| `sleep(seconds)` | Cancellable blocking sleep; non-negative finite seconds. |
+| `time()` | Unix epoch seconds as a float. |
+| `command_argv(string)` | Shell-style argv split with leading `~` expansion. |
+| `run(argv, opts)` | Blocking subprocess; returns `{ stdout, stderr, code, timed_out, error }`. Options: `stdin`, `timeout_ms`, `env`. |
+| `spawn(argv, opts)` | Async subprocess, consumer role only (other configured roles raise a Lua error); completion arrives at `on_job(job, result)` with the same result fields plus `job = { id, argv }`. |
+| `status()` | Read-only snapshot `{ state, tag, input_level }`; does not take the daemon lock and is safe from formatter/transformer callbacks. |
+| `timeline()` | Current `{ events, tokens }` payload, same shape as `event.timeline`. |
+| `send(role, message)` | Queue a JSON-serializable message to another role VM of the same plugin. Returns `true` when queued, `false` when the bounded inbox is full. Unknown role or non-serializable value raises a Lua error. |
+| `fail(message)` | Fatal plugin failure: stop capture/STT, go idle, emit an `error` event, keep serving commands. |
+
+## Roles and callbacks
+
+A plugin returns a Lua table. Roles are detected from callback functions; a plugin with several roles is loaded into one independent Lua VM per role. `validate(config)` runs at startup in every role VM and a raised error aborts startup.
+
+| Role | Callbacks |
+|---|---|
+| Formatter | `format(tag, raw, final_)` returns a string prefix or `nil` to fall through. Must be pure and extend previous output as `raw` grows. |
+| Transformer | `feed(token)` and `flush()` return `{ tokens = {...}, actions = {...} }`. `tokens` may rewrite, split, drop, hold, release or add tokens. |
+| Consumer | `on_ops(ops)`, `on_event(event)`, `on_command(name, args)`, `on_job(job, result)`, `on_message(from_role, message)`. All except `on_ops`' return is optional; any may return an action list. |
+
+`on_message` may be defined on any role. On a consumer it runs on the serial worker queue, serialized with the other consumer callbacks, and may return an action list. On formatter/transformer VMs it runs at the start of the next `format` / `feed` / `flush` call, in that VM, and its return value is ignored. An error disables only that role VM; queued messages are discarded.
+
+### Command declarations
+
+A consumer may return `commands = { "name", ... }`, a contiguous list of non-empty command names. A consumer that declares `commands` receives only those names in `on_command`; a consumer without a declaration keeps receiving every command. Malformed declarations fail plugin loading.
+
+### Plugin settings
+
+Per-plugin settings live in `config.plugin_config.<plugin>` (read from `[plugin_config.<plugin>]` in `config.toml`). `plugin_config` is always an object, empty by default; core passes it through read-only and does not interpret keys. Each loaded plugin validates its own namespace in `validate(config)` and raised errors abort startup; sections for unloaded plugins are ignored. Built-in settings:
+
+- `plugin_config.cues`: `tag_cues = { <name> = { freq = <positive number>, duration_ms = <positive number> } }`; other keys rejected. A legacy top-level `config.tag_cues` is still accepted when present in the plugin config JSON (direct embedders/tests only; it is not read from `config.toml`).
+- `plugin_config.pause`: `pause_ms` (positive integer, default `1500`), `action` (`paragraph` default, `marker`, `tag`, `stop`, `none`), `tag` (non-empty string, required for `action = "tag"`), `emit_marker` (boolean, default `false`); other keys rejected. The opt-in `pause` plugin triggers at most once per silence stretch once `silent_ms >= pause_ms` and new STT tokens exist since the session start or its previous action, using event `state`/`timeline` data.
+
+### Message bus
+
+Messages are copies (serialized to JSON on send) and are fire-and-forget. Delivery is FIFO per sending-role to target-role pair; ordering between roles is not globally synchronized. Each non-consumer inbox holds at most 64 messages and a full inbox makes `send` return `false`. The bus is per plugin and process-lifetime; messages queued when a plugin disables or the daemon shuts down are dropped.
+
+## Events
+
+Every event has `event` (name), `at_sample` (16 kHz samples), `at_ms` (`at_sample / 16`), `state`, `tag`, `data`, and `timeline` (`{ events, tokens }`).
+
+| Event | `data` |
+|---|---|
+| `session_start` / `session_stop` | `{ tag }` |
+| `session_toggle` | `{ action = "start" \| "stop" }` |
+| `segment_final` | `{ segment, tag, text, next_tag }` |
+| `tag` | `{ name }` |
+| `end_paragraph` | `{}` |
+| `command` | `{ name, args }` |
+| `error` | `{ message, source }` where `source` is `stt`, `capture`, `plugin` or `stt-final` |
+| `silence_start` | `{}` |
+| `silence_tick` | `{ silent_ms }` |
+| `silence_end` | `{ silent_ms, reason }` where `reason` is `speech` or `session_stop` |
+| `silence` | Optional `{ duration_ms }`; emitted by the plugin `silence` action |
+| `marker` | `{ marker }` (legacy/plugin-emitted) |
+
+Hooks may subscribe to any event above except internal-only events; the hook allowlist in `plugins/hooks.lua` is authoritative. `silence_tick` spawns a hook once per tick when subscribed. Line-paced events are not replayed to a plugin that was loaded or disabled later.
+
+## Actions
+
+Plugins return actions as a Lua list of tables; hooks return a JSON list.
+
+| Action | Fields | Effect |
+|---|---|---|
+| `append` | `text` | Types text through the open segment formatter while recording, or raw while idle. |
+| `remove` | `count` | Deletes trailing typed output of the open segment, never crossing barriers. |
+| `replace` | `count`, `text` | `remove` then `append`. |
+| `trigger` | `command`, `args` | Runs a core session command: `tag` (`args.name`), `end-paragraph`, or `session-toggle`. |
+| `command` | `name`, `args` | Forwards a custom command to consumers. |
+| `boundary` | `paragraph_end` (bool), optional `next_tag`, optional `after` action list | Closes the segment, emits its final text/separator, installs the next tag or idle state, then applies `after`. |
+| `silence` | optional `duration_ms` (non-negative integer) | Emits a `silence` event into the timeline/consumers/hooks; types nothing and does not delay output. |
+
+Lua callback action lists accept all operations above. Hook JSON currently validates `append`, `remove`, `replace`, `trigger`, `command` and `silence`.
+
+## Output ops
+
+Consumers receive `on_ops` batches containing:
+
+- `{ op = "append", segment = n|nil, text = "..." }`
+- `{ op = "replace", segment = n, count = n, text = "..." }`
+- `{ op = "command", name = "...", args = { ... } }`
+
+## Tokens
+
+Tokens exchanged with transformers have `text`, `segment`, `tag`, and optional `t0_sample` / `t1_sample` (16 kHz samples). Tags are opaque non-empty strings; core defaults to `prose`.
+
+## Hooks
+
+Hooks are configured under `[hooks]` as event name to command list. Each matching event runs each command as a one-shot subprocess with the event JSON on stdin and a timeout of `hook_timeout_ms`. Stdout must be a JSON list of actions; non-zero exit, invalid JSON, timeout or actions naming unsupported ops are logged and ignored. Concurrent hook completions may apply out of event order. Hook action `silence` emits a `silence` event with the optional `duration_ms`; it does not delay typing.
+
+## Silence
+
+While recording, core computes `frame_level` from each captured 16 kHz frame and compares it with `silence.threshold` (`0..1`, default `0.05`). Below threshold starts a silence stretch (`silence_start`), every `silence.tick_ms` (default `250`) emits `silence_tick` carrying cumulative `silent_ms`, and a frame at or above threshold emits `silence_end` at that frame's start sample with `reason = "speech"`. Stopping the session while silent emits `silence_end` at the captured sample with `reason = "session_stop"`. No silence events are emitted while idle, and silence stretches persist across tag changes and boundaries.
+
+## Compatibility
+
+Contract changes are additive within `api_version = 1`. New host functions, events and action ops must keep existing callbacks valid; a breaking change requires a new `api_version`.

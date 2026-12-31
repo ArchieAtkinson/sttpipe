@@ -12,16 +12,82 @@ local TONE_SPECS = {
   error = { 220, 220 },
 }
 
-local configured = config.tag_cues
-if type(configured) == "table" then
-  for name, spec in pairs(configured) do
-    if type(name) == "string" and type(spec) == "table" then
-      local freq = tonumber(spec.freq)
-      local duration = tonumber(spec.duration_ms)
-      if freq ~= nil and duration ~= nil then
-        TONE_SPECS[name] = { freq, duration }
+local function parse_tag_cues(raw, label)
+  if raw == nil then
+    return nil
+  end
+  if type(raw) ~= "table" then
+    error(label .. ".tag_cues must be a table", 0)
+  end
+  local parsed = {}
+  for name, spec in pairs(raw) do
+    if type(name) ~= "string" or name == "" then
+      error(label .. ".tag_cues keys must be non-empty strings", 0)
+    end
+    if type(spec) ~= "table" then
+      error(label .. ".tag_cues." .. name .. " must be a table", 0)
+    end
+    for key in pairs(spec) do
+      if key ~= "freq" and key ~= "duration_ms" then
+        error(
+          "unknown "
+            .. label
+            .. ".tag_cues."
+            .. name
+            .. " key: "
+            .. tostring(key),
+          0
+        )
       end
     end
+    local freq = spec.freq
+    local duration = spec.duration_ms
+    if type(freq) ~= "number" or freq <= 0 then
+      error(label .. ".tag_cues." .. name .. ".freq must be a positive number", 0)
+    end
+    if type(duration) ~= "number" or duration <= 0 then
+      error(
+        label
+          .. ".tag_cues."
+          .. name
+          .. ".duration_ms must be a positive number",
+        0
+      )
+    end
+    parsed[name] = { freq, duration }
+  end
+  return parsed
+end
+
+local function settings_from_config(cfg)
+  local cues = nil
+  local plugin_config = cfg and cfg.plugin_config
+  if plugin_config ~= nil then
+    local cue_config = plugin_config.cues
+    if cue_config ~= nil then
+      if type(cue_config) ~= "table" then
+        error("plugin_config.cues must be a table", 0)
+      end
+      for key in pairs(cue_config) do
+        if key ~= "tag_cues" then
+          error("unknown plugin_config.cues key: " .. tostring(key), 0)
+        end
+      end
+      cues = parse_tag_cues(cue_config.tag_cues, "plugin_config.cues")
+    end
+  end
+  local legacy = cfg and cfg.tag_cues
+  local legacy_cues = parse_tag_cues(legacy, "cues")
+  if cues == nil then
+    cues = legacy_cues
+  end
+  return cues
+end
+
+local configured_ok, configured = pcall(settings_from_config, config)
+if configured_ok and configured ~= nil then
+  for name, spec in pairs(configured) do
+    TONE_SPECS[name] = spec
   end
 end
 
@@ -171,7 +237,13 @@ local function on_command(name, _args)
   return false
 end
 
+local function validate(cfg)
+  settings_from_config(cfg)
+end
+
 return {
+  commands = { "marker" },
+  validate = validate,
   on_event = on_event,
   on_command = on_command,
 }
