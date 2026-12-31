@@ -286,7 +286,7 @@ impl WorkerCtx {
                 let value = callback
                     .call::<Value>(Value::Table(lua_ops))
                     .map_err(|e| e.to_string())?;
-                self.apply_returned_actions(value);
+                self.apply_returned_actions(value)?;
                 Ok(())
             }
             Message::Event(event) => {
@@ -298,7 +298,7 @@ impl WorkerCtx {
                 let value = callback
                     .call::<Value>(Value::Table(lua_event))
                     .map_err(|e| e.to_string())?;
-                self.apply_returned_actions(value);
+                self.apply_returned_actions(value)?;
                 Ok(())
             }
             Message::Command { name, args } => {
@@ -312,7 +312,7 @@ impl WorkerCtx {
                     .call::<Value>((name, lua_args))
                     .map_err(|e| e.to_string())?;
                 if matches!(value, Value::Table(_)) {
-                    self.apply_returned_actions(value);
+                    self.apply_returned_actions(value)?;
                 }
                 Ok(())
             }
@@ -327,17 +327,18 @@ impl WorkerCtx {
                 let value = callback
                     .call::<Value>((lua_job, lua_result))
                     .map_err(|e| e.to_string())?;
-                self.apply_returned_actions(value);
+                self.apply_returned_actions(value)?;
                 Ok(())
             }
         }
     }
 
-    fn apply_returned_actions(&self, value: Value) {
-        let actions = parse_actions(&self.lua, value, &self.log);
+    fn apply_returned_actions(&self, value: Value) -> Result<(), String> {
+        let actions = parse_actions(&self.lua, value)?;
         if !actions.is_empty() {
             self.actions.apply(actions);
         }
+        Ok(())
     }
 }
 
@@ -1330,5 +1331,44 @@ mod tests {
                 .all(|pid| !pid_alive(*pid))),
             "child processes survived close: {pids:?}"
         );
+    }
+
+    #[test]
+    fn invalid_consumer_action_disables_plugin() {
+        let dir = temp_dir("bad-action-consumer");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "badact",
+            r#"
+            return {
+              on_event = function(event)
+                return { { op = "bogus" } }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+        dispatcher.event(Event::lifecycle(
+            "tag",
+            0,
+            "recording",
+            Tag::prose(),
+            JsonMap::new(),
+            json!({}),
+        ));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert!(sink.actions().is_empty());
+        let logs = logs.lock().unwrap();
+        assert!(
+            logs.iter().any(|line| line
+                .starts_with("plugin badact disabled:")
+                && line.contains("invalid plugin action")),
+            "logs: {logs:?}"
+        );
+        drop(logs);
+        dispatcher.close();
     }
 }

@@ -77,28 +77,27 @@ pub fn parse_action_value(lua: &Lua, value: Value) -> Result<Action, String> {
     }
 }
 
-/// Parses a returned Lua action list, logging and ignoring invalid entries.
-pub fn parse_actions(lua: &Lua, value: Value, log: &LogFn) -> Vec<Action> {
+/// Parses a returned Lua action list. Any invalid entry is an error so the
+/// owning plugin is disabled instead of silently emitting partial actions.
+pub fn parse_actions(lua: &Lua, value: Value) -> Result<Vec<Action>, String> {
     let mut actions = Vec::new();
-    match value {
-        Value::Nil => {}
-        Value::Table(table) => {
-            for item in table.sequence_values::<Value>() {
-                match item {
-                    Ok(item) => match parse_action_value(lua, item) {
-                        Ok(action) => actions.push(action),
-                        Err(err) => log(&format!("invalid plugin action: {err}")),
-                    },
-                    Err(err) => log(&format!("invalid plugin action: {err}")),
-                }
-            }
+    let table = match value {
+        Value::Nil => return Ok(actions),
+        Value::Table(table) => table,
+        other => {
+            return Err(format!(
+                "invalid plugin action: action list must be a table, got {}",
+                other.type_name()
+            ))
         }
-        other => log(&format!(
-            "invalid plugin action: action list must be a table, got {}",
-            other.type_name()
-        )),
+    };
+    for item in table.sequence_values::<Value>() {
+        let item = item.map_err(|err| format!("invalid plugin action: {err}"))?;
+        let action = parse_action_value(lua, item)
+            .map_err(|err| format!("invalid plugin action: {err}"))?;
+        actions.push(action);
     }
-    actions
+    Ok(actions)
 }
 
 fn require_string(table: &Table, key: &str) -> Result<String, String> {
@@ -184,7 +183,7 @@ fn optional_i64(table: &Table, key: &str) -> Result<Option<i64>, String> {
     }
 }
 
-fn parse_result_value(lua: &Lua, value: Value, log: &LogFn) -> Result<TransformResult, String> {
+fn parse_result_value(lua: &Lua, value: Value) -> Result<TransformResult, String> {
     let table = match value {
         Value::Nil => return Ok(TransformResult::default()),
         Value::Table(table) => table,
@@ -222,7 +221,7 @@ fn parse_result_value(lua: &Lua, value: Value, log: &LogFn) -> Result<TransformR
     }
 
     let actions_value = table.get::<Value>("actions").map_err(|e| e.to_string())?;
-    let actions = parse_actions(lua, actions_value, log);
+    let actions = parse_actions(lua, actions_value)?;
 
     Ok(TransformResult { tokens, actions })
 }
@@ -289,6 +288,25 @@ impl LuaTransformer {
             actions: Vec::new(),
         }
     }
+
+    /// Best-effort recovery on a failed feed: ask the plugin to flush whatever
+    /// it was holding, then pass the current token through and disable it.
+    fn fail_feed(&mut self, token: Token, err: &str) -> TransformResult {
+        let mut recovered = if self.disabled {
+            TransformResult::default()
+        } else if let Some(function) = self.flush_fn.clone() {
+            self.budget.reset();
+            match function.call::<Value>(()) {
+                Ok(value) => parse_result_value(&self.lua, value).unwrap_or_default(),
+                Err(_) => TransformResult::default(),
+            }
+        } else {
+            TransformResult::default()
+        };
+        self.disable(err);
+        recovered.tokens.push(token);
+        recovered
+    }
 }
 
 impl Transformer for LuaTransformer {
@@ -305,25 +323,16 @@ impl Transformer for LuaTransformer {
         };
         let lua_token = match token_to_lua(&self.lua, &token) {
             Ok(value) => value,
-            Err(err) => {
-                self.disable(&err.to_string());
-                return Ok(Self::passthrough(token));
-            }
+            Err(err) => return Ok(self.fail_feed(token, &err.to_string())),
         };
         self.budget.reset();
         let value = match function.call::<Value>(lua_token) {
             Ok(value) => value,
-            Err(err) => {
-                self.disable(&err.to_string());
-                return Ok(Self::passthrough(token));
-            }
+            Err(err) => return Ok(self.fail_feed(token, &err.to_string())),
         };
-        match parse_result_value(&self.lua, value, &self.log) {
+        match parse_result_value(&self.lua, value) {
             Ok(result) => Ok(result),
-            Err(err) => {
-                self.disable(&err);
-                Ok(Self::passthrough(token))
-            }
+            Err(err) => Ok(self.fail_feed(token, &err)),
         }
     }
 
@@ -342,7 +351,7 @@ impl Transformer for LuaTransformer {
                 return Ok(TransformResult::default());
             }
         };
-        match parse_result_value(&self.lua, value, &self.log) {
+        match parse_result_value(&self.lua, value) {
             Ok(result) => Ok(result),
             Err(err) => {
                 self.disable(&err);
@@ -486,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_action_tables_logged_and_ignored() {
+    fn invalid_action_disables_plugin_and_passes_current_token() {
         let dir = temp_dir("actions");
         let (log, logs) = capture_logs();
         let plugin = plugin_from_source(
@@ -520,39 +529,17 @@ mod tests {
         let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
         let result = transformer.feed(tok("a")).unwrap();
         assert_eq!(result.tokens.len(), 1);
-        let empty_args = JsonMap::new();
-        assert_eq!(
-            result.actions,
-            vec![
-                Action::Append { text: "x".to_string() },
-                Action::Remove { count: 2 },
-                Action::Replace {
-                    count: 1,
-                    text: "y".to_string(),
-                },
-                Action::Trigger {
-                    command: "marker".to_string(),
-                    args: empty_args.clone(),
-                },
-                Action::Command {
-                    name: "jumplist".to_string(),
-                    args: empty_args,
-                },
-            ]
-        );
+        assert_eq!(result.tokens[0].text, "a");
+        assert!(result.actions.is_empty());
+        assert!(transformer.is_disabled());
         let logs = logs.lock().unwrap();
-        assert_eq!(
-            logs.iter()
-                .filter(|line| line.starts_with("invalid plugin action: "))
-                .count(),
-            7,
-            "logs: {logs:?}"
-        );
-        assert!(!transformer.is_disabled());
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("text plugin actions disabled: invalid plugin action:")));
     }
 
     #[test]
-    fn non_table_actions_field_logged_and_ignored() {
+    fn non_table_actions_field_disables_plugin() {
         let dir = temp_dir("bad-actions-field");
         let (log, logs) = capture_logs();
         let plugin = plugin_from_source(
@@ -572,13 +559,49 @@ mod tests {
         assert_eq!(result.tokens.len(), 1);
         assert_eq!(result.tokens[0].text, "a");
         assert!(result.actions.is_empty());
-        assert!(!transformer.is_disabled());
+        assert!(transformer.is_disabled());
         let logs = logs.lock().unwrap();
         assert!(
             logs.iter()
-                .any(|line| line.starts_with("invalid plugin action: ") && line.contains("table")),
+                .any(|line| line.contains("invalid plugin action:") && line.contains("table")),
             "logs: {logs:?}"
         );
+    }
+
+    #[test]
+    fn feed_error_releases_held_tokens_before_disabling() {
+        let dir = temp_dir("held-on-error");
+        let (log, _) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "held",
+            r#"
+            local held = nil
+            return {
+              feed = function(token)
+                if held == nil then
+                  held = token
+                  return {}
+                end
+                error("boom")
+              end,
+              flush = function()
+                if held == nil then return {} end
+                local out = held
+                held = nil
+                return { tokens = { out } }
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let first = transformer.feed(tok("held")).unwrap();
+        assert!(first.tokens.is_empty());
+        let failed = transformer.feed(tok("boom")).unwrap();
+        assert!(transformer.is_disabled());
+        let texts: Vec<&str> = failed.tokens.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, vec!["held", "boom"]);
     }
 
     #[test]

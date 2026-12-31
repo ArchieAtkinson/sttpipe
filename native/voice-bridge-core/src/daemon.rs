@@ -288,16 +288,7 @@ impl Daemon {
         if inner.closed {
             return inner.reply(false, Some("daemon is closed"), Map::new());
         }
-        let at = inner.captured_samples;
-        let data = value_map(vec![
-            ("name", json!(name)),
-            ("args", Value::Object(args.clone())),
-        ]);
-        inner.emit_event("command", at, data);
-        inner.sink.output(OutputOp::Command {
-            name: name.to_string(),
-            args: Value::Object(args),
-        });
+        inner.dispatch_command(name, args);
         inner.reply(true, None, Map::new())
     }
 
@@ -363,6 +354,19 @@ impl Inner {
                 "right_ms": self.config.stt_right_ms,
             }),
         }
+    }
+
+    fn dispatch_command(&mut self, name: &str, args: Map<String, Value>) {
+        let at = self.captured_samples;
+        let data = value_map(vec![
+            ("name", json!(name)),
+            ("args", Value::Object(args.clone())),
+        ]);
+        self.emit_event("command", at, data);
+        self.sink.output(OutputOp::Command {
+            name: name.to_string(),
+            args: Value::Object(args),
+        });
     }
 
     fn emit_append(&mut self, segment: Option<u64>, text: &str) {
@@ -439,10 +443,7 @@ impl Inner {
                 self.apply_trigger(&command, &args)?;
             }
             Action::Command { name, args } => {
-                self.sink.output(OutputOp::Command {
-                    name,
-                    args: Value::Object(args),
-                });
+                self.dispatch_command(&name, args);
             }
             Action::Boundary {
                 paragraph_end,
@@ -875,9 +876,6 @@ impl Inner {
             }
         }
         self.emit_append(Some(seg_id), &output);
-        if !boundary.after.is_empty() {
-            self.apply_actions_inner(boundary.after.clone())?;
-        }
         self.segment = None;
         if boundary.next_tag.is_none() {
             self.state = IDLE.to_string();
@@ -894,6 +892,9 @@ impl Inner {
             (self.log)(&format!(
                 "segment {seg_id} committed; session stopped"
             ));
+            if !boundary.after.is_empty() {
+                self.apply_actions_inner(boundary.after.clone())?;
+            }
             return Ok(());
         }
         let next_tag = boundary.next_tag.clone().unwrap();
@@ -918,6 +919,9 @@ impl Inner {
             seg_tag.as_str(),
             self.tag.as_str()
         ));
+        if !boundary.after.is_empty() {
+            self.apply_actions_inner(boundary.after.clone())?;
+        }
         self.pump();
         Ok(())
     }
@@ -1955,6 +1959,24 @@ mod tests {
     }
 
     #[test]
+    fn boundary_after_append_applies_to_next_segment() {
+        let h = make();
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("Hello");
+        h.daemon.apply_actions(vec![Action::Boundary {
+            paragraph_end: false,
+            next_tag: Some("prose".to_string()),
+            after: vec![Action::Append {
+                text: "[after]".to_string(),
+            }],
+        }]);
+        h.stt.final_text("Hello.");
+        assert_eq!(h.rendered(), "Hello. [after]");
+        assert!(!h.log_contains("append action ignored"));
+    }
+
+    #[test]
     fn boundary_then_tag_queues_both_boundaries() {
         let h = make();
         h.start();
@@ -2356,6 +2378,10 @@ mod tests {
                 args: json!({})
             })
         );
+        assert!(h
+            .events()
+            .iter()
+            .any(|event| event.name == "command" && event.data["name"] == json!("jumplist")));
     }
 
     #[test]

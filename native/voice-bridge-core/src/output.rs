@@ -31,6 +31,8 @@ pub struct SegmentOutput {
     raw: String,
     emitted: String,
     closed: bool,
+    degraded: bool,
+    degraded_pending: String,
 }
 
 impl SegmentOutput {
@@ -41,6 +43,8 @@ impl SegmentOutput {
             raw: String::new(),
             emitted: String::new(),
             closed: false,
+            degraded: false,
+            degraded_pending: String::new(),
         }
     }
 
@@ -85,34 +89,82 @@ impl SegmentOutput {
         (delete_count, appended)
     }
 
+    fn append_degraded(&mut self, raw_delta: &str) -> String {
+        self.degraded_pending.push_str(raw_delta);
+        let trimmed_len = self.degraded_pending.trim_end().len();
+        if trimmed_len == 0 {
+            return String::new();
+        }
+        let emit = self.degraded_pending[..trimmed_len].to_string();
+        self.degraded_pending = self.degraded_pending[trimmed_len..].to_string();
+        self.emitted.push_str(&emit);
+        emit
+    }
+
     pub fn feed(&mut self, raw_delta: &str) -> String {
         if self.closed {
             panic!("incremental formatter already finished");
         }
         self.raw.push_str(raw_delta);
+        if self.degraded {
+            return self.append_degraded(raw_delta);
+        }
         let formatted = self.format_raw(false);
-        let (delete, appended) = self.apply_formatted(formatted);
-        debug_assert_eq!(delete, 0, "formatter is not prefix-stable");
+        let old_len = self.emitted.chars().count();
+        let common = common_prefix_chars(&self.emitted, &formatted);
+        if common < old_len {
+            // The formatter stopped extending what is already typed. Never
+            // delete earlier output; continue with plain raw deltas instead.
+            self.degraded = true;
+            return self.append_degraded(raw_delta);
+        }
+        let appended = skip_chars(&formatted, common);
+        self.emitted = formatted;
         appended
     }
 
     pub fn finish(&mut self) -> String {
         self.closed = true;
+        if self.degraded {
+            self.degraded_pending.clear();
+            return String::new();
+        }
         let formatted = self.format_raw(true);
-        let (delete, appended) = self.apply_formatted(formatted);
-        debug_assert_eq!(delete, 0, "formatter is not prefix-stable");
+        let old_len = self.emitted.chars().count();
+        let common = common_prefix_chars(&self.emitted, &formatted);
+        if common < old_len {
+            self.degraded = true;
+            self.degraded_pending.clear();
+            return String::new();
+        }
+        let appended = skip_chars(&formatted, common);
+        self.emitted = formatted;
         appended
     }
 
     pub fn discard_pending_whitespace(&mut self) {
         self.raw = self.raw.trim_end().to_string();
+        if self.degraded {
+            self.degraded_pending.clear();
+            return;
+        }
         let formatted = self.format_raw(false);
-        self.apply_formatted(formatted);
+        let old_len = self.emitted.chars().count();
+        if common_prefix_chars(&self.emitted, &formatted) < old_len {
+            self.degraded = true;
+            return;
+        }
+        self.emitted = formatted;
     }
 
     pub fn remove(&mut self, count: usize) -> Result<(usize, String), OutputError> {
         if self.closed {
             return Err(OutputError("cannot modify closed output".to_string()));
+        }
+        if self.degraded {
+            return Err(OutputError(
+                "cannot modify output after formatter fell back".to_string(),
+            ));
         }
         let emitted_len = self.emitted.chars().count();
         if count > emitted_len {
@@ -332,6 +384,30 @@ mod tests {
         assert_eq!(out.emitted(), "Hello!");
         assert_eq!(out.raw(), "Hello!");
         assert_eq!(out.finish(), "");
+    }
+
+    struct ChangingFormatter;
+    impl Formatter for ChangingFormatter {
+        fn format(&self, _tag: &str, raw: &str, _final_: bool) -> Option<String> {
+            let body = raw.trim();
+            if body.is_empty() {
+                return Some(String::new());
+            }
+            if body.len() < 3 {
+                Some(format!("[{body}"))
+            } else {
+                Some(format!("<{body}"))
+            }
+        }
+    }
+
+    #[test]
+    fn formatter_change_degrades_without_deleting_typed_text() {
+        let mut out = SegmentOutput::new(Tag::prose(), Arc::new(ChangingFormatter));
+        let chunks = [out.feed("he"), out.feed("llo"), out.finish()];
+        assert_eq!(chunks.concat(), "[hello");
+        assert_eq!(out.emitted(), "[hello");
+        assert!(out.remove(1).is_err());
     }
 
     #[test]

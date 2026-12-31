@@ -251,6 +251,19 @@ pub fn load_plugins(config: &JsonValue, log: LogFn) -> Result<Vec<LoadedPlugin>,
                     }
                 }
             };
+            if index > 0 {
+                if let Err(err) = validate_table(&evaluated.host, &evaluated.table) {
+                    match err {
+                        LoadError::Plugin(err) => {
+                            log(&format!("plugin {name} failed: {err}"));
+                            continue;
+                        }
+                        LoadError::Validate(err) => {
+                            return Err(format!("plugin {name} validate failed: {err}"));
+                        }
+                    }
+                }
+            }
             loaded.push(LoadedPlugin {
                 name: name.clone(),
                 table: evaluated.table,
@@ -385,6 +398,36 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err, "plugin bad validate failed: bad config");
+    }
+
+    #[test]
+    fn multi_role_plugin_runs_validate_in_every_role_vm() {
+        let dir = temp_dir("multi-validate");
+        let (log, _) = capture_logs();
+        write_plugin(
+            &dir,
+            "multi",
+            r#"
+            local ready = false
+            return {
+              validate = function(config) ready = true end,
+              format = function(tag, raw, final_) return raw end,
+              is_ready = function() return ready end,
+              on_command = function(name, args) return true end,
+            }
+            "#,
+        );
+        let loaded = load_plugins(&config_for(&dir, &["multi"]), log).unwrap();
+        assert_eq!(loaded.len(), 2);
+        for plugin in loaded {
+            let is_ready = plugin
+                .table
+                .get::<mlua::Function>("is_ready")
+                .unwrap()
+                .call::<bool>(())
+                .unwrap();
+            assert!(is_ready, "role {:?} did not run validate", plugin.roles);
+        }
     }
 
     #[test]
