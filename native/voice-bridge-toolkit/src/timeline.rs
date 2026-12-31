@@ -85,14 +85,14 @@ mod tests {
         timeline.token(Token {
             text: "hi ".to_string(),
             segment: 2,
-            tag: Tag::new("thought"),
+            tag: Some(Tag::new("thought")),
             t0_sample: Some(8000),
             t1_sample: Some(16000),
         });
         timeline.token(Token {
             text: "there".to_string(),
             segment: 2,
-            tag: Tag::new("thought"),
+            tag: Some(Tag::new("thought")),
             t0_sample: None,
             t1_sample: None,
         });

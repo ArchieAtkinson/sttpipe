@@ -124,7 +124,7 @@ mod tests {
         Token {
             text: text.to_string(),
             segment: 0,
-            tag: Tag::prose(),
+            tag: Some(Tag::prose()),
             t0_sample: Some(0),
             t1_sample: Some(100),
         }

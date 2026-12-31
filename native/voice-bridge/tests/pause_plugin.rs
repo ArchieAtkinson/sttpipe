@@ -195,8 +195,9 @@ fn pause_marker_action_emits_silence_marker_first() {
     assert_eq!(
         harness.sink.actions(),
         vec![
-            Action::Silence {
-                duration_ms: Some(500)
+            Action::Event {
+                name: "silence".to_string(),
+                data: [("duration_ms".to_string(), json!(500))].into_iter().collect(),
             },
             Action::Command {
                 name: "marker".to_string(),
@@ -251,8 +252,9 @@ fn pause_supports_tag_stop_and_none_actions() {
     none.send(silence_tick(100, 1));
     assert_eq!(
         none.sink.actions(),
-        vec![Action::Silence {
-            duration_ms: Some(100)
+        vec![Action::Event {
+            name: "silence".to_string(),
+            data: [("duration_ms".to_string(), json!(100))].into_iter().collect(),
         }]
     );
 }

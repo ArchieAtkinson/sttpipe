@@ -66,12 +66,26 @@ pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
                 after,
             })
         }
+        "event" => {
+            let name = require_string(table, "name")?;
+            let data = match table.get::<Value>("data").map_err(|e| e.to_string())? {
+                Value::Nil => JsonMap::new(),
+                Value::Table(value) => lua
+                    .from_value::<JsonMap<String, JsonValue>>(Value::Table(value))
+                    .map_err(|e| format!("action field 'data' must be an object: {e}"))?,
+                _ => return Err("action field 'data' must be an object".to_string()),
+            };
+            Ok(Action::Event { name, data })
+        }
         "silence" => {
-            let duration_ms = match table.get::<Value>("duration_ms").map_err(|e| e.to_string())? {
-                Value::Nil => None,
-                Value::Integer(value) if value >= 0 => Some(value as u64),
+            let mut data = JsonMap::new();
+            match table.get::<Value>("duration_ms").map_err(|e| e.to_string())? {
+                Value::Nil => {}
+                Value::Integer(value) if value >= 0 => {
+                    data.insert("duration_ms".to_string(), JsonValue::from(value));
+                }
                 Value::Number(value) if value >= 0.0 && value.fract() == 0.0 => {
-                    Some(value as u64)
+                    data.insert("duration_ms".to_string(), JsonValue::from(value as i64));
                 }
                 _ => {
                     return Err(
@@ -79,7 +93,10 @@ pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
                     )
                 }
             };
-            Ok(Action::Silence { duration_ms })
+            Ok(Action::Event {
+                name: "silence".to_string(),
+                data,
+            })
         }
         other => Err(format!("unknown action op: {other}")),
     }
@@ -151,7 +168,10 @@ fn token_to_lua(lua: &Lua, token: &Token) -> mlua::Result<Value> {
     let table = lua.create_table()?;
     table.set("text", token.text.as_str())?;
     table.set("segment", token.segment)?;
-    table.set("tag", token.tag.as_str())?;
+    match &token.tag {
+        Some(tag) => table.set("tag", tag.as_str())?,
+        None => table.set("tag", Value::Nil)?,
+    }
     table.set("t0_sample", token.t0_sample)?;
     table.set("t1_sample", token.t1_sample)?;
     Ok(Value::Table(table))
@@ -164,11 +184,17 @@ fn token_from_table(table: &Table) -> Result<Token, String> {
         Value::Number(value) if value >= 0.0 && value.fract() == 0.0 => value as u64,
         _ => return Err("token field 'segment' must be a non-negative integer".to_string()),
     };
-    let tag_name = token_string(table, "tag")?;
-    if tag_name.is_empty() {
-        return Err("token field 'tag' must not be empty".to_string());
-    }
-    let tag = Tag::new(tag_name);
+    let tag = match table.get::<Value>("tag").map_err(|e| e.to_string())? {
+        Value::Nil => None,
+        Value::String(value) => {
+            let name = value.to_str().map_err(|e| e.to_string())?.to_string();
+            if name.is_empty() {
+                return Err("token field 'tag' must not be empty".to_string());
+            }
+            Some(Tag::new(name))
+        }
+        _ => return Err("token field 'tag' must be a string or nil".to_string()),
+    };
     let t0_sample = optional_i64(table, "t0_sample")?;
     let t1_sample = optional_i64(table, "t1_sample")?;
     Ok(Token {
@@ -461,7 +487,7 @@ mod tests {
         Token {
             text: text.to_string(),
             segment: 0,
-            tag: Tag::prose(),
+            tag: Some(Tag::prose()),
             t0_sample: Some(10),
             t1_sample: Some(20),
         }
@@ -499,7 +525,7 @@ mod tests {
         assert_eq!(result.tokens.len(), 1);
         assert_eq!(result.tokens[0].text, "HI");
         assert_eq!(result.tokens[0].segment, 0);
-        assert_eq!(result.tokens[0].tag, Tag::prose());
+        assert_eq!(result.tokens[0].tag, Some(Tag::prose()));
         assert_eq!(result.tokens[0].t0_sample, Some(10));
         assert_eq!(result.tokens[0].t1_sample, Some(20));
     }
@@ -818,4 +844,46 @@ mod tests {
         let result = transformer.feed(tok("hi")).unwrap();
         assert_eq!(result.tokens[0].text, "hiconsumer:!");
     }
+
+    #[test]
+    fn transformer_parses_generic_event_action() {
+        let dir = temp_dir("event-action");
+        let (log, _) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "eventer",
+            r#"
+            return {
+              feed = function(token)
+                return {
+                  tokens = { token },
+                  actions = {
+                    { op = "event", name = "custom", data = { n = 3 } },
+                    { op = "event", name = "bare" },
+                  },
+                }
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let result = transformer.feed(tok("a")).unwrap();
+        assert_eq!(result.actions.len(), 2);
+        assert_eq!(
+            result.actions[0],
+            Action::Event {
+                name: "custom".to_string(),
+                data: serde_json::json!({"n": 3}).as_object().unwrap().clone(),
+            }
+        );
+        assert_eq!(
+            result.actions[1],
+            Action::Event {
+                name: "bare".to_string(),
+                data: JsonMap::new(),
+            }
+        );
+    }
+
 }

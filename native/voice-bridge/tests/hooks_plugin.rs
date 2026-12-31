@@ -220,9 +220,13 @@ fn hooks_parse_silence_action() {
     assert_eq!(
         harness.sink.actions(),
         vec![
-            Action::Silence { duration_ms: None },
-            Action::Silence {
-                duration_ms: Some(120)
+            Action::Event {
+                name: "silence".to_string(),
+                data: serde_json::Map::new(),
+            },
+            Action::Event {
+                name: "silence".to_string(),
+                data: [("duration_ms".to_string(), json!(120))].into_iter().collect(),
             },
         ]
     );

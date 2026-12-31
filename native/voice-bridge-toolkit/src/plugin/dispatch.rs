@@ -429,7 +429,10 @@ fn event_to_lua(lua: &Lua, event: &Event) -> mlua::Result<Table> {
     table.set("at_sample", event.at_sample)?;
     table.set("at_ms", event.at_sample as f64 / 16.0)?;
     table.set("state", event.state.as_str())?;
-    table.set("tag", event.tag.as_str())?;
+    match &event.tag {
+        Some(tag) => table.set("tag", tag.as_str())?,
+        None => table.set("tag", Value::Nil)?,
+    }
     table.set(
         "data",
         json_to_lua(lua, &JsonValue::Object(event.data.clone()))?,

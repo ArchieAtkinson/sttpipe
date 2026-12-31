@@ -7,19 +7,19 @@ pub use voice_bridge_core::tokens::SttToken;
 pub struct Token {
     pub text: String,
     pub segment: u64,
-    pub tag: Tag,
+    pub tag: Option<Tag>,
     pub t0_sample: Option<i64>,
     pub t1_sample: Option<i64>,
 }
 
 pub struct TokenBuilder {
     segment: u64,
-    tag: Tag,
+    tag: Option<Tag>,
     inner: CoreTokenBuilder,
 }
 
 impl TokenBuilder {
-    pub fn new(segment: u64, tag: Tag, start_sample: i64) -> Self {
+    pub fn new(segment: u64, tag: Option<Tag>, start_sample: i64) -> Self {
         Self {
             segment,
             tag,
@@ -61,14 +61,14 @@ mod tests {
 
     #[test]
     fn token_builder_attaches_segment_and_tag() {
-        let mut builder = TokenBuilder::new(2, Tag::new("thought"), 16000);
+        let mut builder = TokenBuilder::new(2, Some(Tag::new("thought")), 16000);
         let tokens = builder.feed(
             "Hello world",
             &[stt("Hello", Some(0), Some(400)), stt("world", Some(400), Some(800))],
             30000,
         );
         assert_eq!(tokens.len(), 2);
-        assert!(tokens.iter().all(|t| t.segment == 2 && t.tag == Tag::new("thought")));
+        assert!(tokens.iter().all(|t| t.segment == 2 && t.tag == Some(Tag::new("thought"))));
         assert_eq!(tokens[0].t0_sample, Some(16000));
         assert_eq!(tokens[0].t1_sample, Some(22400));
     }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use voice_bridge_core::capture::{AudioFrame, Capture, PwRecordCapture};
 use voice_bridge_core::stt::SttProcess;
 use voice_bridge_toolkit::config::{load_config, resolve_worker_bin, Config, Env};
-use voice_bridge_toolkit::daemon::Daemon;
+use voice_bridge_toolkit::dictation::Daemon;
 use voice_bridge_toolkit::formatting::{Formatter, FormatterChain};
 use voice_bridge_toolkit::pipeline::TextPipeline;
 use voice_bridge_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
@@ -618,7 +618,7 @@ fn dispatch_request(daemon: &Daemon, request: Value) -> Value {
             daemon.tag(&name)
         }
         "session-toggle" => daemon.session_toggle(),
-        "end-paragraph" => daemon.end_paragraph(),
+        "end-paragraph" => daemon.command("end-paragraph", Map::new()),
         "status" => daemon.status(),
         "command" => {
             let name = match object.get("name") {
@@ -853,7 +853,7 @@ mod tests {
         let token = voice_bridge_toolkit::tokens::Token {
             text: "a".to_string(),
             segment: 0,
-            tag: voice_bridge_toolkit::formatting::Tag::prose(),
+            tag: Some(voice_bridge_toolkit::formatting::Tag::prose()),
             t0_sample: None,
             t1_sample: None,
         };
@@ -928,7 +928,7 @@ mod tests {
         let token = |text: &str| voice_bridge_toolkit::tokens::Token {
             text: text.to_string(),
             segment: 0,
-            tag: voice_bridge_toolkit::formatting::Tag::prose(),
+            tag: Some(voice_bridge_toolkit::formatting::Tag::prose()),
             t0_sample: None,
             t1_sample: None,
         };

@@ -56,33 +56,6 @@ pub trait EngineSink: Send + Sync {
     fn event(&self, event: EngineEvent);
 }
 
-struct NoopEngineSink;
-
-impl EngineSink for NoopEngineSink {
-    fn event(&self, _event: EngineEvent) {}
-}
-
-/// Raw callbacks used by the toolkit compatibility adapter while dictation
-/// still manages its own stream boundaries. New code should use the narrow
-/// session event stream instead.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RawSttEvent {
-    Update {
-        stream: u64,
-        committed: String,
-        tentative: String,
-        tokens: Vec<SttToken>,
-    },
-    Final {
-        stream: u64,
-        text: String,
-        tokens: Vec<SttToken>,
-    },
-    Error {
-        message: String,
-    },
-}
-
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub stream: Value,
@@ -95,15 +68,7 @@ pub struct EngineError {
     pub source: ErrorSource,
 }
 
-#[derive(Default)]
-struct Hooks {
-    frame: Option<Arc<dyn Fn(AudioFrame) + Send + Sync>>,
-    capture_error: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    raw_stt: Option<Arc<dyn Fn(RawSttEvent) + Send + Sync>>,
-}
-
 struct Inner {
-    bridge: bool,
     closed: bool,
     state: SessionState,
     sample: i64,
@@ -130,7 +95,7 @@ pub struct CoreEngine {
     capture: Mutex<Box<dyn Capture>>,
     config: EngineConfig,
     sink: Arc<dyn EngineSink>,
-    hooks: Mutex<Hooks>,
+    start_lock: Mutex<()>,
     log: LogFn,
     self_ref: Mutex<Weak<CoreEngine>>,
 }
@@ -148,42 +113,8 @@ impl CoreEngine {
         sink: Arc<dyn EngineSink>,
         log: LogFn,
     ) -> Arc<Self> {
-        Self::build(false, config, capture, stt, factory, sink, log)
-    }
-
-    /// Temporary toolkit adapter constructor. The adapter drives STT streams
-    /// itself while the engine owns capture, worker preload/restart, the sample
-    /// clock and level/error observation.
-    pub fn new_adapter(
-        config: EngineConfig,
-        capture: Box<dyn Capture>,
-        stt: Box<dyn SttBackend>,
-        factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send>,
-        log: LogFn,
-    ) -> Arc<Self> {
-        Self::build(
-            true,
-            config,
-            capture,
-            stt,
-            factory,
-            Arc::new(NoopEngineSink),
-            log,
-        )
-    }
-
-    fn build(
-        bridge: bool,
-        config: EngineConfig,
-        capture: Box<dyn Capture>,
-        stt: Box<dyn SttBackend>,
-        factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send>,
-        sink: Arc<dyn EngineSink>,
-        log: LogFn,
-    ) -> Arc<Self> {
         let engine = Arc::new(Self {
             inner: Mutex::new(Inner {
-                bridge,
                 closed: false,
                 state: SessionState::Idle,
                 sample: 0,
@@ -205,24 +136,12 @@ impl CoreEngine {
             capture: Mutex::new(capture),
             config,
             sink,
-            hooks: Mutex::new(Hooks::default()),
+            start_lock: Mutex::new(()),
             log,
             self_ref: Mutex::new(Weak::new()),
         });
         *lock(&engine.self_ref) = Arc::downgrade(&engine);
         engine
-    }
-
-    pub fn set_frame_hook(&self, hook: Arc<dyn Fn(AudioFrame) + Send + Sync>) {
-        lock(&self.hooks).frame = Some(hook);
-    }
-
-    pub fn set_capture_error_hook(&self, hook: Arc<dyn Fn(String) + Send + Sync>) {
-        lock(&self.hooks).capture_error = Some(hook);
-    }
-
-    pub fn set_raw_stt_hook(&self, hook: Arc<dyn Fn(RawSttEvent) + Send + Sync>) {
-        lock(&self.hooks).raw_stt = Some(hook);
     }
 
     pub fn session_state(&self) -> SessionState {
@@ -299,18 +218,18 @@ impl CoreEngine {
     }
 
     pub fn start_session(&self) -> Result<(), EngineError> {
-        let (closed, recording) = {
+        let _start = lock(&self.start_lock);
+        {
             let inner = lock(&self.inner);
-            (inner.closed, inner.state == SessionState::Recording)
-        };
-        if closed {
-            return Err(EngineError {
-                message: CLOSED_ERROR.to_string(),
-                source: ErrorSource::Stt,
-            });
-        }
-        if recording {
-            return Ok(());
+            if inner.closed {
+                return Err(EngineError {
+                    message: CLOSED_ERROR.to_string(),
+                    source: ErrorSource::Stt,
+                });
+            }
+            if inner.state == SessionState::Recording {
+                return Ok(());
+            }
         }
         if let Err(message) = self.ensure_stt() {
             let events = self.start_failure_events(&message, ErrorSource::Stt);
@@ -320,17 +239,28 @@ impl CoreEngine {
                 source: ErrorSource::Stt,
             });
         }
-        let bridge = lock(&self.inner).bridge;
-        let stream = self.allocate_stream_id();
-        if !bridge {
+        let stream = {
+            let mut inner = lock(&self.inner);
+            if inner.closed {
+                return Err(EngineError {
+                    message: CLOSED_ERROR.to_string(),
+                    source: ErrorSource::Stt,
+                });
+            }
+            if inner.state == SessionState::Recording {
+                return Ok(());
+            }
+            let stream = inner.next_stream_id;
+            inner.next_stream_id = inner.next_stream_id.saturating_add(1);
+            inner.stream_id = stream;
+            stream
+        };
+        {
             let stt = lock(&self.stt);
             stt.backend.begin(stream, self.config.stream.clone());
         }
         if let Err(message) = self.begin_capture() {
-            let stream = lock(&self.inner).stream_id;
-            if !bridge {
-                lock(&self.stt).backend.cancel(stream);
-            }
+            lock(&self.stt).backend.cancel(stream);
             let events = self.start_failure_events(&message, ErrorSource::Capture);
             self.emit_events(events);
             return Err(EngineError {
@@ -343,30 +273,6 @@ impl CoreEngine {
             reason: None,
         }]);
         Ok(())
-    }
-
-    fn allocate_stream_id(&self) -> u64 {
-        let mut inner = lock(&self.inner);
-        let stream = inner.next_stream_id;
-        inner.next_stream_id = inner.next_stream_id.saturating_add(1);
-        inner.stream_id = stream;
-        stream
-    }
-
-    /// Compatibility entry point for the toolkit adapter. Starts capture and
-    /// resets the sample clock without taking over STT stream boundaries.
-    pub fn start_capture(&self) -> Result<(), String> {
-        {
-            let inner = lock(&self.inner);
-            if inner.closed {
-                return Err(CLOSED_ERROR.to_string());
-            }
-            if inner.capturing {
-                return Ok(());
-            }
-        }
-        self.allocate_stream_id();
-        self.begin_capture()
     }
 
     fn begin_capture(&self) -> Result<(), String> {
@@ -412,36 +318,21 @@ impl CoreEngine {
     }
 
     pub fn stop_session(&self) {
-        let (bridge, active, stream, feed, at) = {
+        let (active, stream, feed, at) = {
             let mut inner = lock(&self.inner);
             if inner.state != SessionState::Recording || inner.ending {
                 return;
             }
-            if inner.bridge {
-                inner.capturing = false;
-                inner.ending = false;
-                inner.state = SessionState::Idle;
-                (true, false, 0, Vec::new(), inner.sample)
-            } else {
-                inner.capturing = false;
-                inner.ending = true;
-                let stream = inner.stream_id;
-                let feed = std::mem::take(&mut inner.feed_buffer);
-                if !feed.is_empty() {
-                    inner.fed_samples = inner.sample;
-                }
-                let at = inner.sample;
-                (false, true, stream, feed, at)
+            inner.capturing = false;
+            inner.ending = true;
+            let stream = inner.stream_id;
+            let feed = std::mem::take(&mut inner.feed_buffer);
+            if !feed.is_empty() {
+                inner.fed_samples = inner.sample;
             }
+            let at = inner.sample;
+            (true, stream, feed, at)
         };
-        if bridge {
-            lock(&self.capture).stop();
-            self.emit_events(vec![EngineEvent::SessionState {
-                state: SessionState::Idle,
-                reason: None,
-            }]);
-            return;
-        }
         if !active {
             return;
         }
@@ -470,6 +361,38 @@ impl CoreEngine {
                 }
             });
         }
+    }
+
+    /// Immediately abort the active session without waiting for an STT final.
+    /// Used by the toolkit when a failure makes the current session unusable.
+    pub fn cancel_session(&self) {
+        let (active, stream, at) = {
+            let mut inner = lock(&self.inner);
+            if inner.state != SessionState::Recording {
+                return;
+            }
+            inner.capturing = false;
+            inner.ending = false;
+            inner.feed_buffer.clear();
+            inner.state = SessionState::Idle;
+            let at = inner.sample;
+            (true, inner.stream_id, at)
+        };
+        if !active {
+            return;
+        }
+        lock(&self.capture).stop();
+        lock(&self.stt).backend.cancel(stream);
+        self.emit_events(vec![
+            EngineEvent::Level {
+                level: 0.0,
+                at_sample: at,
+            },
+            EngineEvent::SessionState {
+                state: SessionState::Idle,
+                reason: None,
+            },
+        ]);
     }
 
     fn handle_stop_timeout(&self, stream: u64) {
@@ -518,27 +441,6 @@ impl CoreEngine {
         self.emit_events(events);
     }
 
-    /// Compatibility entry point for the toolkit adapter.
-    pub fn stop_capture(&self) {
-        let events = {
-            let mut inner = lock(&self.inner);
-            inner.capturing = false;
-            inner.ending = false;
-            let was_recording = inner.state == SessionState::Recording;
-            inner.state = SessionState::Idle;
-            if was_recording {
-                vec![EngineEvent::Level {
-                    level: 0.0,
-                    at_sample: inner.sample,
-                }]
-            } else {
-                Vec::new()
-            }
-        };
-        lock(&self.capture).stop();
-        self.emit_events(events);
-    }
-
     pub fn close(&self) {
         {
             let mut inner = lock(&self.inner);
@@ -553,25 +455,8 @@ impl CoreEngine {
         stt.started = false;
     }
 
-    // Compatibility stream control for the toolkit adapter.
-    pub fn stt_begin(&self, stream: u64, spec: Value) {
-        lock(&self.stt).backend.begin(stream, spec);
-    }
-
-    pub fn stt_feed(&self, stream: u64, samples: &[u8]) {
-        lock(&self.stt).backend.feed(stream, samples);
-    }
-
-    pub fn stt_end(&self, stream: u64) {
-        lock(&self.stt).backend.end(stream);
-    }
-
-    pub fn stt_cancel(&self, stream: u64) {
-        lock(&self.stt).backend.cancel(stream);
-    }
-
     fn on_frame(&self, frame: AudioFrame) {
-        let (events, feed, hook) = {
+        let (events, feed) = {
             let mut inner = lock(&self.inner);
             if inner.closed || inner.state != SessionState::Recording || !inner.capturing {
                 return;
@@ -581,35 +466,29 @@ impl CoreEngine {
             let at_sample = inner.sample;
             let events = vec![EngineEvent::Level { level, at_sample }];
             let mut feed = None;
-            if !inner.bridge {
-                inner.feed_buffer.extend_from_slice(&frame.samples);
-                let feed_ms = self.config.feed_ms;
-                let feed_bytes = if feed_ms <= 0 {
-                    0
-                } else {
-                    (feed_ms as usize)
-                        .saturating_mul(SAMPLE_RATE as usize)
-                        .saturating_mul(BYTES_PER_SAMPLE)
-                        / 1000
-                };
-                if feed_bytes == 0 || inner.feed_buffer.len() >= feed_bytes {
-                    let data = std::mem::take(&mut inner.feed_buffer);
-                    if !data.is_empty() {
-                        inner.fed_samples = inner.sample;
-                        feed = Some((inner.stream_id, data));
-                    }
+            inner.feed_buffer.extend_from_slice(&frame.samples);
+            let feed_ms = self.config.feed_ms;
+            let feed_bytes = if feed_ms <= 0 {
+                0
+            } else {
+                (feed_ms as usize)
+                    .saturating_mul(SAMPLE_RATE as usize)
+                    .saturating_mul(BYTES_PER_SAMPLE)
+                    / 1000
+            };
+            if feed_bytes == 0 || inner.feed_buffer.len() >= feed_bytes {
+                let data = std::mem::take(&mut inner.feed_buffer);
+                if !data.is_empty() {
+                    inner.fed_samples = inner.sample;
+                    feed = Some((inner.stream_id, data));
                 }
             }
-            let hook = lock(&self.hooks).frame.clone();
-            (events, feed, hook)
+            (events, feed)
         };
         self.emit_events(events);
         if let Some((stream, data)) = feed {
             let stt = lock(&self.stt);
             stt.backend.feed(stream, &data);
-        }
-        if let Some(hook) = hook {
-            hook(frame);
         }
     }
 
@@ -676,18 +555,6 @@ impl CoreEngine {
         tentative: String,
         tokens: Vec<SttToken>,
     ) {
-        if lock(&self.inner).bridge {
-            let hook = lock(&self.hooks).raw_stt.clone();
-            if let Some(hook) = hook {
-                hook(RawSttEvent::Update {
-                    stream,
-                    committed,
-                    tentative,
-                    tokens,
-                });
-            }
-            return;
-        }
         let event = {
             let mut inner = lock(&self.inner);
             if inner.closed
@@ -725,17 +592,6 @@ impl CoreEngine {
     }
 
     fn handle_final(&self, stream: u64, text: String, tokens: Vec<SttToken>) {
-        if lock(&self.inner).bridge {
-            let hook = lock(&self.hooks).raw_stt.clone();
-            if let Some(hook) = hook {
-                hook(RawSttEvent::Final {
-                    stream,
-                    text,
-                    tokens,
-                });
-            }
-            return;
-        }
         let mut events = Vec::new();
         {
             let mut inner = lock(&self.inner);
@@ -794,13 +650,6 @@ impl CoreEngine {
     }
 
     fn handle_capture_error(&self, message: String) {
-        if lock(&self.inner).bridge {
-            let hook = lock(&self.hooks).capture_error.clone();
-            if let Some(hook) = hook {
-                hook(message);
-            }
-            return;
-        }
         if lock(&self.inner).state != SessionState::Recording {
             return;
         }
@@ -809,21 +658,11 @@ impl CoreEngine {
     }
 
     fn handle_stt_error(&self, message: String) {
-        let (bridge, recording) = {
+        let recording = {
             let mut inner = lock(&self.inner);
             inner.stt_error = Some(message.clone());
-            (
-                inner.bridge,
-                inner.state == SessionState::Recording,
-            )
+            inner.state == SessionState::Recording
         };
-        if bridge {
-            let hook = lock(&self.hooks).raw_stt.clone();
-            if let Some(hook) = hook {
-                hook(RawSttEvent::Error { message });
-            }
-            return;
-        }
         if recording {
             let events = self.fail_session(&message, ErrorSource::Stt);
             self.emit_events(events);
@@ -1526,4 +1365,114 @@ mod tests {
         assert!(h.stt.calls().iter().any(|call| call == "end:0"));
         assert_eq!(h.engine.session_state(), SessionState::Idle);
     }
+
+    #[test]
+    fn stale_final_while_ending_is_ignored() {
+        let h = harness();
+        h.engine.start_session().unwrap();
+        h.capture.emit_samples(0.0, 1280);
+        h.engine.stop_session();
+        h.stt.final_stream(99, "stale", vec![]);
+        assert_eq!(h.engine.session_state(), SessionState::Recording);
+        assert!(!h.sink.events().iter().any(|event| matches!(
+            event,
+            EngineEvent::Tokens { committed, .. } if committed == "stale"
+        )));
+        h.stt.final_stream(0, "real", vec![]);
+        assert_eq!(h.engine.session_state(), SessionState::Idle);
+        assert!(h.sink.events().iter().any(|event| matches!(
+            event,
+            EngineEvent::Tokens { committed, .. } if committed == "real"
+        )));
+    }
+
+    #[test]
+    fn final_and_timeout_race_only_settles_once() {
+        let h = harness();
+        h.engine.start_session().unwrap();
+        h.capture.emit_samples(0.0, 1280);
+        h.engine.stop_session();
+        h.stt.final_stream(0, "done", vec![]);
+        assert_eq!(h.engine.session_state(), SessionState::Idle);
+        let after_final = h.sink.events().len();
+        h.engine.handle_stop_timeout(0);
+        assert_eq!(h.sink.events().len(), after_final);
+        assert_eq!(h.engine.session_state(), SessionState::Idle);
+
+        let timed_out = harness();
+        timed_out.engine.start_session().unwrap();
+        timed_out.capture.emit_samples(0.0, 1280);
+        timed_out.engine.stop_session();
+        timed_out.engine.handle_stop_timeout(0);
+        assert_eq!(timed_out.engine.session_state(), SessionState::Idle);
+        assert!(timed_out.sink.events().iter().any(|event| matches!(
+            event,
+            EngineEvent::Error { message, source: ErrorSource::Stt }
+                if message.contains("timed out")
+        )));
+        let after_timeout = timed_out.sink.events().len();
+        timed_out.stt.final_stream(0, "late", vec![]);
+        assert_eq!(timed_out.sink.events().len(), after_timeout);
+        assert!(!timed_out.sink.events().iter().any(|event| matches!(
+            event,
+            EngineEvent::Tokens { committed, .. } if committed == "late"
+        )));
+        assert_eq!(timed_out.engine.session_state(), SessionState::Idle);
+    }
+
+    #[test]
+    fn cancel_session_stops_immediately_and_allows_restart() {
+        let h = harness();
+        h.engine.start_session().unwrap();
+        h.capture.emit_samples(0.0, 1280);
+        h.engine.cancel_session();
+        assert_eq!(h.engine.session_state(), SessionState::Idle);
+        assert!(!h.capture.is_running());
+        assert!(h.stt.calls().iter().any(|call| call == "cancel:0"));
+        let before = h.sink.events().len();
+        h.stt.final_stream(0, "late", vec![]);
+        assert_eq!(h.sink.events().len(), before);
+        h.engine.start_session().unwrap();
+        assert_eq!(h.engine.session_state(), SessionState::Recording);
+        assert!(h.capture.is_running());
+        assert!(h.stt.calls().iter().any(|call| call.starts_with("begin:1:")));
+    }
+
+    #[test]
+    fn concurrent_start_session_starts_capture_once() {
+        let h = harness();
+        let first = {
+            let engine = h.engine.clone();
+            std::thread::spawn(move || engine.start_session())
+        };
+        let second = {
+            let engine = h.engine.clone();
+            std::thread::spawn(move || engine.start_session())
+        };
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        assert_eq!(h.engine.session_state(), SessionState::Recording);
+        assert_eq!(h.capture.starts(), 1);
+        let recording_events = h
+            .sink
+            .events()
+            .iter()
+            .filter(|event| matches!(
+                event,
+                EngineEvent::SessionState {
+                    state: SessionState::Recording,
+                    ..
+                }
+            ))
+            .count();
+        assert_eq!(recording_events, 1);
+        let begin_calls = h
+            .stt
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("begin:"))
+            .count();
+        assert_eq!(begin_calls, 1);
+    }
+
 }

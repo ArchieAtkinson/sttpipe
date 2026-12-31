@@ -1,5 +1,5 @@
 pub mod config;
-pub mod daemon;
+pub mod dictation;
 pub mod formatting;
 pub mod output;
 pub mod pipeline;

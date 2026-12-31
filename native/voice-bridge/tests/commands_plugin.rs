@@ -52,7 +52,7 @@ fn tok(text: &str, segment: u64) -> Token {
     Token {
         text: text.to_string(),
         segment,
-        tag: Tag::new("prose"),
+        tag: Some(Tag::new("prose")),
         t0_sample: Some(10),
         t1_sample: Some(20),
     }
@@ -244,7 +244,7 @@ fn tokens_after_command_are_held_until_the_next_segment() {
     assert!(old_flush.actions.is_empty());
 
     let mut new_tag_token = tok("More ", 1);
-    new_tag_token.tag = Tag::new("thought");
+    new_tag_token.tag = Some(Tag::new("thought"));
     let released = parser.feed(new_tag_token).unwrap();
     assert!(released.actions.is_empty());
     assert_eq!(texts(&released), vec!["next ", "sentence.", "More "]);
@@ -252,7 +252,7 @@ fn tokens_after_command_are_held_until_the_next_segment() {
     assert!(released
         .tokens
         .iter()
-        .all(|token| token.tag == Tag::new("thought")));
+        .all(|token| token.tag == Some(Tag::new("thought"))));
     assert_eq!(released.tokens[0].t0_sample, Some(10));
     assert_eq!(released.tokens[2].text, "More ");
 }
@@ -283,7 +283,7 @@ fn same_tag_command_does_not_hold_following_text() {
     let mut parser = transformer(&dir, json!({}));
     let mut thought = |text: &str| {
         let mut token = tok(text, 0);
-        token.tag = Tag::new("thought");
+        token.tag = Some(Tag::new("thought"));
         token
     };
 

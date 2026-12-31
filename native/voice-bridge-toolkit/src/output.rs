@@ -26,7 +26,7 @@ fn common_prefix_chars(a: &str, b: &str) -> usize {
 }
 
 pub struct SegmentOutput {
-    tag: Tag,
+    tag: Option<Tag>,
     formatter: Arc<dyn Formatter>,
     raw: String,
     emitted: String,
@@ -36,7 +36,7 @@ pub struct SegmentOutput {
 }
 
 impl SegmentOutput {
-    pub fn new(tag: Tag, formatter: Arc<dyn Formatter>) -> Self {
+    pub fn new(tag: Option<Tag>, formatter: Arc<dyn Formatter>) -> Self {
         Self {
             tag,
             formatter,
@@ -65,11 +65,12 @@ impl SegmentOutput {
     }
 
     fn format_text(&self, raw: &str, final_: bool) -> String {
+        let tag = self.tag.as_ref().map(Tag::as_str).unwrap_or("");
         self.formatter
-            .format(self.tag.as_str(), raw, final_)
+            .format(tag, raw, final_)
             .unwrap_or_else(|| {
                 PlainFormatter
-                    .format(self.tag.as_str(), raw, final_)
+                    .format(tag, raw, final_)
                     .unwrap_or_default()
             })
     }
@@ -251,11 +252,11 @@ mod tests {
     }
 
     fn seg(tag: &str) -> SegmentOutput {
-        SegmentOutput::new(Tag::new(tag), Arc::new(TestMarkdown))
+        SegmentOutput::new(Some(Tag::new(tag)), Arc::new(TestMarkdown))
     }
 
     fn plain() -> SegmentOutput {
-        SegmentOutput::new(Tag::prose(), Arc::new(PlainFormatter))
+        SegmentOutput::new(Some(Tag::prose()), Arc::new(PlainFormatter))
     }
 
     #[test]
@@ -403,7 +404,7 @@ mod tests {
 
     #[test]
     fn formatter_change_degrades_without_deleting_typed_text() {
-        let mut out = SegmentOutput::new(Tag::prose(), Arc::new(ChangingFormatter));
+        let mut out = SegmentOutput::new(Some(Tag::prose()), Arc::new(ChangingFormatter));
         let chunks = [out.feed("he"), out.feed("llo"), out.finish()];
         assert_eq!(chunks.concat(), "[hello");
         assert_eq!(out.emitted(), "[hello");

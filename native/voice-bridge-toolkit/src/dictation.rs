@@ -1,17 +1,21 @@
-use voice_bridge_core::capture::{
-    frame_level, frame_samples, AudioFrame, Capture, BYTES_PER_SAMPLE, SAMPLE_RATE,
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+
+use serde_json::{json, Map, Value};
+use voice_bridge_core::capture::Capture;
+use voice_bridge_core::engine::{
+    CoreEngine, EngineConfig, EngineEvent, EngineSink, ErrorSource as CoreErrorSource,
+    SessionState as CoreSessionState,
 };
-use voice_bridge_core::engine::{CoreEngine, EngineConfig, RawSttEvent};
 use voice_bridge_core::stt::{SttBackend, SttProcess};
+
 use crate::formatting::{Formatter, Tag};
 use crate::output::SegmentOutput;
 use crate::pipeline::TextPipeline;
 use crate::stream::{Action, CoreSink, ErrorSource, Event, OutputOp};
 use crate::timeline::Timeline;
-use crate::tokens::{SttToken, Token, TokenBuilder};
-use serde_json::{json, Map, Value};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use crate::tokens::Token;
 
 fn value_map(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
     let mut map = Map::new();
@@ -21,11 +25,30 @@ fn value_map(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
     map
 }
 
+fn tag_value(tag: &Option<Tag>) -> Value {
+    match tag {
+        Some(tag) => Value::String(tag.as_str().to_string()),
+        None => Value::Null,
+    }
+}
+
+fn tag_label(tag: &Option<Tag>) -> &str {
+    tag.as_ref().map(Tag::as_str).unwrap_or("")
+}
+
 fn error_data(message: &str, source: ErrorSource) -> Map<String, Value> {
     value_map(vec![
         ("message", Value::String(message.to_string())),
         ("source", serde_json::to_value(source).unwrap()),
     ])
+}
+
+fn map_core_source(source: CoreErrorSource) -> ErrorSource {
+    match source {
+        CoreErrorSource::Stt => ErrorSource::Stt,
+        CoreErrorSource::Capture => ErrorSource::Capture,
+        CoreErrorSource::SttFinal => ErrorSource::SttFinal,
+    }
 }
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -36,7 +59,6 @@ pub const LEVEL_FLOOR_DBFS: f64 = -60.0;
 pub const LEVEL_CEILING_DBFS: f64 = -6.0;
 pub const LEVEL_ATTACK: f32 = 0.5;
 pub const LEVEL_RELEASE: f32 = 0.15;
-pub const MAX_UNSENT_FRAMES: usize = 375;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SttStreamMode {
@@ -59,7 +81,7 @@ pub struct CoreConfig {
     pub stt_right_ms: i64,
     pub stt_backend: String,
     pub stt_perf_log: bool,
-    pub live_typing: bool,
+    pub stream_output: bool,
     pub silence_threshold: f32,
     pub silence_tick_ms: u64,
 }
@@ -67,7 +89,7 @@ pub struct CoreConfig {
 #[derive(Debug, Clone)]
 struct StatusSnapshot {
     state: String,
-    tag: Tag,
+    tag: Option<Tag>,
     input_level: f32,
 }
 
@@ -81,17 +103,21 @@ struct Boundary {
 
 struct Segment {
     id: u64,
-    tag: Tag,
+    tag: Option<Tag>,
     output: SegmentOutput,
-    token_builder: TokenBuilder,
-    raw_fed: String,
-    ending: bool,
+    buffered: Vec<Token>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Control {
+    SessionToggle,
 }
 
 pub struct Daemon {
     inner: Mutex<Inner>,
     timeline: Arc<Mutex<Timeline>>,
     status: Arc<RwLock<StatusSnapshot>>,
+    engine: OnceLock<Arc<CoreEngine>>,
 }
 
 fn stream_spec(config: &CoreConfig) -> Value {
@@ -110,29 +136,42 @@ fn stream_spec(config: &CoreConfig) -> Value {
 
 struct Inner {
     config: CoreConfig,
-    engine: Arc<CoreEngine>,
     pipeline: TextPipeline,
     formatter: Arc<dyn Formatter>,
     sink: Arc<dyn CoreSink>,
     log: LogFn,
-    self_ref: Weak<Daemon>,
     closed: bool,
     timeline: Arc<Mutex<Timeline>>,
     status_snapshot: Arc<RwLock<StatusSnapshot>>,
     silence_started_sample: Option<i64>,
     silence_next_tick_sample: i64,
     state: String,
-    tag: Tag,
+    tag: Option<Tag>,
     segment: Option<Segment>,
     next_segment_id: u64,
-    next_boundary: Option<Boundary>,
-    pending_boundaries: std::collections::VecDeque<Boundary>,
-    queued_audio: std::collections::VecDeque<AudioFrame>,
-    feed_buffer: Vec<u8>,
-    segment_sent_until: i64,
-    accepting_audio: bool,
+    boundaries: VecDeque<Boundary>,
+    final_tokens: Vec<(String, i64, i64)>,
+    stop_at: Option<i64>,
     stopping: bool,
+    sample: i64,
+    last_level_sample: i64,
     input_level: f32,
+    pending_controls: VecDeque<Control>,
+    buffering: bool,
+    pending_output: Option<(u64, String)>,
+}
+
+struct DaemonSink {
+    weak: Weak<Daemon>,
+}
+
+impl EngineSink for DaemonSink {
+    fn event(&self, event: EngineEvent) {
+        let Some(daemon) = self.weak.upgrade() else {
+            return;
+        };
+        daemon.handle_engine_event(event);
+    }
 }
 
 impl Daemon {
@@ -171,120 +210,127 @@ impl Daemon {
         sink: Arc<dyn CoreSink>,
         log: LogFn,
     ) -> Arc<Self> {
-        let tag = Tag::prose();
         let timeline = Arc::new(Mutex::new(Timeline::new()));
         let status_snapshot = Arc::new(RwLock::new(StatusSnapshot {
             state: IDLE.to_string(),
-            tag: tag.clone(),
+            tag: None,
             input_level: 0.0,
         }));
         let engine_config = EngineConfig {
             stream: stream_spec(&config),
             feed_ms: config.stt_feed_ms,
         };
-        let engine =
-            CoreEngine::new_adapter(engine_config, capture, stt, stt_factory, log.clone());
         let inner = Inner {
             config,
-            engine: Arc::clone(&engine),
             pipeline,
             formatter,
             sink,
-            log,
-            self_ref: Weak::new(),
+            log: log.clone(),
             closed: false,
             timeline: Arc::clone(&timeline),
             status_snapshot: Arc::clone(&status_snapshot),
             silence_started_sample: None,
             silence_next_tick_sample: 0,
             state: IDLE.to_string(),
-            tag,
+            tag: None,
             segment: None,
             next_segment_id: 0,
-            next_boundary: None,
-            pending_boundaries: std::collections::VecDeque::new(),
-            queued_audio: std::collections::VecDeque::new(),
-            feed_buffer: Vec::new(),
-            segment_sent_until: 0,
-            accepting_audio: false,
+            boundaries: VecDeque::new(),
+            final_tokens: Vec::new(),
+            stop_at: None,
             stopping: false,
+            sample: 0,
+            last_level_sample: 0,
             input_level: 0.0,
+            pending_controls: VecDeque::new(),
+            buffering: false,
+            pending_output: None,
         };
         let daemon = Arc::new(Daemon {
             inner: Mutex::new(inner),
             timeline,
             status: status_snapshot,
+            engine: OnceLock::new(),
         });
-        {
-            let mut inner = daemon.lock();
-            inner.self_ref = Arc::downgrade(&daemon);
-            let weak = inner.self_ref.clone();
-            let frame_weak = weak.clone();
-            engine.set_frame_hook(Arc::new(move |frame: AudioFrame| {
-                let Some(daemon) = frame_weak.upgrade() else {
-                    return;
-                };
-                let mut inner = daemon.lock();
-                if let Err(message) = inner.on_frame(frame) {
-                    inner.fail(&message, ErrorSource::Capture);
-                }
-            }));
-            let error_weak = weak.clone();
-            engine.set_capture_error_hook(Arc::new(move |message: String| {
-                let Some(daemon) = error_weak.upgrade() else {
-                    return;
-                };
-                let mut inner = daemon.lock();
-                if inner.state == RECORDING {
-                    inner.fail(&message, ErrorSource::Capture);
-                }
-            }));
-            engine.set_raw_stt_hook(Arc::new(move |event: RawSttEvent| {
-                let Some(daemon) = weak.upgrade() else {
-                    return;
-                };
-                let mut inner = daemon.lock();
-                match event {
-                    RawSttEvent::Update {
-                        stream,
-                        committed,
-                        tokens,
-                        ..
-                    } => {
-                        if let Err((message, source)) =
-                            inner.update_inner(stream, committed, tokens)
-                        {
-                            inner.fail(&message, source);
-                        }
-                    }
-                    RawSttEvent::Final {
-                        stream,
-                        text,
-                        tokens,
-                    } => {
-                        if let Err((message, source)) =
-                            inner.on_final_inner(stream, &text, &tokens)
-                        {
-                            inner.fail(&message, source);
-                        }
-                    }
-                    RawSttEvent::Error { message } => inner.on_stt_error(message),
-                }
-            }));
-        }
+        let weak = Arc::downgrade(&daemon);
+        let engine = CoreEngine::new(
+            engine_config,
+            capture,
+            stt,
+            stt_factory,
+            Arc::new(DaemonSink { weak }),
+            log,
+        );
+        let _ = daemon.engine.set(engine);
         daemon
+    }
+
+    fn engine(&self) -> Arc<CoreEngine> {
+        self.engine
+            .get()
+            .expect("engine not initialized")
+            .clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn prepare(&self) {
-        let engine = {
-            let inner = self.lock();
-            Arc::clone(&inner.engine)
+    fn handle_engine_event(&self, event: EngineEvent) {
+        let (controls, cancel_engine): (Vec<Control>, bool) = {
+            let mut inner = self.lock();
+            if inner.closed {
+                return;
+            }
+            let result = match event {
+                EngineEvent::SessionState {
+                    state: CoreSessionState::Recording,
+                    ..
+                } => {
+                    inner.on_recording();
+                    Ok(())
+                }
+                EngineEvent::SessionState {
+                    state: CoreSessionState::Idle,
+                    ..
+                } => inner.on_idle(),
+                EngineEvent::SessionState {
+                    state: CoreSessionState::Error,
+                    ..
+                } => Ok(()),
+                EngineEvent::Tokens { timings, .. } => inner.on_tokens(timings),
+                EngineEvent::Level { level, at_sample } => {
+                    inner.on_level(level, at_sample);
+                    Ok(())
+                }
+                EngineEvent::Error { message, source } => {
+                    inner.on_engine_error(message, map_core_source(source));
+                    Ok(())
+                }
+            };
+            let mut cancel_engine = false;
+            if let Err((message, source)) = result {
+                cancel_engine = inner.state == RECORDING;
+                inner.fail_inner(&message, source, true);
+            }
+            let controls: Vec<Control> = inner.pending_controls.drain(..).collect();
+            (controls, cancel_engine || false)
         };
-        if let Err(error) = engine.ensure_stt() {
+        if cancel_engine {
+            self.engine().cancel_session();
+        }
+        for control in controls {
+            match control {
+                Control::SessionToggle => {
+                    self.session_toggle();
+                }
+            }
+        }
+    }
+
+    pub fn prepare(&self) {
+        let result = self.engine().ensure_stt();
+        if let Err(error) = result {
             let inner = self.lock();
             (inner.log)(&format!("stt worker failed to start: {error}"));
         }
@@ -294,9 +340,8 @@ impl Daemon {
         let engine = {
             let mut inner = self.lock();
             inner.closed = true;
-            inner.accepting_audio = false;
             inner.clear_silence();
-            Arc::clone(&inner.engine)
+            self.engine()
         };
         engine.close();
     }
@@ -313,7 +358,7 @@ impl Daemon {
         let level = ((snapshot.input_level as f64) * 1000.0).round() / 1000.0;
         json!({
             "state": snapshot.state,
-            "tag": snapshot.tag.as_str(),
+            "tag": tag_value(&snapshot.tag),
             "input_level": level,
         })
     }
@@ -325,30 +370,82 @@ impl Daemon {
     }
 
     pub fn session_toggle(&self) -> Value {
-        let mut inner = self.lock();
-        match inner.session_toggle_inner() {
-            Ok(reply) => reply,
-            Err((message, source)) => inner.fail(&message, source),
+        enum Plan {
+            Start,
+            Stop,
+            Reply,
         }
-    }
-
-    pub fn end_paragraph(&self) -> Value {
-        let mut inner = self.lock();
-        match inner.end_paragraph_inner() {
-            Ok(reply) => reply,
-            Err((message, source)) => inner.fail(&message, source),
+        let plan = {
+            let mut inner = self.lock();
+            if inner.closed {
+                return inner.reply(false, Some("daemon is closed"), Map::new());
+            }
+            match inner.state.as_str() {
+                IDLE => {
+                    inner.prepare_start();
+                    Plan::Start
+                }
+                RECORDING if !inner.stopping => {
+                    inner.begin_stopping();
+                    Plan::Stop
+                }
+                _ => Plan::Reply,
+            }
+        };
+        match plan {
+            Plan::Start => {
+                let result = self.engine().start_session();
+                let inner = self.lock();
+                match result {
+                    Ok(()) => inner.reply(true, None, Map::new()),
+                    Err(error) => inner.reply(false, Some(&error.message), Map::new()),
+                }
+            }
+            Plan::Stop => {
+                self.engine().stop_session();
+                let inner = self.lock();
+                inner.reply(true, None, Map::new())
+            }
+            Plan::Reply => {
+                let inner = self.lock();
+                inner.reply(true, None, Map::new())
+            }
         }
     }
 
     pub fn tag(&self, name: &str) -> Value {
-        let mut inner = self.lock();
-        match inner.tag_inner(name) {
-            Ok(reply) => reply,
-            Err((message, source)) => inner.fail(&message, source),
+        let (was_recording, reply) = {
+            let mut inner = self.lock();
+            if inner.closed {
+                return inner.reply(false, Some("daemon is closed"), Map::new());
+            }
+            match inner.tag_inner(name) {
+                Ok(reply) => (false, reply),
+                Err((message, source)) => {
+                    let was = inner.state == RECORDING;
+                    let reply = inner.fail_inner(&message, source, true);
+                    (was, reply)
+                }
+            }
+        };
+        if was_recording {
+            self.engine().cancel_session();
         }
+        reply
     }
 
     pub fn command(&self, name: &str, args: Map<String, Value>) -> Value {
+        if name == "session-toggle" {
+            return self.session_toggle();
+        }
+        if name == "tag" {
+            let tag_name = match args.get("name") {
+                Some(Value::String(name)) => name.clone(),
+                Some(Value::Null) | None => String::new(),
+                Some(other) => other.to_string(),
+            };
+            return self.tag(&tag_name);
+        }
         let mut inner = self.lock();
         if inner.closed {
             return inner.reply(false, Some("daemon is closed"), Map::new());
@@ -358,18 +455,35 @@ impl Daemon {
     }
 
     pub fn apply_actions(&self, actions: Vec<Action>) {
-        let mut inner = self.lock();
-        if inner.closed {
-            return;
-        }
-        if let Err((message, source)) = inner.apply_actions_inner(actions) {
-            inner.fail(&message, source);
+        let controls: Vec<Control> = {
+            let mut inner = self.lock();
+            if inner.closed {
+                return;
+            }
+            if let Err((message, source)) = inner.apply_actions_inner(actions) {
+                inner.fail_inner(&message, source, true);
+            }
+            inner.pending_controls.drain(..).collect()
+        };
+        for control in controls {
+            match control {
+                Control::SessionToggle => {
+                    self.session_toggle();
+                }
+            }
         }
     }
 
     pub fn fatal_plugin_failure(&self, message: String) {
-        let mut inner = self.lock();
-        inner.fail(&message, ErrorSource::Plugin);
+        let (was_recording, _) = {
+            let mut inner = self.lock();
+            let was = inner.state == RECORDING;
+            inner.fail_inner(&message, ErrorSource::Plugin, true);
+            (was, ())
+        };
+        if was_recording {
+            self.engine().cancel_session();
+        }
     }
 }
 
@@ -388,10 +502,7 @@ impl Inner {
         let mut reply = Map::new();
         reply.insert("ok".to_string(), Value::Bool(ok));
         reply.insert("state".to_string(), Value::String(self.state.clone()));
-        reply.insert(
-            "tag".to_string(),
-            Value::String(self.tag.as_str().to_string()),
-        );
+        reply.insert("tag".to_string(), tag_value(&self.tag));
         let level = ((self.input_level as f64) * 1000.0).round() / 1000.0;
         reply.insert("input_level".to_string(), json!(level));
         if let Some(error) = error {
@@ -468,12 +579,8 @@ impl Inner {
         }
     }
 
-    fn stream_spec(&self) -> Value {
-        stream_spec(&self.config)
-    }
-
     fn dispatch_command(&mut self, name: &str, args: Map<String, Value>) {
-        let at = self.engine.sample();
+        let at = self.sample;
         let data = value_map(vec![
             ("name", json!(name)),
             ("args", Value::Object(args.clone())),
@@ -495,31 +602,100 @@ impl Inner {
         });
     }
 
+    fn push_output(&mut self, segment_id: u64, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.buffering {
+            self.emit_append(Some(segment_id), text);
+            return;
+        }
+        match &mut self.pending_output {
+            Some((id, buffer)) if *id == segment_id => buffer.push_str(text),
+            Some((old_id, buffer)) => {
+                let old_id = *old_id;
+                let old = std::mem::take(buffer);
+                self.emit_append(Some(old_id), &old);
+                self.pending_output = Some((segment_id, text.to_string()));
+            }
+            None => self.pending_output = Some((segment_id, text.to_string())),
+        }
+    }
+
+    fn flush_pending_output(&mut self) {
+        if let Some((id, buffer)) = self.pending_output.take() {
+            if !buffer.is_empty() {
+                self.emit_append(Some(id), &buffer);
+            }
+        }
+    }
+
     fn emit_token_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        let Some(segment) = self.segment.as_mut() else {
+        let Some(segment) = self.segment.as_ref() else {
             return;
         };
         let id = segment.id;
-        let formatted = segment.output.feed(text);
+        let formatted = self.segment.as_mut().unwrap().output.feed(text);
+        if !formatted.is_empty() {
+            self.push_output(id, &formatted);
+        }
+    }
+
+    fn emit_token_text_direct(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(segment) = self.segment.as_ref() else {
+            return;
+        };
+        let id = segment.id;
+        let formatted = self.segment.as_mut().unwrap().output.feed(text);
         if !formatted.is_empty() {
             self.emit_append(Some(id), &formatted);
         }
     }
 
-    fn process_tokens(&mut self, tokens: Vec<Token>) -> Result<(), (String, ErrorSource)> {
+    fn discard_pending_whitespace(&mut self) {
+        let stream_output = self.config.stream_output;
+        let Some(segment) = self.segment.as_mut() else {
+            return;
+        };
+        if stream_output {
+            segment.output.discard_pending_whitespace();
+        } else if let Some(last) = segment.buffered.last_mut() {
+            let trimmed = last.text.trim_end().to_string();
+            last.text = trimmed;
+        }
+    }
+
+    fn record_timeline_token(&self, token: &Token) {
+        self.timeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .token(token.clone());
+    }
+
+    fn handle_pipeline_result(
+        &mut self,
+        tokens: Vec<Token>,
+        actions: Vec<Action>,
+    ) -> Result<(), (String, ErrorSource)> {
         for token in tokens {
-            let (out, actions) = self.pipeline.feed(token);
-            for emitted in out {
-                self.emit_token_text(&emitted.text);
-            }
-            if !actions.is_empty() {
-                self.apply_actions_inner(actions)?;
-            }
+            self.emit_token_text(&token.text);
+        }
+        if !actions.is_empty() {
+            self.flush_pending_output();
+            self.apply_actions_inner(actions)?;
         }
         Ok(())
+    }
+
+    fn process_token_through_pipeline(&mut self, token: Token) -> Result<(), (String, ErrorSource)> {
+        let (out, actions) = self.pipeline.feed(token);
+        self.handle_pipeline_result(out, actions)
     }
 
     fn apply_actions_inner(&mut self, actions: Vec<Action>) -> Result<(), (String, ErrorSource)> {
@@ -545,7 +721,7 @@ impl Inner {
                     if !open {
                         (self.log)("plugin append action ignored: no open segment");
                     } else {
-                        self.emit_token_text(&text);
+                        self.emit_token_text_direct(&text);
                     }
                 }
             }
@@ -561,13 +737,9 @@ impl Inner {
             Action::Command { name, args } => {
                 self.dispatch_command(&name, args);
             }
-            Action::Silence { duration_ms } => {
-                let data = match duration_ms {
-                    Some(duration_ms) => value_map(vec![("duration_ms", json!(duration_ms))]),
-                    None => Map::new(),
-                };
-                let at = self.engine.sample();
-                self.emit_event("silence", at, data);
+            Action::Event { name, data } => {
+                let at = self.sample;
+                self.emit_event(&name, at, data);
             }
             Action::Boundary {
                 paragraph_end,
@@ -578,18 +750,18 @@ impl Inner {
                     (self.log)("plugin boundary action ignored: not recording");
                     return Ok(());
                 }
-                let at = self.engine.sample();
-                let tag = match next_tag {
-                    Some(name) if !name.is_empty() => Tag::new(name),
+                let at = self.sample;
+                let target = match next_tag {
+                    Some(name) if !name.is_empty() => Some(Tag::new(name)),
                     Some(_) => {
                         (self.log)("plugin boundary action ignored: empty tag");
                         return Ok(());
                     }
                     None => self.tag.clone(),
                 };
-                self.add_boundary(Boundary {
+                self.boundaries.push_back(Boundary {
                     at_sample: at,
-                    next_tag: Some(tag),
+                    next_tag: target,
                     paragraph_end,
                     after,
                 });
@@ -631,7 +803,7 @@ impl Inner {
                         text: retype,
                     });
                 } else if !retype.is_empty() {
-                    self.emit_append(Some(id), &retype);
+                    self.push_output(id, &retype);
                 }
             }
             Err(error) => {
@@ -659,11 +831,8 @@ impl Inner {
                 }
                 self.tag_inner(&name)?;
             }
-            "end-paragraph" => {
-                self.end_paragraph_inner()?;
-            }
             "session-toggle" => {
-                self.session_toggle_inner()?;
+                self.pending_controls.push_back(Control::SessionToggle);
             }
             other => {
                 (self.log)(&format!("unknown plugin trigger command: {:?}", other));
@@ -672,141 +841,66 @@ impl Inner {
         Ok(())
     }
 
-    fn session_toggle_inner(&mut self) -> Result<Value, (String, ErrorSource)> {
-        if self.state == IDLE {
-            if let Err(error) = self.engine.ensure_stt() {
-                return Err((error, ErrorSource::Stt));
-            }
-            self.queued_audio.clear();
-            self.feed_buffer.clear();
-            self.pending_boundaries.clear();
-            self.next_boundary = None;
-            self.stopping = false;
-            self.segment_sent_until = 0;
-            let id = self.next_segment_id;
-            self.next_segment_id += 1;
-            let tag = self.tag.clone();
-            let formatter = self.formatter.clone();
-            self.segment = Some(Segment {
-                id,
-                tag: tag.clone(),
-                output: SegmentOutput::new(tag.clone(), formatter),
-                token_builder: TokenBuilder::new(id, tag, 0),
-                raw_fed: String::new(),
-                ending: false,
-            });
-            self.state = RECORDING.to_string();
-            self.input_level = 0.0;
-            self.clear_silence();
-            self.publish_status();
-            self.engine.stt_begin(id, self.stream_spec());
-            if let Err(error) = self.start_capture() {
-                return Err((error, ErrorSource::Capture));
-            }
-            let data = value_map(vec![("tag", json!(self.tag.as_str()))]);
-            self.emit_event("session_start", 0, data);
-            let data = value_map(vec![("action", json!("start"))]);
-            self.emit_event("session_toggle", 0, data);
-            (self.log)(&format!("session started tag={}", self.tag.as_str()));
-            return Ok(self.reply(true, None, Map::new()));
-        }
-        if self.state == RECORDING && !self.stopping {
-            self.stopping = true;
-            self.input_level = 0.0;
-            let at = self.engine.sample();
-            self.end_silence(at, "session_stop");
-            self.publish_status();
-            let data = value_map(vec![("action", json!("stop"))]);
-            self.emit_event("session_toggle", at, data);
-            self.add_boundary(Boundary {
-                at_sample: at,
-                next_tag: None,
-                paragraph_end: true,
-                after: Vec::new(),
-            });
-            self.stop_capture();
-            (self.log)("session stop requested");
-        }
-        Ok(self.reply(true, None, Map::new()))
+    fn prepare_start(&mut self) {
+        self.segment = None;
+        self.boundaries.clear();
+        self.final_tokens.clear();
+        self.stopping = false;
+        self.stop_at = None;
+        self.sample = 0;
+        self.last_level_sample = 0;
+        self.input_level = 0.0;
+        self.buffering = false;
+        self.pending_output = None;
+        self.clear_silence();
     }
 
-    fn end_paragraph_inner(&mut self) -> Result<Value, (String, ErrorSource)> {
-        if self.state != RECORDING || self.stopping {
-            return Ok(self.reply(true, None, Map::new()));
-        }
-        let at = self.engine.sample();
-        self.emit_event("end_paragraph", at, Map::new());
-        self.tag = Tag::prose();
-        self.add_boundary(Boundary {
-            at_sample: at,
-            next_tag: Some(Tag::prose()),
-            paragraph_end: true,
-            after: Vec::new(),
+    fn on_recording(&mut self) {
+        self.state = RECORDING.to_string();
+        self.stopping = false;
+        self.stop_at = None;
+        self.sample = 0;
+        self.last_level_sample = 0;
+        self.input_level = 0.0;
+        self.boundaries.clear();
+        self.final_tokens.clear();
+        self.buffering = false;
+        self.pending_output = None;
+        self.clear_silence();
+        let id = self.next_segment_id;
+        self.next_segment_id += 1;
+        let tag = self.tag.clone();
+        self.segment = Some(Segment {
+            id,
+            tag: tag.clone(),
+            output: SegmentOutput::new(tag.clone(), self.formatter.clone()),
+            buffered: Vec::new(),
         });
-        Ok(self.reply(true, None, Map::new()))
-    }
-
-    fn tag_inner(&mut self, name: &str) -> Result<Value, (String, ErrorSource)> {
-        if name.is_empty() {
-            return Err(("tag must not be empty".to_string(), ErrorSource::Plugin));
-        }
-        let new_tag = Tag::new(name);
-        if self.state != RECORDING {
-            if new_tag != self.tag {
-                self.tag = new_tag;
-                self.publish_status();
-                let data = value_map(vec![("name", json!(name))]);
-                self.emit_event("tag", 0, data);
-            }
-            return Ok(self.reply(true, None, Map::new()));
-        }
-        if self.stopping || new_tag == self.tag {
-            return Ok(self.reply(true, None, Map::new()));
-        }
-        self.tag = new_tag.clone();
         self.publish_status();
-        let at = self.engine.sample();
-        let data = value_map(vec![("name", json!(name))]);
-        self.emit_event("tag", at, data);
-        self.add_boundary(Boundary {
-            at_sample: at,
-            next_tag: Some(new_tag),
-            paragraph_end: false,
-            after: Vec::new(),
-        });
-        Ok(self.reply(true, None, Map::new()))
+        let data = value_map(vec![("tag", tag_value(&tag))]);
+        self.emit_event("session_start", 0, data);
+        let data = value_map(vec![("action", json!("start"))]);
+        self.emit_event("session_toggle", 0, data);
+        (self.log)(&format!("session started tag={}", tag_label(&tag)));
     }
 
-    fn add_boundary(&mut self, boundary: Boundary) {
-        if self.segment.is_none() {
+    fn begin_stopping(&mut self) {
+        self.stopping = true;
+        self.input_level = 0.0;
+        let at = self.sample;
+        self.end_silence(at, "session_stop");
+        self.publish_status();
+        let data = value_map(vec![("action", json!("stop"))]);
+        self.emit_event("session_toggle", at, data);
+        self.stop_at = Some(at);
+        (self.log)("session stop requested");
+    }
+
+    fn on_level(&mut self, level: f32, at_sample: i64) {
+        if self.state != RECORDING || self.stopping || self.segment.is_none() {
             return;
         }
-        if self.next_boundary.is_none() {
-            self.next_boundary = Some(boundary);
-        } else {
-            self.pending_boundaries.push_back(boundary);
-        }
-        self.pump();
-    }
-
-    fn start_capture(&mut self) -> Result<(), String> {
-        self.accepting_audio = true;
-        self.engine.start_capture()
-    }
-
-    fn stop_capture(&mut self) {
-        self.accepting_audio = false;
-        self.engine.stop_capture();
-    }
-
-    fn on_frame(&mut self, frame: AudioFrame) -> Result<(), String> {
-        if !self.accepting_audio || self.state != RECORDING || self.stopping {
-            return Ok(());
-        }
-        if self.segment.is_none() {
-            return Ok(());
-        }
-        let target = frame_level(&frame.samples);
+        let target = level;
         let alpha = if target > self.input_level {
             LEVEL_ATTACK
         } else {
@@ -817,368 +911,265 @@ impl Inner {
             self.input_level = 0.0;
         }
         self.publish_status();
-        let frame_start = frame.start_sample;
-        let frame_end = frame.end_sample();
+        let frame_start = self.last_level_sample;
+        let frame_end = at_sample.max(frame_start);
+        self.last_level_sample = frame_end;
+        self.sample = frame_end;
         self.detect_silence(frame_start, frame_end, target);
-        self.queued_audio.push_back(frame);
-        if self.queued_audio.len() > MAX_UNSENT_FRAMES {
-            return Err(
-                "more than 30 s of audio is waiting for segment finals; stopping".to_string(),
-            );
-        }
-        self.pump();
-        Ok(())
     }
 
-    fn on_stt_error(&mut self, message: String) {
-        if self.state == RECORDING {
-            self.fail(&message, ErrorSource::Stt);
-        } else {
-            (self.log)(&format!("stt worker error: {message}"));
-            let at = self.engine.sample();
-            self.emit_event("error", at, error_data(&message, ErrorSource::Stt));
-        }
-    }
-
-    fn update_inner(
-        &mut self,
-        segment_id: u64,
-        committed: String,
-        tokens: Vec<SttToken>,
-    ) -> Result<(), (String, ErrorSource)> {
-        match self.segment.as_ref() {
-            Some(segment) if segment.id == segment_id => {}
-            _ => return Ok(()),
-        }
-        if !self.config.live_typing {
+    fn on_tokens(&mut self, timings: Vec<(String, i64, i64)>) -> Result<(), (String, ErrorSource)> {
+        if self.state != RECORDING || timings.is_empty() {
             return Ok(());
         }
-        let raw_fed = self.segment.as_ref().unwrap().raw_fed.clone();
-        if !committed.starts_with(&raw_fed) {
-            (self.log)(&format!(
-                "ignoring non-append committed text for segment {segment_id}"
-            ));
+        if self.stopping {
+            self.final_tokens.extend(timings);
             return Ok(());
         }
-        let delta = committed[raw_fed.len()..].to_string();
-        self.segment.as_mut().unwrap().raw_fed = committed;
-        if !delta.is_empty() {
-            let sent_until = self.segment_sent_until;
-            let derived = {
-                let segment = self.segment.as_mut().unwrap();
-                segment.token_builder.feed(&delta, &tokens, sent_until)
-            };
-            for token in &derived {
-                self.timeline
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .token(token.clone());
-            }
-            self.process_tokens(derived)?;
+        for (text, t0, t1) in timings {
+            self.process_single_timing(text, t0, t1)?;
         }
         Ok(())
     }
 
-    fn on_final_inner(
+    fn process_single_timing(
         &mut self,
-        segment_id: u64,
-        text: &str,
-        tokens: &[SttToken],
+        text: String,
+        t0: i64,
+        t1: i64,
     ) -> Result<(), (String, ErrorSource)> {
-        let (seg_id, seg_tag) = match self.segment.as_ref() {
-            Some(segment) if segment.id == segment_id => (segment.id, segment.tag.clone()),
-            _ => {
-                (self.log)(&format!(
-                    "ignoring final text for stale segment {segment_id}"
-                ));
-                return Ok(());
-            }
-        };
-        let Some(boundary) = self.next_boundary.clone() else {
-            (self.log)(&format!(
-                "segment {segment_id} finalized without a boundary"
-            ));
+        if self.segment.is_none() {
             return Ok(());
-        };
-        let mut output = self.complete_segment(text, tokens, &boundary)?;
-        let data = value_map(vec![
-            ("segment", json!(seg_id)),
-            ("tag", json!(seg_tag.as_str())),
-            ("text", json!(text)),
-            ("next_tag", json!(boundary.next_tag.as_ref().map(|tag| tag.as_str()))),
-        ]);
-        self.emit_event("segment_final", boundary.at_sample, data);
-        let content = self
-            .segment
-            .as_ref()
-            .map(|segment| segment.output.content())
-            .unwrap_or(false);
-        if content {
-            if boundary.paragraph_end {
-                output.push_str("\n\n");
+        }
+        while let Some(boundary) = self.boundaries.front().cloned() {
+            if boundary.at_sample <= t0 {
+                self.boundaries.pop_front();
+                self.complete_segment(&boundary, false)?;
             } else {
-                output.push(' ');
+                break;
             }
         }
-        self.emit_append(Some(seg_id), &output);
-        self.segment = None;
-        if boundary.next_tag.is_none() {
-            self.state = IDLE.to_string();
-            self.tag = Tag::prose();
-            self.input_level = 0.0;
-            self.publish_status();
-            self.next_boundary = None;
-            self.pending_boundaries.clear();
-            self.feed_buffer.clear();
-            self.queued_audio.clear();
-            self.stopping = false;
-            self.accepting_audio = false;
-            let data = value_map(vec![("tag", json!(seg_tag.as_str()))]);
-            self.emit_event("session_stop", boundary.at_sample, data);
-            (self.log)(&format!(
-                "segment {seg_id} committed; session stopped"
-            ));
-            if !boundary.after.is_empty() {
-                self.apply_actions_inner(boundary.after.clone())?;
-            }
+        let Some(segment) = self.segment.as_ref() else {
+            return Ok(());
+        };
+        let token = Token {
+            text,
+            segment: segment.id,
+            tag: segment.tag.clone(),
+            t0_sample: Some(t0),
+            t1_sample: Some(t1),
+        };
+        if !self.config.stream_output {
+            self.segment.as_mut().unwrap().buffered.push(token);
             return Ok(());
         }
-        let next_tag = boundary.next_tag.clone().unwrap();
-        self.tag = next_tag.clone();
-        self.publish_status();
-        let new_id = self.next_segment_id;
-        self.next_segment_id += 1;
-        let start = boundary.at_sample;
-        let formatter = self.formatter.clone();
-        self.segment = Some(Segment {
-            id: new_id,
-            tag: next_tag.clone(),
-            output: SegmentOutput::new(next_tag.clone(), formatter),
-            token_builder: TokenBuilder::new(new_id, next_tag, start),
-            raw_fed: String::new(),
-            ending: false,
-        });
-        self.segment_sent_until = start;
-        self.engine.stt_begin(new_id, self.stream_spec());
-        self.next_boundary = self.pending_boundaries.pop_front();
-        (self.log)(&format!(
-            "segment {seg_id} committed under tag={}; next tag={}",
-            seg_tag.as_str(),
-            self.tag.as_str()
-        ));
-        if !boundary.after.is_empty() {
-            self.apply_actions_inner(boundary.after.clone())?;
+        self.record_timeline_token(&token);
+        self.process_token_through_pipeline(token)
+    }
+
+    fn on_idle(&mut self) -> Result<(), (String, ErrorSource)> {
+        if self.state != RECORDING {
+            return Ok(());
         }
-        self.pump();
+        if !self.stopping {
+            self.stopping = true;
+            self.stop_at = Some(self.sample);
+        }
+        let final_tokens = std::mem::take(&mut self.final_tokens);
+        if !final_tokens.is_empty() {
+            self.discard_pending_whitespace();
+        }
+        self.buffering = true;
+        for (text, t0, t1) in final_tokens {
+            self.process_single_timing(text, t0, t1)?;
+        }
+        while let Some(boundary) = self.boundaries.pop_front() {
+            self.complete_segment(&boundary, false)?;
+        }
+        if self.segment.is_some() {
+            let at = self.stop_at.unwrap_or(self.sample);
+            let stop_boundary = Boundary {
+                at_sample: at,
+                next_tag: None,
+                paragraph_end: true,
+                after: Vec::new(),
+            };
+            self.complete_segment(&stop_boundary, true)?;
+        }
+        self.buffering = false;
+        self.pending_output = None;
         Ok(())
     }
 
     fn complete_segment(
         &mut self,
-        final_text: &str,
-        final_tokens: &[SttToken],
         boundary: &Boundary,
-    ) -> Result<String, (String, ErrorSource)> {
+        stop: bool,
+    ) -> Result<(), (String, ErrorSource)> {
+        if self.segment.is_none() {
+            return Ok(());
+        }
         let seg_id = self.segment.as_ref().unwrap().id;
-        let raw_fed = self.segment.as_ref().unwrap().raw_fed.clone();
-        let mut delta = String::new();
-        if raw_fed.is_empty() {
-            delta = final_text.to_string();
-        } else {
-            let stable = raw_fed.trim().to_string();
-            if final_text.starts_with(&stable) {
-                self.segment
-                    .as_mut()
-                    .unwrap()
-                    .output
-                    .discard_pending_whitespace();
-                delta = final_text[stable.len()..].to_string();
-            } else {
-                let message = format!(
-                    "segment {seg_id} final text revised the typed prefix; leaving already typed text and closing the wrapper"
-                );
-                (self.log)(&message);
-                self.emit_event(
-                    "error",
-                    boundary.at_sample,
-                    error_data(&message, ErrorSource::SttFinal),
-                );
-            }
+        let prev_buffering = self.buffering;
+        if !self.config.stream_output && !prev_buffering {
+            self.buffering = true;
         }
-        let sent_until = self.segment_sent_until;
-        let derived = {
-            let segment = self.segment.as_mut().unwrap();
-            segment
-                .token_builder
-                .feed(&delta, final_tokens, sent_until)
-        };
-        for token in &derived {
-            self.timeline
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .token(token.clone());
-        }
-
-        fn flush_pending(inner: &mut Inner, seg_id: u64, pending: &mut String) {
-            if !pending.is_empty() {
-                let text = std::mem::take(pending);
-                inner.emit_append(Some(seg_id), &text);
-            }
-        }
-
-        fn process_result(
-            inner: &mut Inner,
-            seg_id: u64,
-            tokens: Vec<Token>,
-            actions: Vec<Action>,
-            pending: &mut String,
-        ) -> Result<(), (String, ErrorSource)> {
-            for token in tokens {
-                let formatted = {
-                    let segment = inner.segment.as_mut().unwrap();
-                    segment.output.feed(&token.text)
-                };
-                if !formatted.is_empty() {
-                    pending.push_str(&formatted);
-                }
-            }
-            if !actions.is_empty() {
-                flush_pending(inner, seg_id, pending);
-                inner.apply_actions_inner(actions)?;
-            }
-            Ok(())
-        }
-
-        let mut pending = String::new();
-        for token in derived {
-            let (out, actions) = self.pipeline.feed(token);
-            process_result(self, seg_id, out, actions, &mut pending)?;
+        let buffered = std::mem::take(&mut self.segment.as_mut().unwrap().buffered);
+        for token in buffered {
+            self.record_timeline_token(&token);
+            self.process_token_through_pipeline(token)?;
         }
         let (flushed, flush_actions) = self.pipeline.flush();
-        process_result(self, seg_id, flushed, flush_actions, &mut pending)?;
-        let closing = {
-            let segment = self.segment.as_mut().unwrap();
-            segment.output.finish()
+        self.handle_pipeline_result(flushed, flush_actions)?;
+        let closing = self.segment.as_mut().unwrap().output.finish();
+        let content = self.segment.as_ref().unwrap().output.content();
+        let mut pending = if self.buffering {
+            self.pending_output
+                .take()
+                .map(|(_, buffer)| buffer)
+                .unwrap_or_default()
+        } else {
+            String::new()
         };
-        if !closing.is_empty() {
-            pending.push_str(&closing);
+        pending.push_str(&closing);
+        if content {
+            pending.push_str(if boundary.paragraph_end { "\n\n" } else { " " });
         }
-        Ok(pending)
+        if !pending.is_empty() {
+            self.emit_append(Some(seg_id), &pending);
+        }
+        let (seg_tag, seg_text) = {
+            let segment = self.segment.as_ref().unwrap();
+            (segment.tag.clone(), segment.output.raw().trim().to_string())
+        };
+        let data = value_map(vec![
+            ("segment", json!(seg_id)),
+            ("tag", tag_value(&seg_tag)),
+            ("text", json!(seg_text)),
+            ("paragraph_end", json!(boundary.paragraph_end)),
+            ("next_tag", tag_value(&boundary.next_tag)),
+        ]);
+        self.emit_event("segment_final", boundary.at_sample, data);
+        if stop {
+            self.segment = None;
+            self.boundaries.clear();
+            self.final_tokens.clear();
+            self.stopping = false;
+            self.stop_at = None;
+            self.state = IDLE.to_string();
+            self.input_level = 0.0;
+            self.buffering = false;
+            self.pending_output = None;
+            self.publish_status();
+            let data = value_map(vec![("tag", tag_value(&seg_tag))]);
+            self.emit_event("session_stop", boundary.at_sample, data);
+            (self.log)(&format!("segment {seg_id} committed; session stopped"));
+            if !boundary.after.is_empty() {
+                self.apply_actions_inner(boundary.after.clone())?;
+            }
+            return Ok(());
+        }
+        let next_tag = boundary.next_tag.clone();
+        self.tag = next_tag.clone();
+        self.publish_status();
+        let new_id = self.next_segment_id;
+        self.next_segment_id += 1;
+        self.segment = Some(Segment {
+            id: new_id,
+            tag: next_tag.clone(),
+            output: SegmentOutput::new(next_tag.clone(), self.formatter.clone()),
+            buffered: Vec::new(),
+        });
+        self.buffering = prev_buffering;
+        self.pending_output = None;
+        (self.log)(&format!(
+            "segment {seg_id} committed under tag={}; next tag={}",
+            tag_label(&seg_tag),
+            tag_label(&next_tag)
+        ));
+        if !boundary.after.is_empty() {
+            self.apply_actions_inner(boundary.after.clone())?;
+        }
+        Ok(())
     }
 
-    fn fail(&mut self, message: &str, source: ErrorSource) -> Value {
+    fn on_engine_error(&mut self, message: String, source: ErrorSource) {
+        if source == ErrorSource::SttFinal && self.state == RECORDING {
+            let at = self.stop_at.unwrap_or(self.sample);
+            let data = error_data(&message, source);
+            self.emit_event("error", at, data);
+            return;
+        }
+        if self.state == RECORDING {
+            self.fail_inner(&message, source, false);
+        } else {
+            (self.log)(&format!("stt worker error: {message}"));
+            let at = self.sample;
+            let data = error_data(&message, source);
+            self.emit_event("error", at, data);
+        }
+    }
+
+    fn fail_inner(&mut self, message: &str, source: ErrorSource, log_error: bool) -> Value {
         let segment = self.segment.take();
         if let Some(mut segment) = segment {
-            if !segment.ending {
-                self.engine.stt_cancel(segment.id);
-            }
             let closing = segment.output.finish();
             if !closing.is_empty() {
                 self.emit_append(Some(segment.id), &closing);
             }
         }
-        self.stop_capture();
-        self.feed_buffer.clear();
-        self.queued_audio.clear();
-        self.pending_boundaries.clear();
-        self.next_boundary = None;
+        self.pending_output = None;
+        self.buffering = false;
+        self.boundaries.clear();
+        self.final_tokens.clear();
+        self.stop_at = None;
         self.stopping = false;
-        self.accepting_audio = false;
         self.state = IDLE.to_string();
-        self.tag = Tag::prose();
         self.input_level = 0.0;
         self.clear_silence();
         self.publish_status();
-        (self.log)(&format!("error: {message}"));
-        let at = self.engine.sample();
-        self.emit_event("error", at, error_data(message, source));
+        if log_error {
+            (self.log)(&format!("error: {message}"));
+        }
+        let at = self.sample;
+        let data = error_data(message, source);
+        self.emit_event("error", at, data);
         self.reply(false, Some(message), Map::new())
     }
 
-    fn pump(&mut self) {
-        if self
-            .segment
-            .as_ref()
-            .map(|segment| segment.ending)
-            .unwrap_or(true)
-        {
-            return;
+    fn tag_inner(&mut self, name: &str) -> Result<Value, (String, ErrorSource)> {
+        if name.is_empty() {
+            return Err(("tag must not be empty".to_string(), ErrorSource::Plugin));
         }
-        let seg_id = self.segment.as_ref().unwrap().id;
-        let limit = self.next_boundary.as_ref().map(|b| b.at_sample);
-        while let Some(frame) = self.queued_audio.front().cloned() {
-            if frame.end_sample() <= self.segment_sent_until {
-                self.queued_audio.pop_front();
-                continue;
+        let new_tag = Tag::new(name);
+        if self.state != RECORDING {
+            if self.tag.as_ref() != Some(&new_tag) {
+                self.tag = Some(new_tag);
+                self.publish_status();
+                let data = value_map(vec![("name", json!(name))]);
+                self.emit_event("tag", 0, data);
             }
-            if let Some(limit) = limit {
-                if frame.start_sample >= limit {
-                    break;
-                }
-            }
-            let send_start = frame.start_sample.max(self.segment_sent_until);
-            let send_end = match limit {
-                Some(limit) => frame.end_sample().min(limit),
-                None => frame.end_sample(),
-            };
-            if send_end <= send_start {
-                break;
-            }
-            let data = frame_samples(&frame, send_start, send_end);
-            if !data.is_empty() {
-                self.buffer_audio(seg_id, &data);
-            }
-            self.segment_sent_until = send_end;
-            if send_end >= frame.end_sample() {
-                self.queued_audio.pop_front();
-            } else {
-                let offset = ((send_end - frame.start_sample) as usize) * BYTES_PER_SAMPLE;
-                self.queued_audio.pop_front();
-                self.queued_audio
-                    .push_front(AudioFrame::new(send_end, frame.samples[offset..].to_vec()));
-                break;
-            }
+            return Ok(self.reply(true, None, Map::new()));
         }
-        if let Some(limit) = limit {
-            if self.segment_sent_until >= limit {
-                self.flush_audio(seg_id);
-                let tag = self
-                    .segment
-                    .as_ref()
-                    .map(|segment| segment.tag.as_str().to_string())
-                    .unwrap_or_default();
-                if let Some(segment) = self.segment.as_mut() {
-                    segment.ending = true;
-                }
-                self.engine.stt_end(seg_id);
-                (self.log)(&format!(
-                    "segment {seg_id} ending tag={tag} at={limit}"
-                ));
-            }
+        if self.stopping || self.tag.as_ref() == Some(&new_tag) {
+            return Ok(self.reply(true, None, Map::new()));
         }
-    }
-
-    fn buffer_audio(&mut self, segment_id: u64, data: &[u8]) {
-        self.feed_buffer.extend_from_slice(data);
-        let feed_ms = self.config.stt_feed_ms.max(1) as usize;
-        let feed_bytes = feed_ms
-            .saturating_mul(SAMPLE_RATE as usize)
-            .saturating_mul(BYTES_PER_SAMPLE)
-            / 1000;
-        if self.feed_buffer.len() >= feed_bytes {
-            self.engine.stt_feed(segment_id, &self.feed_buffer);
-            self.feed_buffer.clear();
+        let at = self.sample;
+        self.tag = Some(new_tag.clone());
+        self.publish_status();
+        let data = value_map(vec![("name", json!(name))]);
+        self.emit_event("tag", at, data);
+        if self.segment.is_some() {
+            self.boundaries.push_back(Boundary {
+                at_sample: at,
+                next_tag: Some(new_tag),
+                paragraph_end: false,
+                after: Vec::new(),
+            });
         }
-    }
-
-    fn flush_audio(&mut self, segment_id: u64) {
-        if !self.feed_buffer.is_empty() {
-            self.engine.stt_feed(segment_id, &self.feed_buffer);
-            self.feed_buffer.clear();
-        }
+        Ok(self.reply(true, None, Map::new()))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1190,7 +1181,6 @@ mod tests {
     use serde_json::{json, Map, Value};
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct RecordingSink {
@@ -1555,7 +1545,7 @@ mod tests {
     }
 
     fn make_with<F: FnOnce(&mut CoreConfig)>(
-        live_typing: bool,
+        stream_output: bool,
         plugins: Vec<Box<dyn Transformer>>,
         configure: F,
     ) -> Harness {
@@ -1573,7 +1563,7 @@ mod tests {
             stt_right_ms: 1040,
             stt_backend: "auto".to_string(),
             stt_perf_log: false,
-            live_typing,
+            stream_output,
             silence_threshold: 0.05,
             silence_tick_ms: 250,
         };
@@ -1796,7 +1786,7 @@ mod tests {
         let h = make();
         assert_eq!(
             h.daemon.status(),
-            json!({"ok": true, "state": "idle", "tag": "prose", "input_level": 0.0})
+            json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0})
         );
     }
 
@@ -1827,7 +1817,7 @@ mod tests {
         assert_eq!(names, vec!["session_start", "session_toggle"]);
         assert_eq!(events[0].data, {
             let mut m = Map::new();
-            m.insert("tag".to_string(), json!("prose"));
+            m.insert("tag".to_string(), Value::Null);
             m
         });
         assert_eq!(events[1].data, {
@@ -1881,7 +1871,7 @@ mod tests {
         h.stt.final_text("hello world");
         assert_eq!(h.rendered(), "hello world\n\n");
         assert_eq!(h.daemon.status()["state"], json!("idle"));
-        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+        assert_eq!(h.daemon.status()["tag"], Value::Null);
         assert_eq!(
             h.ops(),
             vec![
@@ -1898,7 +1888,7 @@ mod tests {
     }
 
     #[test]
-    fn live_typing_off_types_at_final() {
+    fn stream_output_off_types_at_final() {
         let h = make_with(false, Vec::new(), |_| {});
         h.start();
         h.capture.emit(8000);
@@ -1914,7 +1904,8 @@ mod tests {
         let h = make();
         h.start();
         h.capture.emit(8000);
-        assert_eq!(h.stt.samples()[&0], 8000);
+        h.stt.update("Hi");
+        assert_eq!(h.rendered(), "Hi");
         h.daemon.apply_actions(vec![Action::Boundary {
             paragraph_end: false,
             next_tag: None,
@@ -1923,18 +1914,20 @@ mod tests {
                 args: value_map(vec![("number", json!(1))]),
             }],
         }]);
+        assert!(!h.ops().iter().any(|op| matches!(op, OutputOp::Command { .. })));
         h.capture.emit(1280);
-        assert_eq!(h.stt.samples()[&0], 8000);
-        h.stt.final_text("Hi");
-        assert_eq!(h.stt.samples()[&1], 1280);
-        assert_eq!(h.rendered(), "Hi ");
-        assert_eq!(
-            h.ops().last(),
-            Some(&OutputOp::Command {
-                name: "type_marker".to_string(),
-                args: json!({"number": 1})
-            })
-        );
+        h.stt.update("Hi there");
+        assert_eq!(h.rendered(), "Hi there");
+        let ops = h.ops();
+        let command_index = ops
+            .iter()
+            .position(|op| matches!(op, OutputOp::Command { name, .. } if name == "type_marker"))
+            .expect("after command");
+        assert!(ops[command_index + 1..]
+            .iter()
+            .any(|op| matches!(op, OutputOp::Append { text, .. } if text.contains("there"))));
+        assert_eq!(h.stt.samples().len(), 1);
+        assert_eq!(h.stt.samples()[&0], 9280);
         assert_eq!(h.daemon.status()["state"], json!("recording"));
     }
 
@@ -1946,15 +1939,13 @@ mod tests {
         h.stt.update("Hello");
         h.daemon.tag("comment");
         h.capture.emit(1280);
-        h.stt.final_text("Hello.");
-        assert_eq!(h.rendered(), "Hello. ");
-        h.stt.update("note");
-        assert_eq!(h.rendered(), "Hello. <!-- note");
+        h.stt.update("Hello note");
+        assert_eq!(h.rendered(), "Hello <!-- note");
         h.daemon.session_toggle();
-        h.stt.final_text("note.");
-        assert_eq!(h.rendered(), "Hello. <!-- note. -->\n\n");
+        h.stt.final_text("Hello note.");
+        assert_eq!(h.rendered(), "Hello <!-- note. -->\n\n");
         assert_eq!(h.daemon.status()["state"], json!("idle"));
-        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+        assert_eq!(h.daemon.status()["tag"], json!("comment"));
         let stops: Vec<_> = h
             .events()
             .into_iter()
@@ -1963,80 +1954,54 @@ mod tests {
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0].at_sample, 9280);
         assert_eq!(stops[0].state, "idle");
-        assert_eq!(stops[0].tag, crate::formatting::Tag::prose());
+        assert_eq!(stops[0].tag, Some(crate::formatting::Tag::new("comment")));
         assert_eq!(stops[0].data["tag"], json!("comment"));
     }
 
     #[test]
-    fn end_paragraph_break_and_continues_prose() {
+    fn no_default_tag_is_plain_and_persists_after_stop() {
         let h = make();
-        h.daemon.tag("thought");
-        h.start();
-        h.capture.emit(8000);
-        h.stt.update("a");
-        h.daemon.end_paragraph();
-        h.stt.final_text("a*");
-        assert_eq!(h.rendered(), "*a\\**\n\n");
-        assert_eq!(h.daemon.status()["state"], json!("recording"));
-        assert_eq!(h.daemon.status()["tag"], json!("prose"));
-    }
-
-    #[test]
-    fn default_prose_tag_is_plain_and_resets_after_stop() {
-        let h = make();
-        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+        assert_eq!(h.daemon.status()["tag"], Value::Null);
         h.start();
         let start = h
             .events()
             .into_iter()
             .find(|e| e.name == "session_start")
             .unwrap();
-        assert_eq!(start.data["tag"], json!("prose"));
+        assert_eq!(start.data["tag"], Value::Null);
         h.capture.emit(8000);
         h.stt.update("hello");
         assert_eq!(h.rendered(), "hello");
         h.daemon.tag("thought");
         h.capture.emit(1280);
-        h.stt.final_text("hello");
-        assert_eq!(h.rendered(), "hello ");
-        h.stt.update("aside");
+        h.stt.update("hello aside");
         assert_eq!(h.rendered(), "hello *aside");
         h.daemon.session_toggle();
-        h.stt.final_text("aside");
+        h.stt.final_text("hello aside");
         assert_eq!(h.rendered(), "hello *aside*\n\n");
         assert_eq!(h.daemon.status()["state"], json!("idle"));
-        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+        assert_eq!(h.daemon.status()["tag"], json!("thought"));
     }
 
     #[test]
-    fn end_paragraph_resets_next_segment_to_plain_prose() {
+    fn plugin_free_plain_dictation() {
         let h = make();
-        h.daemon.tag("thought");
         h.start();
         h.capture.emit(8000);
-        h.stt.update("one");
-        h.daemon.end_paragraph();
-        h.stt.final_text("one");
-        assert_eq!(h.rendered(), "*one*\n\n");
-        assert_eq!(h.daemon.status()["tag"], json!("prose"));
-        h.capture.emit(1280);
-        h.stt.update_for(1, "two", Vec::new());
-        assert_eq!(h.rendered(), "*one*\n\ntwo");
+        h.stt.update("plain text");
         h.daemon.session_toggle();
-        h.stt.final_text("two");
-        assert_eq!(h.rendered(), "*one*\n\ntwo\n\n");
-        assert_eq!(h.daemon.status()["state"], json!("idle"));
-        assert_eq!(h.daemon.status()["tag"], json!("prose"));
-    }
-
-    #[test]
-    fn end_paragraph_while_idle_leaves_tag_unchanged() {
-        let h = make();
-        h.daemon.tag("thought");
-        let before = h.events().len();
-        assert_eq!(h.daemon.end_paragraph()["ok"], json!(true));
-        assert_eq!(h.daemon.status()["tag"], json!("thought"));
-        assert_eq!(h.events().len(), before);
+        h.stt.final_text("plain text.");
+        assert_eq!(h.rendered(), "plain text.\n\n");
+        assert_eq!(h.daemon.status()["tag"], Value::Null);
+        let payload = h.timeline_payload();
+        assert_eq!(payload["tokens"][0]["tag"], Value::Null);
+        let start = payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["name"] == "session_start")
+            .unwrap();
+        assert_eq!(start["data"]["tag"], Value::Null);
     }
 
     #[test]
@@ -2053,18 +2018,18 @@ mod tests {
                 args: value_map(vec![("number", json!(1))]),
             }],
         }]);
-        h.stt.final_text("Hello.");
-        assert_eq!(h.rendered(), "Hello. ");
-        assert_eq!(
-            h.ops().last(),
-            Some(&OutputOp::Command {
-                name: "type_marker".to_string(),
-                args: json!({"number": 1})
-            })
-        );
         h.capture.emit(1280);
-        h.stt.update_for(1, "Next", Vec::new());
-        assert_eq!(h.rendered(), "Hello. Next");
+        h.stt.update("Hello Next");
+        assert_eq!(h.daemon.status()["state"], json!("recording"));
+        let ops = h.ops();
+        let command_index = ops
+            .iter()
+            .position(|op| matches!(op, OutputOp::Command { name, .. } if name == "type_marker"))
+            .expect("after command");
+        assert!(ops[command_index + 1..]
+            .iter()
+            .any(|op| matches!(op, OutputOp::Append { text, .. } if text.contains("Next"))));
+        assert_eq!(h.rendered(), "Hello Next");
     }
 
     #[test]
@@ -2080,8 +2045,9 @@ mod tests {
                 text: "[after]".to_string(),
             }],
         }]);
-        h.stt.final_text("Hello.");
-        assert_eq!(h.rendered(), "Hello. [after]");
+        h.capture.emit(1280);
+        h.stt.update("Hello world");
+        assert_eq!(h.rendered(), "Hello [after] world");
         assert!(!h.log_contains("append action ignored"));
     }
 
@@ -2090,20 +2056,18 @@ mod tests {
         let h = make();
         h.start();
         h.capture.emit(8000);
+        h.stt.update("one");
         h.daemon.apply_actions(vec![Action::Boundary {
             paragraph_end: false,
             next_tag: None,
             after: Vec::new(),
         }]);
         h.daemon.tag("comment");
-        h.stt.final_text("one");
-        assert_eq!(h.rendered(), "one ");
-        h.stt.final_text("");
-        assert_eq!(h.daemon.status()["tag"], json!("comment"));
         h.capture.emit(1280);
-        h.stt.update_for(2, "two", Vec::new());
+        h.stt.update("one two");
+        assert_eq!(h.daemon.status()["tag"], json!("comment"));
         h.daemon.session_toggle();
-        h.stt.final_for_text(2, "two");
+        h.stt.final_text("one two");
         assert_eq!(h.rendered(), "one <!-- two -->\n\n");
     }
 
@@ -2152,7 +2116,7 @@ mod tests {
         assert_eq!(h.rendered(), "bye\n\n");
         assert_eq!(
             h.daemon.status(),
-            json!({"ok": true, "state": "idle", "tag": "prose", "input_level": 0.0})
+            json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0})
         );
         assert_eq!(h.stt.calls().last(), Some(&SttCall::End(0)));
     }
@@ -2175,9 +2139,7 @@ mod tests {
             .collect();
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].data["source"], json!("stt-final"));
-        assert!(h.log_contains(
-            "segment 1 final text revised the typed prefix; leaving already typed text and closing the wrapper"
-        ));
+        assert!(h.log_contains("final text revised the typed prefix"));
         assert_eq!(h.daemon.status()["state"], json!("idle"));
     }
 
@@ -2213,7 +2175,6 @@ mod tests {
         h.stt.final_for_text(99, "old");
         assert_eq!(h.rendered(), "");
         assert_eq!(h.daemon.status()["state"], json!("recording"));
-        assert!(h.log_contains("ignoring final text for stale segment 99"));
     }
 
     #[test]
@@ -2258,7 +2219,7 @@ mod tests {
         h.stt.update("Hi");
         h.daemon.fatal_plugin_failure("wtype failed".to_string());
         assert_eq!(h.daemon.status()["state"], json!("idle"));
-        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+        assert_eq!(h.daemon.status()["tag"], Value::Null);
         assert!(!h.capture.is_running());
         let errors: Vec<_> = h
             .events()
@@ -2340,14 +2301,14 @@ mod tests {
     }
 
     #[test]
-    fn live_typing_false_runs_plugins_on_final() {
+    fn stream_output_off_runs_plugins_on_final() {
         let h = make_with(false, vec![Box::new(Upper)], |_| {});
         h.start();
         h.capture.emit(16000);
-        h.stt.update("helo");
+        h.stt.update("hello");
         assert_eq!(h.rendered(), "");
         h.daemon.session_toggle();
-        h.stt.final_text("Hello.");
+        h.stt.final_text("hello.");
         assert_eq!(h.rendered(), "HELLO.\n\n");
         assert!(!h.events().iter().any(|e| e.name == "error"));
     }
@@ -2454,15 +2415,15 @@ mod tests {
         h.capture.emit(8000);
         h.stt.update("marker ");
         assert_eq!(h.daemon.status()["state"], json!("recording"));
-        h.stt.final_text("marker ");
+        h.capture.emit(1280);
+        h.stt.update("marker next");
         assert_eq!(h.daemon.status()["state"], json!("recording"));
-        assert_eq!(
-            h.ops().last(),
-            Some(&OutputOp::Command {
-                name: "type_marker".to_string(),
-                args: json!({"number": 1})
-            })
-        );
+        let ops = h.ops();
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            OutputOp::Command { name, args }
+                if name == "type_marker" && *args == json!({"number": 1})
+        )));
     }
 
     #[test]
@@ -2635,9 +2596,10 @@ mod tests {
         let h = make();
         h.start();
         h.capture.emit(8000);
+        h.stt.update("one");
         h.daemon.tag("comment");
         h.capture.emit(1280);
-        h.stt.final_text("one");
+        h.stt.update("one two");
         let payload = h.timeline_payload();
         let events = payload["events"].as_array().unwrap();
         let finals: Vec<_> = events
@@ -2652,8 +2614,9 @@ mod tests {
                 "at_ms": 500.0,
                 "data": {
                     "segment": 0,
-                    "tag": "prose",
+                    "tag": null,
                     "text": "one",
+                    "paragraph_end": false,
                     "next_tag": "comment",
                 }
             })]
@@ -2689,7 +2652,7 @@ mod tests {
         h.daemon.fatal_plugin_failure("wtype failed".to_string());
         assert!(!h.capture.is_running());
         assert_eq!(h.daemon.status()["state"], json!("idle"));
-        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+        assert_eq!(h.daemon.status()["tag"], json!("thought"));
         assert_eq!(h.rendered(), "*hello*");
         assert_eq!(
             h.ops().last(),
@@ -2707,6 +2670,9 @@ mod tests {
         assert_eq!(errors[0].data["message"], json!("wtype failed"));
         assert_eq!(errors[0].data["source"], json!("plugin"));
         assert_eq!(h.daemon.status()["ok"], json!(true));
+        assert_eq!(h.daemon.session_toggle()["ok"], json!(true));
+        assert_eq!(h.daemon.status()["state"], json!("recording"));
+        assert!(h.capture.is_running());
     }
 
     #[test]
@@ -2827,7 +2793,10 @@ mod tests {
     fn silence_action_emits_silence_event() {
         let h = make();
         h.daemon
-            .apply_actions(vec![Action::Silence { duration_ms: Some(420) }]);
+            .apply_actions(vec![Action::Event {
+                name: "silence".to_string(),
+                data: value_map(vec![("duration_ms", json!(420))]),
+            }]);
         let events: Vec<Event> = h
             .events()
             .into_iter()
@@ -2861,4 +2830,171 @@ mod tests {
             .iter()
             .any(|event| event["name"] == json!("tag")));
     }
+
+    #[test]
+    fn label_at_sample_records_tag_event_and_boundary() {
+        let h = make();
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("one");
+        h.daemon.tag("thought");
+        assert_eq!(h.daemon.status()["tag"], json!("thought"));
+        let tag_event = h
+            .events()
+            .into_iter()
+            .find(|event| event.name == "tag")
+            .expect("tag event");
+        assert_eq!(tag_event.at_sample, 8000);
+        assert_eq!(tag_event.data["name"], json!("thought"));
+        h.capture.emit(1280);
+        h.stt.update("one two");
+        assert_eq!(h.rendered(), "one *two");
+        let payload = h.timeline_payload();
+        let final_segment = payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["name"] == "segment_final")
+            .unwrap();
+        assert_eq!(final_segment["at_sample"], json!(8000));
+        assert_eq!(final_segment["data"]["tag"], Value::Null);
+        assert_eq!(final_segment["data"]["next_tag"], json!("thought"));
+    }
+
+    #[test]
+    fn label_change_and_no_change_control_boundaries() {
+        let h = make();
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("one");
+        h.daemon.tag("thought");
+        h.daemon.tag("thought");
+        let tag_events = h
+            .events()
+            .into_iter()
+            .filter(|event| event.name == "tag")
+            .count();
+        assert_eq!(tag_events, 1);
+        h.capture.emit(1280);
+        h.stt.update("one two");
+        assert_eq!(h.rendered(), "one *two");
+        let payload = h.timeline_payload();
+        let finals = payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["name"] == "segment_final")
+            .count();
+        assert_eq!(finals, 1);
+
+        h.daemon.tag("comment");
+        h.capture.emit(1280);
+        h.stt.update("one two three");
+        assert_eq!(h.rendered(), "one *two* <!-- three");
+        let payload = h.timeline_payload();
+        let tag_names: Vec<_> = payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["name"] == "tag")
+            .map(|event| event["data"]["name"].clone())
+            .collect();
+        assert_eq!(tag_names, vec![json!("thought"), json!("comment")]);
+    }
+
+    #[test]
+    fn stream_output_off_emits_at_segment_end() {
+        let h = make_with(false, Vec::new(), |_| {});
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("Hello");
+        assert_eq!(h.rendered(), "");
+        h.daemon.tag("comment");
+        h.capture.emit(1280);
+        h.stt.update("Hello note");
+        assert_eq!(h.rendered(), "Hello ");
+        h.daemon.session_toggle();
+        h.stt.final_text("Hello note.");
+        assert_eq!(h.rendered(), "Hello <!-- note. -->\n\n");
+    }
+
+    #[test]
+    fn generic_boundary_paragraph_end_is_metadata_not_a_tag_reset() {
+        let h = make();
+        h.daemon.tag("thought");
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("one");
+        h.daemon.apply_actions(vec![Action::Boundary {
+            paragraph_end: true,
+            next_tag: None,
+            after: Vec::new(),
+        }]);
+        h.capture.emit(1280);
+        h.stt.update("one two");
+        assert_eq!(h.rendered(), "*one*\n\n*two");
+        assert_eq!(h.daemon.status()["tag"], json!("thought"));
+        let payload = h.timeline_payload();
+        let final_segment = payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["name"] == "segment_final")
+            .unwrap();
+        assert_eq!(final_segment["data"]["paragraph_end"], json!(true));
+        assert_eq!(final_segment["data"]["next_tag"], json!("thought"));
+        h.daemon.session_toggle();
+        h.stt.final_text("one two");
+        assert_eq!(h.rendered(), "*one*\n\n*two*\n\n");
+        assert_eq!(h.daemon.status()["tag"], json!("thought"));
+    }
+
+    #[test]
+    fn generic_named_event_action_records_at_sample() {
+        let h = make();
+        h.start();
+        h.capture.emit(8000);
+        h.daemon.apply_actions(vec![Action::Event {
+            name: "custom_event".to_string(),
+            data: value_map(vec![("value", json!(7))]),
+        }]);
+        let payload = h.timeline_payload();
+        let event = payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["name"] == "custom_event")
+            .expect("custom event in timeline");
+        assert_eq!(event["at_sample"], json!(8000));
+        assert_eq!(event["data"], json!({"value": 7}));
+        let sink_event = h
+            .events()
+            .into_iter()
+            .find(|event| event.name == "custom_event")
+            .expect("custom event forwarded");
+        assert_eq!(sink_event.at_sample, 8000);
+        assert_eq!(sink_event.data["value"], json!(7));
+    }
+
+    #[test]
+    fn edit_barrier_stays_within_the_open_segment() {
+        let h = make();
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("one");
+        h.daemon.apply_actions(vec![Action::Boundary {
+            paragraph_end: false,
+            next_tag: None,
+            after: Vec::new(),
+        }]);
+        h.capture.emit(1280);
+        h.stt.update("one two");
+        assert_eq!(h.rendered(), "one two");
+        h.daemon.apply_actions(vec![Action::Remove { count: 3 }]);
+        assert_eq!(h.rendered(), "one ");
+        h.daemon.apply_actions(vec![Action::Remove { count: 4 }]);
+        assert_eq!(h.rendered(), "one ");
+        assert!(h.log_contains("remove action ignored"));
+    }
+
 }

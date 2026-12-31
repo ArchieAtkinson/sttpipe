@@ -65,7 +65,7 @@ pub struct Config {
     pub stt_left_ms: i64,
     pub stt_chunk_ms: i64,
     pub stt_right_ms: i64,
-    pub live_typing: bool,
+    pub stream_output: bool,
     pub niri_config_path: PathBuf,
     pub overlay_binds: Option<Vec<OverlayBind>>,
     pub plugin_dir: PathBuf,
@@ -347,7 +347,7 @@ fn default_config(env: &Env) -> Config {
         stt_left_ms: 5600,
         stt_chunk_ms: 1040,
         stt_right_ms: 1040,
-        live_typing: true,
+        stream_output: true,
         niri_config_path,
         overlay_binds: None,
         plugin_dir: config_home.join("voice-bridge").join("plugins"),
@@ -608,8 +608,8 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
             }
         }
     }
-    if let Some(value) = bool_field(data, "live_typing")? {
-        config.live_typing = value;
+    if let Some(value) = bool_field(data, "stream_output")? {
+        config.stream_output = value;
     }
     if let Some(value) = bool_field(data, "stt_perf_log")? {
         config.stt_perf_log = value;
@@ -674,7 +674,7 @@ impl Config {
             "stt_left_ms": self.stt_left_ms,
             "stt_chunk_ms": self.stt_chunk_ms,
             "stt_right_ms": self.stt_right_ms,
-            "live_typing": self.live_typing,
+            "stream_output": self.stream_output,
             "niri_config_path": self.niri_config_path.to_string_lossy().into_owned(),
             "overlay_binds": overlay_binds,
             "plugin_dir": self.plugin_dir.to_string_lossy().into_owned(),
@@ -690,8 +690,8 @@ impl Config {
         })
     }
 
-    pub fn core_config(&self) -> crate::daemon::CoreConfig {
-        use crate::daemon::{CoreConfig, SttStreamMode};
+    pub fn core_config(&self) -> crate::dictation::CoreConfig {
+        use crate::dictation::{CoreConfig, SttStreamMode};
         CoreConfig {
             socket_path: self.socket_path.clone(),
             capture_bin: self.capture_bin.clone(),
@@ -710,7 +710,7 @@ impl Config {
             stt_right_ms: self.stt_right_ms,
             stt_backend: self.stt_backend.clone(),
             stt_perf_log: self.stt_perf_log,
-            live_typing: self.live_typing,
+            stream_output: self.stream_output,
             silence_threshold: self.silence_threshold as f32,
             silence_tick_ms: self.silence_tick_ms.max(1) as u64,
         }
@@ -813,7 +813,7 @@ mod tests {
             (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms),
             (5600, 1040, 1040)
         );
-        assert!(config.live_typing);
+        assert!(config.stream_output);
         assert_eq!(
             config.niri_config_path,
             root.join("home").join(".config").join("niri").join("config.kdl")
@@ -833,7 +833,7 @@ mod tests {
              model_path = \"~/model.gguf\"\n\
              capture_target = \"alsa_input.usb-mic\"\n\
              player_cmd = [\"paplay\"]\n\
-             live_typing = true\n\
+             stream_output = true\n\
              stt_stream_mode = \"buffered\"\n\
              stt_att_right = 13\n\
              stt_feed_ms = 80\n\
@@ -849,7 +849,7 @@ mod tests {
         assert_eq!(config.model_path, root.join("home").join("model.gguf"));
         assert_eq!(config.capture_target.as_deref(), Some("alsa_input.usb-mic"));
         assert_eq!(config.player_cmd, vec!["paplay".to_string()]);
-        assert!(config.live_typing);
+        assert!(config.stream_output);
         assert_eq!(config.stt_stream_mode, "buffered");
         assert_eq!(config.stt_att_right, 13);
         assert_eq!(config.stt_feed_ms, 80);
@@ -1168,7 +1168,7 @@ mod tests {
             "stt_left_ms",
             "stt_chunk_ms",
             "stt_right_ms",
-            "live_typing",
+            "stream_output",
             "niri_config_path",
             "overlay_binds",
             "plugin_dir",
@@ -1188,7 +1188,7 @@ mod tests {
         assert_eq!(view["plugins"], json!(["markdown", "helix", "hooks", "cues"]));
         assert_eq!(view["player_cmd"], json!(["pw-play"]));
         assert_eq!(view["stt_stream_mode"], json!("cache_aware"));
-        assert_eq!(view["live_typing"], json!(true));
+        assert_eq!(view["stream_output"], json!(true));
     }
 
     #[test]

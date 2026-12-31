@@ -25,7 +25,6 @@ pub enum OutputOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
     Tag(String),
-    EndParagraph,
     SessionToggle,
 }
 
@@ -49,7 +48,7 @@ pub struct Event {
     pub name: String,
     pub at_sample: i64,
     pub state: String,
-    pub tag: Tag,
+    pub tag: Option<Tag>,
     pub data: Map<String, Value>,
     pub timeline: Value,
 }
@@ -59,7 +58,7 @@ impl Event {
         name: impl Into<String>,
         at_sample: i64,
         state: impl Into<String>,
-        tag: Tag,
+        tag: impl Into<Option<Tag>>,
         data: Map<String, Value>,
         timeline: Value,
     ) -> Self {
@@ -67,7 +66,7 @@ impl Event {
             name: name.into(),
             at_sample,
             state: state.into(),
-            tag,
+            tag: tag.into(),
             data,
             timeline,
         }
@@ -77,7 +76,7 @@ impl Event {
         name: impl Into<String>,
         at_sample: i64,
         state: impl Into<String>,
-        tag: Tag,
+        tag: impl Into<Option<Tag>>,
         data: Map<String, Value>,
         timeline: Value,
     ) -> Self {
@@ -110,8 +109,9 @@ pub enum Action {
         next_tag: Option<String>,
         after: Vec<Action>,
     },
-    Silence {
-        duration_ms: Option<u64>,
+    Event {
+        name: String,
+        data: Map<String, Value>,
     },
 }
 
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(event.name, "session_toggle");
         assert_eq!(event.at_sample, 16);
         assert_eq!(event.state, "recording");
-        assert_eq!(event.tag, crate::tag::Tag::prose());
+        assert_eq!(event.tag, Some(crate::tag::Tag::prose()));
         assert_eq!(event.data, data);
         assert_eq!(event.timeline, timeline);
 
