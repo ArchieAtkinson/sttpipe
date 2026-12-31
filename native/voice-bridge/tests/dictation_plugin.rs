@@ -212,6 +212,81 @@ fn dictation_reset_to_prose_on_stop_and_idle_error() {
     assert!(harness.sink.actions().is_empty());
 }
 
+fn set_prose_action() -> Action {
+    Action::Trigger {
+        command: "tag".to_string(),
+        args: [("name".to_string(), json!("prose"))]
+            .into_iter()
+            .collect(),
+    }
+}
+
+#[test]
+fn dictation_preserves_explicit_idle_tag_at_session_start() {
+    let dir = temp_dir("idle-selected-tag");
+    let harness = Harness::new(&dir);
+    let mut tag_data = JsonMap::new();
+    tag_data.insert("name".to_string(), json!("thought"));
+    harness.send_event(event(
+        "tag",
+        "idle",
+        Some(Tag::new("thought")),
+        tag_data,
+    ));
+    assert!(harness.sink.actions().is_empty());
+
+    let mut start_data = JsonMap::new();
+    start_data.insert("tag".to_string(), json!("thought"));
+    harness.send_event(event(
+        "session_start",
+        "recording",
+        Some(Tag::new("thought")),
+        start_data,
+    ));
+    assert!(
+        harness.sink.actions().is_empty(),
+        "idle-selected tag must survive session start"
+    );
+}
+
+#[test]
+fn dictation_fast_stop_start_without_idle_tag_resets_to_prose() {
+    let dir = temp_dir("fast-stop-start");
+    let harness = Harness::new(&dir);
+    let mut tag_data = JsonMap::new();
+    tag_data.insert("name".to_string(), json!("thought"));
+    harness.send_event(event(
+        "tag",
+        "recording",
+        Some(Tag::new("thought")),
+        tag_data,
+    ));
+    harness.send_event(event(
+        "session_stop",
+        "idle",
+        Some(Tag::new("thought")),
+        JsonMap::new(),
+    ));
+    let after_stop = harness.sink.actions();
+    assert_eq!(after_stop, vec![set_prose_action()]);
+
+    let mut start_data = JsonMap::new();
+    start_data.insert("tag".to_string(), json!("thought"));
+    harness.send_event(event(
+        "session_start",
+        "recording",
+        Some(Tag::new("thought")),
+        start_data,
+    ));
+    let after_start = harness.sink.actions();
+    assert_eq!(after_start.len(), 2, "{after_start:?}");
+    assert_eq!(
+        after_start.last(),
+        Some(&set_prose_action()),
+        "a leftover mid-session tag must reset even if the stop reset was lost"
+    );
+}
+
 #[test]
 fn dictation_end_paragraph_command_breaks_and_resumes_prose() {
     let dir = temp_dir("end-paragraph");

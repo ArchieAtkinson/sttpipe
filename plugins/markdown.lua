@@ -147,6 +147,9 @@ local function on_event(event)
     elseif action == "stop" then
       stopping = true
     end
+  elseif kind == "error" and event.state == "idle" then
+    stopping = false
+    pending_marker = nil
   elseif kind == "segment_final" then
     if pending_marker ~= nil then
       local number = pending_marker

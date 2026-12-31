@@ -356,6 +356,11 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     let Some(data) = value.as_table() else {
         return Err(ConfigError("config root must be a table".to_string()));
     };
+    if data.contains_key("live_typing") {
+        return Err(ConfigError(
+            "live_typing was renamed to stream_output; use stream_output instead".to_string(),
+        ));
+    }
 
     for key in [
         "socket_path",
@@ -1175,6 +1180,16 @@ mod tests {
         let empty_env = fixture(&empty_root);
         let empty = load_config(Some(&empty_root.join("missing.toml")), &empty_env).unwrap();
         assert_eq!(empty.config_view(&empty_env)["plugin_config"], json!({}));
+    }
+
+    #[test]
+    fn old_live_typing_key_is_rejected_with_migration_hint() {
+        let root = temp_dir("live-typing");
+        let env = fixture(&root);
+        let path = write_config(&root, "live_typing = false\n");
+        let err = load_config(Some(&path), &env).unwrap_err();
+        assert!(err.0.contains("live_typing"), "{err}");
+        assert!(err.0.contains("stream_output"), "{err}");
     }
 
     #[test]

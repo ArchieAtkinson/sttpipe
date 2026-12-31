@@ -1187,5 +1187,17 @@ mod tests {
             dispatch_request(&daemon, serde_json::json!({"cmd": "tag", "tag": 3})),
             serde_json::json!({"ok": false, "error": "tag must be a string"})
         );
+        let empty_tag = dispatch_request(&daemon, serde_json::json!({"cmd": "tag", "tag": ""}));
+        assert_eq!(empty_tag["ok"], serde_json::json!(false));
+        assert_eq!(empty_tag["error"], serde_json::json!("tag must not be empty"));
+        let empty_command_tag = dispatch_request(
+            &daemon,
+            serde_json::json!({"cmd": "command", "name": "tag", "args": {"name": ""}}),
+        );
+        assert_eq!(empty_command_tag["ok"], serde_json::json!(false));
+        assert_eq!(
+            empty_command_tag["error"],
+            serde_json::json!("tag must not be empty")
+        );
     }
 }

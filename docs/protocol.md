@@ -18,7 +18,7 @@ There are two error reply shapes. Protocol-level failures (malformed JSON, unkno
 | `timeline` | `{"cmd":"timeline"}` | `{"ok":true,"events":[...],"tokens":[...]}`. Timeline events have `{name, at_sample, at_ms, data}` (no `type`, `state` or `tag`). Timeline tokens have `{text, segment, tag, t0_sample, t1_sample, t0_ms, t1_ms}` (no `type`). |
 | `display` | `{"cmd":"display"}` | `{"ok":true,"items":{...}}`: plugin-published display items only. |
 | `session-toggle` | `{"cmd":"session-toggle"}` | Status reply. |
-| `tag` | `{"cmd":"tag","tag":"<name>"}` | Status reply. An empty tag is rejected. |
+| `tag` | `{"cmd":"tag","tag":"<name>"}` | Status reply. An empty tag is rejected with `ok:false` and `tag must not be empty`; it leaves any active session and the current tag unchanged. |
 | `command` | `{"cmd":"command","name":"<name>","args":{...}}` | Status reply. `name` is required and non-empty; `args` is optional, `null` is accepted as `{}`, and any other non-object value is rejected. Toolkit commands include `session-toggle` and `tag` (`args.name`); all other names are forwarded to plugins. Direct socket/CLI `session-toggle` is synchronous and waits for session-start event actions before replying; plugin-triggered `session-toggle` actions use the daemon control queue (start asynchronous, stop synchronous) as described in `docs/api.md`. |
 | `subscribe` | `{"cmd":"subscribe","topics":["events","tokens","output"]}` | `{"ok":true,"topics":[...]}` acknowledgement, then stream messages. |
 

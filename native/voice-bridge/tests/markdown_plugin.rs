@@ -289,6 +289,36 @@ fn failing_formatter_disables_and_falls_back_to_plain() {
 }
 
 #[test]
+fn idle_error_clears_stopping_and_pending_marker() {
+    let dir = temp_dir("error-idle");
+    let harness = Harness::new(&dir);
+    harness.event("session_start", "recording", "prose", JsonMap::new());
+    assert!(harness.dispatcher.drain(Duration::from_secs(2)));
+    let _ = harness.command("marker");
+    harness.event("error", "idle", "prose", JsonMap::new());
+    assert!(harness.dispatcher.drain(Duration::from_secs(2)));
+
+    // The failed session's pending marker must not log on a later segment_final.
+    let mut data = JsonMap::new();
+    data.insert("tag".to_string(), json!("prose"));
+    data.insert("text".to_string(), json!("stale"));
+    harness.event("segment_final", "idle", "prose", data);
+    assert!(harness.dispatcher.drain(Duration::from_secs(2)));
+    assert!(harness.markers().is_empty());
+
+    // An idle error also clears stopping, so a marker command works again.
+    let actions = harness.command("marker");
+    assert!(matches!(
+        actions.last(),
+        Some(Action::Command { name, .. }) if name == "type_marker"
+    ));
+    assert!(harness
+        .markers()
+        .lines()
+        .any(|line| line.ends_with(" [prose] \u{2014} (no utterance)")));
+}
+
+#[test]
 fn marker_empty_segment_logs_no_utterance() {
     let dir = temp_dir("empty");
     let harness = Harness::new(&dir);

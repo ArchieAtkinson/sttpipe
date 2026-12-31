@@ -706,6 +706,11 @@ impl Daemon {
             if inner.closed {
                 return inner.reply(false, Some("daemon is closed"), Map::new());
             }
+            if name.is_empty() {
+                // Invalid input is a validation error, not a session failure:
+                // keep an active recording (and its tag) undisturbed.
+                return inner.reply(false, Some("tag must not be empty"), Map::new());
+            }
             match inner.tag_inner(name) {
                 Ok(reply) => (false, reply),
                 Err((message, source)) => {
@@ -1305,7 +1310,7 @@ impl Inner {
                 let segment_tag = segment.tag.clone();
                 let mut replacement = Vec::new();
                 for (text, t0, t1) in timings {
-                    if start == 0 || t0 >= start || t1 > start {
+                    if start == 0 || t0 >= start {
                         replacement.push(Token {
                             text,
                             segment: segment_id,
@@ -2760,7 +2765,27 @@ mod tests {
         let empty = h.daemon.tag("");
         assert_eq!(empty["ok"], json!(false));
         assert_eq!(empty["error"], json!("tag must not be empty"));
-        assert!(h.log_contains("error: tag must not be empty"));
+        assert_eq!(h.daemon.status()["tag"], json!("nope"));
+        assert!(!h.events().iter().any(|event| event.name == "error"));
+    }
+
+    #[test]
+    fn empty_tag_while_recording_is_rejected_without_aborting_session() {
+        let h = make();
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("hello");
+        let reply = h.daemon.tag("");
+        assert_eq!(reply["ok"], json!(false));
+        assert_eq!(reply["error"], json!("tag must not be empty"));
+        assert_eq!(reply["state"], json!("recording"));
+        assert_eq!(h.daemon.status()["state"], json!("recording"));
+        assert!(h.capture.is_running());
+        assert!(!h.events().iter().any(|event| event.name == "error"));
+        h.daemon.session_toggle();
+        h.stt.final_text("hello");
+        assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert_eq!(h.rendered(), "hello\n\n");
     }
 
     #[test]
@@ -3454,6 +3479,72 @@ mod tests {
         );
         assert!(!h.events().iter().any(|event| event.name == "error"));
         assert!(!h.log_contains("revised"));
+    }
+
+    #[test]
+    fn stream_output_off_revision_does_not_duplicate_straddling_token() {
+        let h = make_with(false, Vec::new(), |_| {});
+        h.start();
+        h.capture.emit(8000);
+        h.daemon.tag("prose");
+        h.stt.update_tokens(
+            "one two three",
+            vec![
+                SttToken {
+                    text: "one".to_string(),
+                    t0_ms: Some(0),
+                    t1_ms: Some(600),
+                },
+                SttToken {
+                    text: "two".to_string(),
+                    t0_ms: Some(500),
+                    t1_ms: Some(700),
+                },
+                SttToken {
+                    text: "three".to_string(),
+                    t0_ms: Some(700),
+                    t1_ms: Some(900),
+                },
+            ],
+        );
+        let stream = h.stt.current();
+        h.daemon.session_toggle();
+        h.stt.final_for(
+            stream,
+            "One two three.",
+            vec![
+                SttToken {
+                    text: "One".to_string(),
+                    t0_ms: Some(0),
+                    t1_ms: Some(600),
+                },
+                SttToken {
+                    text: "two".to_string(),
+                    t0_ms: Some(500),
+                    t1_ms: Some(700),
+                },
+                SttToken {
+                    text: "three.".to_string(),
+                    t0_ms: Some(700),
+                    t1_ms: Some(900),
+                },
+            ],
+        );
+        // "One" starts before the boundary (t0 = 0) and straddles it
+        // (t1 = 9600 > 8000). Normal segment assignment keeps it in the
+        // first segment, so the off-mode revision filter must not reintroduce
+        // it into the second segment.
+        assert_eq!(h.rendered(), "one two three.\n\n");
+        assert!(!h.rendered().contains("One"));
+        let payload = h.timeline_payload();
+        let second: Vec<_> = payload["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|token| token["segment"] == json!(1))
+            .map(|token| token["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(second, vec!["two ".to_string(), "three.".to_string()]);
     }
 
     #[test]
@@ -4455,6 +4546,60 @@ mod tests {
             })
             .collect();
         assert!(slow_finals.is_empty(), "empty nil segment_final: {slow_finals:?}");
+
+        // End that session, then choose a tag explicitly while idle: the next
+        // session must start in that tag and play its cue.
+        assert_eq!(daemon.session_toggle()["ok"], json!(true));
+        stt.final_text("again");
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        assert_eq!(daemon.status()["state"], json!("idle"));
+        assert_eq!(daemon.status()["tag"], json!("prose"));
+        let calls_before = std::fs::read_to_string(&player_log).unwrap_or_default();
+        let thought_before = calls_before
+            .lines()
+            .filter(|line| line.ends_with("/thought.wav"))
+            .count();
+        let prose_before = calls_before
+            .lines()
+            .filter(|line| line.ends_with("/prose.wav"))
+            .count();
+
+        assert_eq!(daemon.tag("thought")["ok"], json!(true));
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        assert_eq!(daemon.status()["tag"], json!("thought"));
+        assert_eq!(daemon.session_toggle()["ok"], json!(true));
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        assert_eq!(daemon.status()["state"], json!("recording"));
+        assert_eq!(daemon.status()["tag"], json!("thought"));
+        let calls_after = std::fs::read_to_string(&player_log).unwrap_or_default();
+        assert_eq!(
+            calls_after
+                .lines()
+                .filter(|line| line.ends_with("/thought.wav"))
+                .count(),
+            thought_before + 1,
+            "player calls: {calls_after:?}"
+        );
+        assert_eq!(
+            calls_after
+                .lines()
+                .filter(|line| line.ends_with("/prose.wav"))
+                .count(),
+            prose_before,
+            "idle tag must not be reset to prose: {calls_after:?}"
+        );
+        capture.emit(8000);
+        stt.update("chosen");
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        let payload = daemon.timeline();
+        let token = payload["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|token| token["text"].as_str().unwrap_or("").trim() == "chosen")
+            .expect("idle-tag session token recorded");
+        assert_eq!(token["tag"], json!("thought"));
 
         daemon.close();
         dispatcher.close();

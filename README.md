@@ -88,7 +88,7 @@ By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silen
 
 | Plugin | What it does |
 |---|---|
-| `dictation` | Sets the starting tag to `prose` at session start and returns to `prose` after stop or an idle error; defines the `end-paragraph` command (paragraph break, continue in `prose`). |
+| `dictation` | Sets the starting tag to `prose` at session start unless a tag was explicitly chosen while idle, and returns to `prose` after stop or an idle error; defines the `end-paragraph` command (paragraph break, continue in `prose`). |
 | `markdown` | Formats `thought` as `*body*` (escaping `*`) and `comment` as `<!-- body -->` (escaping `--` as `- -`); defines the `marker` command. |
 | `helix` | Types output through `wtype`, coalescing consecutive text into one invocation; handles markers and jumplist saves. |
 | `hooks` | Runs configured subprocesses for configured events. |
@@ -99,7 +99,7 @@ Set `plugins = []` to disable every plugin: the toolkit still produces plain unt
 
 ### Tags and output formats
 
-Tags are opaque non-empty names. With the default plugins the starting tag is `prose`; `voice-bridge tag <name>` changes it, including while idle. The bundled `markdown` plugin adds wrappers for `thought` and `comment`; other tags (including `prose`) are typed as plain text. A paragraph can mix tags. Empty segments produce no text.
+Tags are opaque non-empty names. With the default plugins the starting tag is `prose`; `voice-bridge tag <name>` changes it, including while idle. A tag chosen while idle is kept when the next session starts; a tag left over from a finished session is reset to `prose`. The bundled `markdown` plugin adds wrappers for `thought` and `comment`; other tags (including `prose`) are typed as plain text. A paragraph can mix tags. Empty segments produce no text.
 
 | Tag | Formatted block | Inline segment | Paragraph-ending segment |
 |---|---|---|---|
@@ -290,6 +290,8 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 | `hooks` | `{}` | Table of event name to list of command strings. |
 | `commands` | `{}` | Optional `guard` and `phrases` overrides for the `commands` plugin. |
 | `plugin_config` | `{}` | Per-plugin settings; sections for unloaded plugins are ignored. |
+
+`live_typing` was renamed to `stream_output`; a config that still sets `live_typing` is rejected at startup with a migration error.
 
 Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by each loaded plugin. The bundled settings are `plugin_config.cues` (`tag_cues`), `plugin_config.silence` (`threshold`, `tick_ms`) and `plugin_config.pause` (`pause_ms`, `action`, `tag`, `emit_marker`). Unknown keys in a loaded plugin's section abort startup. `hooks` and `commands` are top-level tables for their plugins, not `plugin_config` sections.
 
