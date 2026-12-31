@@ -77,6 +77,8 @@ local next_tick_sample = 0
 local speaking = nil
 local light_level = 0
 local light_floor = nil
+local speak_on_ms = 0
+local speak_off_ms = 0
 
 local function set_speaking(on)
   if speaking ~= on then
@@ -99,12 +101,14 @@ local function reset()
   next_tick_sample = 0
   light_level = 0
   light_floor = nil
+  speak_on_ms = 0
+  speak_off_ms = 0
   clear_speaking()
 end
 
 local function update_speaking(level, dt_ms)
   local attack = 1 - math.exp(-dt_ms / 30)
-  local release = 1 - math.exp(-dt_ms / 250)
+  local release = 1 - math.exp(-dt_ms / 200)
   if level > light_level then
     light_level = light_level + (level - light_level) * attack
   else
@@ -112,25 +116,41 @@ local function update_speaking(level, dt_ms)
   end
   if light_floor == nil then
     light_floor = level
+  elseif level < light_floor then
+    local fast = 1 - math.exp(-dt_ms / 20)
+    light_floor = light_floor + (level - light_floor) * fast
+  elseif not speaking then
+    local slow = 1 - math.exp(-dt_ms / 2000)
+    light_floor = light_floor + (light_level - light_floor) * slow
   end
-  local on_threshold = light_floor + math.max(0.06, light_floor)
-  local off_threshold = light_floor + math.max(0.03, light_floor * 0.6)
-  local next_speaking
-  if speaking then
-    next_speaking = light_level > off_threshold
-  else
-    next_speaking = light_level > on_threshold
+  if light_floor < 0 then
+    light_floor = 0
   end
-  if not next_speaking then
-    if light_level < light_floor then
-      local fast = 1 - math.exp(-dt_ms / 50)
-      light_floor = light_floor + (light_level - light_floor) * fast
+  local on_threshold = light_floor + math.max(0.05, light_floor * 0.45)
+  local off_threshold = light_floor + math.max(0.025, light_floor * 0.25)
+  local next_speaking = speaking == true
+  if next_speaking then
+    if light_level < off_threshold then
+      speak_off_ms = speak_off_ms + dt_ms
     else
-      local slow = 1 - math.exp(-dt_ms / 2000)
-      light_floor = light_floor + (light_level - light_floor) * slow
+      speak_off_ms = 0
     end
-    if light_floor < 0 then
-      light_floor = 0
+    if speak_off_ms >= 400 then
+      next_speaking = false
+      speak_on_ms = 0
+      speak_off_ms = 0
+    end
+  else
+    speak_off_ms = 0
+    if light_level > on_threshold then
+      speak_on_ms = speak_on_ms + dt_ms
+    else
+      speak_on_ms = 0
+    end
+    if speak_on_ms >= 100 then
+      next_speaking = true
+      speak_on_ms = 0
+      speak_off_ms = 0
     end
   end
   set_speaking(next_speaking)

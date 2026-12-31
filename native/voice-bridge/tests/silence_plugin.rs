@@ -185,23 +185,29 @@ fn speaking_on(harness: &Harness) -> Option<bool> {
     }
 }
 
+fn feed(harness: &Harness, level: f32, at: &mut i64, frames: usize) {
+    for _ in 0..frames {
+        *at += 1280;
+        harness.level(level, *at);
+    }
+}
+
 #[test]
 fn speaking_light_tracks_voice_activity() {
     let harness = Harness::new(None);
     harness.send(session_start());
     assert_eq!(speaking_on(&harness), Some(false));
+    let mut at = 0;
     // Quiet baseline calibrates the noise floor.
-    harness.level(0.02, 1280);
+    feed(&harness, 0.02, &mut at, 3);
     assert_eq!(speaking_on(&harness), Some(false));
-    harness.level(0.5, 2560);
+    // The debounce needs sustained speech before turning on.
+    feed(&harness, 0.5, &mut at, 4);
     assert_eq!(speaking_on(&harness), Some(true));
 
-    // The release envelope needs several quiet frames before turning off.
-    let mut at = 2560;
     let mut turned_off = false;
     for _ in 0..30 {
-        at += 1280;
-        harness.level(0.02, at);
+        feed(&harness, 0.02, &mut at, 1);
         if speaking_on(&harness) == Some(false) {
             turned_off = true;
             break;
@@ -209,8 +215,7 @@ fn speaking_light_tracks_voice_activity() {
     }
     assert!(turned_off, "speaking light should turn off after a pause");
 
-    at += 1280;
-    harness.level(0.5, at);
+    feed(&harness, 0.5, &mut at, 4);
     assert_eq!(speaking_on(&harness), Some(true));
 
     harness.send(event("session_stop", at, "idle", JsonMap::new()));
@@ -224,11 +229,64 @@ fn speaking_light_ignores_steady_ambient_noise() {
     harness.send(session_start());
     let mut at = 0;
     for _ in 0..30 {
-        at += 1280;
-        harness.level(0.2, at);
+        feed(&harness, 0.2, &mut at, 1);
         assert_eq!(speaking_on(&harness), Some(false), "at sample {at}");
     }
     assert!(harness.sink.fatals().is_empty());
+}
+
+#[test]
+fn speaking_light_handles_immediate_speech_at_session_start() {
+    let harness = Harness::new(None);
+    harness.send(session_start());
+    let mut at = 0;
+    let mut turned_on = false;
+    for level in [0.6, 0.35, 0.6, 0.35, 0.6, 0.3, 0.6, 0.6, 0.6] {
+        feed(&harness, level, &mut at, 1);
+        if speaking_on(&harness) == Some(true) {
+            turned_on = true;
+            break;
+        }
+    }
+    assert!(turned_on, "speech right at session start should light up");
+    let mut turned_off = false;
+    for _ in 0..30 {
+        feed(&harness, 0.02, &mut at, 1);
+        if speaking_on(&harness) == Some(false) {
+            turned_off = true;
+            break;
+        }
+    }
+    assert!(turned_off, "light should turn off after speech ends");
+    assert!(harness.sink.fatals().is_empty());
+}
+
+#[test]
+fn speaking_light_triggers_over_moderate_ambient_noise() {
+    for (ambient, speech) in [(0.3, 0.55), (0.2, 0.4), (0.45, 0.7)] {
+        let harness = Harness::new(None);
+        harness.send(session_start());
+        let mut at = 0;
+        feed(&harness, ambient, &mut at, 8);
+        assert_eq!(
+            speaking_on(&harness),
+            Some(false),
+            "ambient {ambient} should stay quiet"
+        );
+        feed(&harness, speech, &mut at, 6);
+        assert_eq!(
+            speaking_on(&harness),
+            Some(true),
+            "speech {speech} over ambient {ambient} should light up"
+        );
+        feed(&harness, ambient, &mut at, 15);
+        assert_eq!(
+            speaking_on(&harness),
+            Some(false),
+            "light should turn off back at ambient {ambient}"
+        );
+        assert!(harness.sink.fatals().is_empty());
+    }
 }
 
 #[test]

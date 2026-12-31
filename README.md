@@ -161,7 +161,7 @@ threshold = 0.05
 tick_ms = 250
 ```
 
-A plugin or hook can react to these events; the `pause` plugin is the bundled consumer. While recording, the plugin also publishes the `silence.speaking` display item: a `light` driven by its own adaptive speech detector (a tracked noise floor, a smoothed level envelope and hysteresis, independent of the silence-event `threshold`). It is lit green when speech rises clearly above the noise floor ("talking"), dim when quiet ("silent"), and removed when recording stops. Without the `silence` plugin loaded there are no silence events and no speech light.
+A plugin or hook can react to these events; the `pause` plugin is the bundled consumer. While recording, the plugin also publishes the `silence.speaking` display item: a `light` driven by its own adaptive speech detector (a tracked noise floor, a smoothed level envelope and hysteresis, independent of the silence-event `threshold`). It is lit green when speech rises above the noise floor ("talking", debounced and with hysteresis so brief spikes and silence do not flicker it), dim when quiet ("silent"), and removed when recording stops. Without the `silence` plugin loaded there are no silence events and no speech light.
 
 ## Optional plugins
 
