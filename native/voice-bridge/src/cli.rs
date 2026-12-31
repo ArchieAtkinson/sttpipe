@@ -19,7 +19,7 @@ use voice_bridge_toolkit::plugin::host::{LogFn, SessionFn, StatusFn, TimelineFn}
 use voice_bridge_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use voice_bridge_toolkit::plugin::transform::LuaTransformer;
 use voice_bridge_toolkit::server::{send_command, BroadcastSink, Broadcaster, Server};
-use voice_bridge_toolkit::stream::{Action, CoreSink, Transformer};
+use voice_bridge_toolkit::stream::{Action, CoreSink, Event, Transformer};
 
 const USAGE: &str = "usage: voice-bridge [--config PATH] {serve [--overlay],overlay,session-toggle,tag,command,status} ...";
 
@@ -570,6 +570,14 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
     actions.attach(&daemon);
     queries.attach(&daemon);
     daemon.prepare();
+    dispatcher.event(Event::lifecycle(
+        "startup",
+        0,
+        "idle",
+        None,
+        Map::new(),
+        queries.timeline(),
+    ));
 
     let handler_daemon = Arc::clone(&daemon);
     let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> =

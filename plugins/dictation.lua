@@ -30,6 +30,12 @@ local function on_event(event)
     end
     return nil
   end
+  if kind == "startup" then
+    if current_tag(event) ~= DEFAULT_TAG then
+      return { set_tag_action() }
+    end
+    return nil
+  end
   if kind == "session_start" then
     local selected = idle_selected_tag
     idle_selected_tag = nil

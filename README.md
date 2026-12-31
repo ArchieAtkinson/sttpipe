@@ -99,7 +99,7 @@ Set `plugins = []` to disable every plugin: the toolkit still produces plain unt
 
 ### Tags and output formats
 
-Tags are opaque non-empty names. With the default plugins the starting tag is `prose`; `voice-bridge tag <name>` changes it, including while idle. A tag chosen while idle is kept when the next session starts; a tag left over from a finished session is reset to `prose`. The bundled `markdown` plugin adds wrappers for `thought` and `comment`; other tags (including `prose`) are typed as plain text. A paragraph can mix tags. Empty segments produce no text.
+Tags are opaque non-empty names. With the default plugins the `dictation` plugin sets the starting tag to `prose` at daemon startup, so it is visible before the first session; `voice-bridge tag <name>` changes it, including while idle. A tag chosen while idle is kept when the next session starts; a tag left over from a finished session is reset to `prose`. The bundled `markdown` plugin adds wrappers for `thought` and `comment`; other tags (including `prose`) are typed as plain text. A paragraph can mix tags. Empty segments produce no text.
 
 | Tag | Formatted block | Inline segment | Paragraph-ending segment |
 |---|---|---|---|
@@ -219,7 +219,7 @@ It consumes `silence_tick` events and once `pause_ms` of silence passes performs
 
 ## Floating overlay
 
-The overlay is a separate, read-only client process, not part of the daemon. It opens a small always-on-top panel at the top center of the output (Wayland layer-shell, top anchor, no keyboard focus, pointer input passes through), polls the daemon over the socket every 80 ms, and shows `OFF` when the daemon is not running or unreachable. It sizes itself to its content and renders one compact row. It uses software rendering (tiny-skia/fontdue) with embedded Liberation Mono (SIL Open Font License 1.1, `native/voice-bridge/assets/LiberationMono-LICENSE.txt`), with no GTK stack. It does not need to be running for dictation to work.
+The overlay is a separate, read-only client process, not part of the daemon. It opens a small always-on-top panel at the top center of the output (Wayland layer-shell, top anchor, no keyboard focus, pointer input passes through), polls the daemon over the socket every 80 ms, and shows `OFF` when the daemon is not running or unreachable. It sizes itself to its content and renders one compact row. It uses software rendering (tiny-skia/fontdue) with embedded Inter SemiBold (SIL Open Font License 1.1, `native/voice-bridge/assets/Inter-LICENSE.txt`), with no GTK stack. It does not need to be running for dictation to work.
 
 ```sh
 native/target/release/voice-bridge serve --overlay   # launches overlay as a child and stops it with the daemon

@@ -119,6 +119,14 @@ fn event(
 }
 
 #[test]
+fn dictation_sets_prose_on_startup() {
+    let dir = temp_dir("startup");
+    let harness = Harness::new(&dir);
+    harness.send_event(event("startup", "idle", None, JsonMap::new()));
+    assert_eq!(harness.sink.actions(), vec![set_prose_action()]);
+}
+
+#[test]
 fn dictation_defaults_session_start_to_prose() {
     let dir = temp_dir("start");
     let harness = Harness::new(&dir);

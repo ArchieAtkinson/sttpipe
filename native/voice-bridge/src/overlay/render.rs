@@ -28,20 +28,36 @@ use tiny_skia::{
     Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-const ROW_HEIGHT: u32 = 26;
-const SIDE_PADDING: f32 = 8.0;
+const ROW_HEIGHT: u32 = 28;
+const SIDE_PADDING: f32 = 10.0;
 const CELL_PADDING: f32 = 10.0;
-const INLINE_GAP: f32 = 8.0;
+const INLINE_GAP: f32 = 10.0;
+const DIVIDER_WIDTH: f32 = 1.0;
+const DIVIDER_HEIGHT: f32 = 12.0;
 const INLINE_METER_WIDTH: f32 = 64.0;
 const INLINE_BAR_HEIGHT: f32 = 7.0;
-const LIGHT_DIAMETER: f32 = 8.0;
-const HEADLINE_FONT_PX: f32 = 15.0;
-const CAPTION_FONT_PX: f32 = 10.0;
-const LABEL_FONT_PX: f32 = 12.0;
+const DOT_DIAMETER: f32 = 9.0;
+const DOT_TEXT_GAP: f32 = 6.0;
+const HEADLINE_FONT_PX: f32 = 14.0;
+const CAPTION_FONT_PX: f32 = 10.5;
+const LABEL_FONT_PX: f32 = 13.0;
+const TEXT_COLOR: (u8, u8, u8) = (229, 231, 235);
+const MUTED_TEXT_COLOR: (u8, u8, u8) = (148, 163, 184);
+const DIVIDER_COLOR: (u8, u8, u8, u8) = (255, 255, 255, 30);
+const METER_COLOR: (u8, u8, u8) = (148, 163, 184);
 const MAX_BUFFER_SCALE: u32 = 4;
 
-fn mono_width(text: &str, px: f32) -> f32 {
-    text.chars().count() as f32 * px * 0.6
+fn text_width(font: &Font, text: &str, px: f32) -> f32 {
+    text.chars()
+        .map(|ch| font.metrics(ch, px).advance_width)
+        .sum()
+}
+
+fn text_baseline(font: &Font, px: f32, center_y: f32) -> f32 {
+    match font.horizontal_line_metrics(px) {
+        Some(metrics) => center_y + (metrics.ascent + metrics.descent) / 2.0,
+        None => center_y + px * 0.35,
+    }
 }
 
 fn value_text(value: &serde_json::Value) -> String {
@@ -51,27 +67,33 @@ fn value_text(value: &serde_json::Value) -> String {
     }
 }
 
-fn inline_item_width(item: &InlineItem) -> f32 {
+fn inline_item_width(font: &Font, item: &InlineItem) -> f32 {
     match item {
-        InlineItem::State { text, .. } => 16.0 + mono_width(text, HEADLINE_FONT_PX),
-        InlineItem::Tag { text } => mono_width(text, HEADLINE_FONT_PX),
+        InlineItem::State { text, .. } => {
+            DOT_DIAMETER + DOT_TEXT_GAP + text_width(font, text, HEADLINE_FONT_PX)
+        }
+        InlineItem::Tag { text } => text_width(font, text, HEADLINE_FONT_PX),
         InlineItem::Plugin { key, primitive } => match primitive {
-            DisplayPrimitive::Text(text) => mono_width(text, LABEL_FONT_PX),
+            DisplayPrimitive::Text(text) => text_width(font, text, LABEL_FONT_PX),
             DisplayPrimitive::Value(value) => {
                 let text = format!("{key}: {}", value_text(value));
-                mono_width(&text, LABEL_FONT_PX)
+                text_width(font, &text, LABEL_FONT_PX)
             }
-            DisplayPrimitive::Badge(text) => mono_width(text, LABEL_FONT_PX) + CELL_PADDING,
+            DisplayPrimitive::Badge(text) => text_width(font, text, LABEL_FONT_PX) + CELL_PADDING,
             DisplayPrimitive::Meter(_) => {
-                mono_width(key, CAPTION_FONT_PX) + 8.0 + INLINE_METER_WIDTH
+                text_width(font, key, CAPTION_FONT_PX) + 8.0 + INLINE_METER_WIDTH
             }
-            DisplayPrimitive::Light(_) => LIGHT_DIAMETER,
+            DisplayPrimitive::Light(_) => DOT_DIAMETER,
         },
     }
 }
 
-fn panel_width(panel: &PanelModel) -> u32 {
-    let elements: f32 = panel.items.iter().map(inline_item_width).sum();
+fn panel_width(panel: &PanelModel, font: &Font) -> u32 {
+    let elements: f32 = panel
+        .items
+        .iter()
+        .map(|item| inline_item_width(font, item))
+        .sum();
     let gaps = INLINE_GAP * panel.items.len().saturating_sub(1) as f32;
     (SIDE_PADDING * 2.0 + elements + gaps).ceil().max(1.0) as u32
 }
@@ -80,7 +102,7 @@ fn panel_height(_panel: &PanelModel) -> u32 {
     ROW_HEIGHT
 }
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
-const FONT_BYTES: &[u8] = include_bytes!("../../assets/LiberationMono-Regular.ttf");
+const FONT_BYTES: &[u8] = include_bytes!("../../assets/Inter-SemiBold.ttf");
 
 struct App {
     shm: Shm,
@@ -176,7 +198,7 @@ impl LayerShellHandler for App {
     ) {
         let (width, height) = configure.new_size;
         self.width = if width == 0 {
-            panel_width(&self.panel)
+            panel_width(&self.panel, &self.font)
         } else {
             width
         };
@@ -352,29 +374,61 @@ fn draw_text(
 }
 
 struct Palette {
-    headline: (u8, u8, u8),
     dot: (u8, u8, u8),
-    progress: (u8, u8, u8),
 }
 
 fn palette(style: &str) -> Palette {
     match style {
         "recording" => Palette {
-            headline: (125, 211, 252),
-            dot: (125, 211, 252),
-            progress: (56, 189, 248),
+            dot: (248, 113, 113),
         },
         "idle" => Palette {
-            headline: (154, 163, 178),
             dot: (107, 114, 128),
-            progress: (71, 85, 105),
         },
         _ => Palette {
-            headline: (248, 113, 113),
-            dot: (248, 113, 113),
-            progress: (71, 85, 105),
+            dot: (251, 191, 36),
         },
     }
+}
+
+fn draw_dot(
+    pixmap: &mut Pixmap,
+    center_x: f32,
+    center_y: f32,
+    diameter: f32,
+    color: (u8, u8, u8),
+    scale: f32,
+) {
+    let Some(circle) = PathBuilder::from_circle(center_x, center_y, diameter / 2.0) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(color.0, color.1, color.2, 255));
+    pixmap.fill_path(
+        &circle,
+        &paint,
+        FillRule::Winding,
+        Transform::from_scale(scale, scale),
+        None,
+    );
+}
+
+fn draw_divider(pixmap: &mut Pixmap, center_x: f32, center_y: f32, scale: f32) {
+    fill_rounded(
+        pixmap,
+        center_x - DIVIDER_WIDTH / 2.0,
+        center_y - DIVIDER_HEIGHT / 2.0,
+        DIVIDER_WIDTH,
+        DIVIDER_HEIGHT,
+        DIVIDER_WIDTH / 2.0,
+        Color::from_rgba8(
+            DIVIDER_COLOR.0,
+            DIVIDER_COLOR.1,
+            DIVIDER_COLOR.2,
+            DIVIDER_COLOR.3,
+        ),
+        scale,
+    );
 }
 
 fn draw_meter(
@@ -384,7 +438,6 @@ fn draw_meter(
     top: f32,
     label: &str,
     value: f32,
-    colors: &Palette,
     scale: f32,
 ) {
     let center_y = top + ROW_HEIGHT as f32 / 2.0;
@@ -393,13 +446,13 @@ fn draw_meter(
         font,
         label,
         x,
-        center_y + 4.0,
+        text_baseline(font, CAPTION_FONT_PX, center_y),
         CAPTION_FONT_PX,
-        (143, 150, 163),
+        MUTED_TEXT_COLOR,
         1.0,
         scale,
     );
-    let bar_x = x + mono_width(label, CAPTION_FONT_PX) + 8.0;
+    let bar_x = x + text_width(font, label, CAPTION_FONT_PX) + 8.0;
     let bar_y = center_y - 3.5;
     fill_rounded(
         pixmap,
@@ -421,12 +474,7 @@ fn draw_meter(
             progress_width,
             INLINE_BAR_HEIGHT,
             3.5_f32.min(progress_width / 2.0),
-            Color::from_rgba8(
-                colors.progress.0,
-                colors.progress.1,
-                colors.progress.2,
-                255,
-            ),
+            Color::from_rgba8(METER_COLOR.0, METER_COLOR.1, METER_COLOR.2, 255),
             scale,
         );
     }
@@ -437,45 +485,39 @@ fn draw_inline_row(
     font: &Font,
     items: &[InlineItem],
     top: f32,
-    colors: &Palette,
     scale: f32,
 ) {
     let center_y = top + ROW_HEIGHT as f32 / 2.0;
+    let headline_baseline = text_baseline(font, HEADLINE_FONT_PX, center_y);
+    let label_baseline = text_baseline(font, LABEL_FONT_PX, center_y);
     let mut x = SIDE_PADDING;
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
+            draw_divider(pixmap, x + INLINE_GAP / 2.0, center_y, scale);
             x += INLINE_GAP;
         }
+        let width = inline_item_width(font, item);
         match item {
-            InlineItem::State { text, .. } => {
-                if let Some(circle) = PathBuilder::from_circle(x + 4.0, center_y, 4.0) {
-                    let mut paint = Paint::default();
-                    paint.set_color(Color::from_rgba8(
-                        colors.dot.0,
-                        colors.dot.1,
-                        colors.dot.2,
-                        255,
-                    ));
-                    pixmap.fill_path(
-                        &circle,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                }
+            InlineItem::State { text, style } => {
+                draw_dot(
+                    pixmap,
+                    x + DOT_DIAMETER / 2.0,
+                    center_y,
+                    DOT_DIAMETER,
+                    palette(style).dot,
+                    scale,
+                );
                 draw_text(
                     pixmap,
                     font,
                     text,
-                    x + 16.0,
-                    center_y + 5.0,
+                    x + DOT_DIAMETER + DOT_TEXT_GAP,
+                    headline_baseline,
                     HEADLINE_FONT_PX,
-                    colors.headline,
+                    TEXT_COLOR,
                     1.0,
                     scale,
                 );
-                x += inline_item_width(item);
             }
             InlineItem::Tag { text } => {
                 draw_text(
@@ -483,13 +525,12 @@ fn draw_inline_row(
                     font,
                     text,
                     x,
-                    center_y + 5.0,
+                    headline_baseline,
                     HEADLINE_FONT_PX,
-                    colors.headline,
+                    TEXT_COLOR,
                     1.0,
                     scale,
                 );
-                x += inline_item_width(item);
             }
             InlineItem::Plugin { key, primitive } => match primitive {
                 DisplayPrimitive::Text(text) => {
@@ -498,13 +539,12 @@ fn draw_inline_row(
                         font,
                         text,
                         x,
-                        center_y + 4.0,
+                        label_baseline,
                         LABEL_FONT_PX,
-                        (215, 218, 224),
+                        TEXT_COLOR,
                         1.0,
                         scale,
                     );
-                    x += inline_item_width(item);
                 }
                 DisplayPrimitive::Value(value) => {
                     let text = format!("{key}: {}", value_text(value));
@@ -513,21 +553,20 @@ fn draw_inline_row(
                         font,
                         &text,
                         x,
-                        center_y + 4.0,
+                        label_baseline,
                         LABEL_FONT_PX,
-                        (215, 218, 224),
+                        TEXT_COLOR,
                         1.0,
                         scale,
                     );
-                    x += inline_item_width(item);
                 }
                 DisplayPrimitive::Badge(text) => {
-                    let width = mono_width(text, LABEL_FONT_PX) + CELL_PADDING;
+                    let badge_width = text_width(font, text, LABEL_FONT_PX) + CELL_PADDING;
                     fill_rounded(
                         pixmap,
                         x,
                         center_y - 10.0,
-                        width,
+                        badge_width,
                         20.0,
                         10.0,
                         Color::from_rgba8(196, 181, 253, 45),
@@ -538,50 +577,38 @@ fn draw_inline_row(
                         font,
                         text,
                         x + CELL_PADDING / 2.0,
-                        center_y + 4.0,
+                        label_baseline,
                         LABEL_FONT_PX,
-                        (215, 218, 224),
+                        TEXT_COLOR,
                         1.0,
                         scale,
                     );
-                    x += inline_item_width(item);
                 }
                 DisplayPrimitive::Meter(value) => {
-                    draw_meter(pixmap, font, x, top, key, *value as f32, colors, scale);
-                    x += inline_item_width(item);
+                    draw_meter(pixmap, font, x, top, key, *value as f32, scale);
                 }
                 DisplayPrimitive::Light(on) => {
-                    let color = if *on {
-                        (74, 222, 128, 255)
-                    } else {
-                        (75, 85, 99, 255)
-                    };
-                    if let Some(circle) =
-                        PathBuilder::from_circle(x + LIGHT_DIAMETER / 2.0, center_y, LIGHT_DIAMETER / 2.0)
-                    {
-                        let mut paint = Paint::default();
-                        paint.set_color(Color::from_rgba8(color.0, color.1, color.2, color.3));
-                        pixmap.fill_path(
-                            &circle,
-                            &paint,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
-                    }
-                    x += inline_item_width(item);
+                    let color = if *on { (74, 222, 128) } else { (75, 85, 99) };
+                    draw_dot(
+                        pixmap,
+                        x + DOT_DIAMETER / 2.0,
+                        center_y,
+                        DOT_DIAMETER,
+                        color,
+                        scale,
+                    );
                 }
             },
         }
+        x += width;
     }
 }
 
 fn render_panel(pixmap: &mut Pixmap, font: &Font, panel: &PanelModel, scale: f32) {
     let width = pixmap.width();
     let height = pixmap.height();
-    let colors = palette(&panel.style);
     draw_panel_frame(pixmap, width, height, scale);
-    draw_inline_row(pixmap, font, &panel.items, 0.0, &colors, scale);
+    draw_inline_row(pixmap, font, &panel.items, 0.0, scale);
 }
 
 impl App {
@@ -677,9 +704,11 @@ pub fn run(config: &Config) -> Result<(), String> {
         Some("voice-bridge-overlay"),
         None,
     );
+    let font = Font::from_bytes(FONT_BYTES, FontSettings::default())
+        .map_err(|error| format!("failed to load embedded overlay font: {error}"))?;
     let snapshot = OverlaySnapshot::offline();
     let panel = build_panel(&snapshot, &items);
-    let width = panel_width(&panel);
+    let width = panel_width(&panel, &font);
     let height = panel_height(&panel);
     // Anchoring to TOP alone makes the compositor center the surface
     // horizontally at its requested size; adding LEFT|RIGHT would stretch it.
@@ -699,8 +728,6 @@ pub fn run(config: &Config) -> Result<(), String> {
         &shm,
     )
     .map_err(|error| format!("failed to allocate Wayland shared memory pool: {error}"))?;
-    let font = Font::from_bytes(FONT_BYTES, FontSettings::default())
-        .map_err(|error| format!("failed to load embedded overlay font: {error}"))?;
     let mut app = App {
         shm,
         _layer_shell: layer_shell,
@@ -744,7 +771,7 @@ pub fn run(config: &Config) -> Result<(), String> {
                     ),
                 );
                 let panel = build_panel(&fetched, &app.items);
-                let width = panel_width(&panel);
+                let width = panel_width(&panel, &app.font);
                 let height = panel_height(&panel);
                 if width != app.width || height != app.height {
                     app.width = width;
@@ -784,5 +811,74 @@ pub fn run(config: &Config) -> Result<(), String> {
         } else if timeout_ms > 0 {
             std::thread::sleep(Duration::from_millis(timeout_ms as u64));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::model::{build_panel, parse_overlay_items, snapshot_from_reply};
+    use serde_json::json;
+
+    fn pixel(pixmap: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let index = ((y * pixmap.width() + x) * 4) as usize;
+        let data = pixmap.data();
+        [data[index], data[index + 1], data[index + 2], data[index + 3]]
+    }
+
+    #[test]
+    fn indicator_dots_scale_with_output_scale() {
+        let font = Font::from_bytes(FONT_BYTES, FontSettings::default()).unwrap();
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.5,
+            "display": {"silence.speaking": {"type": "light", "on": true}}
+        }));
+        assert!(snapshot.connected);
+        let items = parse_overlay_items(&[
+            "state".to_string(),
+            "tag".to_string(),
+            "silence.speaking".to_string(),
+        ])
+        .items;
+        let panel = build_panel(&snapshot, &items);
+        let scale = 2.0_f32;
+        let width = panel_width(&panel, &font) * 2;
+        let height = panel_height(&panel) * 2;
+        let mut pixmap = Pixmap::new(width, height).unwrap();
+        render_panel(&mut pixmap, &font, &panel, scale);
+
+        let dot_y = ((ROW_HEIGHT as f32 / 2.0) * scale) as u32;
+        let recording_x = ((SIDE_PADDING + DOT_DIAMETER / 2.0) * scale) as u32;
+        let recording = pixel(&pixmap, recording_x, dot_y);
+        assert!(
+            recording[0] > 200 && recording[1] < 160 && recording[2] < 160,
+            "recording dot should be red at its scaled position: {recording:?}"
+        );
+
+        // The unscaled-transform bug drew the dot at logical coordinates in the
+        // top-left corner; the panel background must remain dark there.
+        let corner = pixel(&pixmap, 2, 2);
+        assert!(
+            corner[0] < 60 && corner[1] < 60 && corner[2] < 60,
+            "top-left corner should be panel background: {corner:?}"
+        );
+
+        let state_width = inline_item_width(&font, &panel.items[0]);
+        let tag_width = inline_item_width(&font, &panel.items[1]);
+        let light_center = SIDE_PADDING
+            + state_width
+            + INLINE_GAP
+            + tag_width
+            + INLINE_GAP
+            + DOT_DIAMETER / 2.0;
+        let light_x = (light_center * scale) as u32;
+        let speech = pixel(&pixmap, light_x, dot_y);
+        assert!(
+            speech[1] > 180 && speech[0] < 160,
+            "speech light should be green: {speech:?}"
+        );
     }
 }

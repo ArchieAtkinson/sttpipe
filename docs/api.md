@@ -102,10 +102,11 @@ The `trigger` action is different: it runs a toolkit session command directly (`
 
 Every event delivered to plugins has `event` (name), `at_sample` (16 kHz samples), `at_ms` (`at_sample / 16`), `state` (`"idle"` or `"recording"`), `tag` (active tag or `nil`), `data` (object), and `timeline` (`{ events, tokens }` for the full timeline including the triggering event).
 
-Toolkit lifecycle events:
+Toolkit lifecycle events. `startup` is delivered once after plugins load and the daemon is ready, with state `idle` and the current tag; consumer plugins can return actions from it (the bundled `dictation` plugin uses it to set its default `prose` tag).
 
 | Event | `data` |
 |---|---|
+| `startup` | `{}` |
 | `session_start` / `session_stop` | `{ tag }` |
 | `session_toggle` | `{ action = "start" \| "stop" }` |
 | `segment_final` | `{ segment, tag, text, paragraph_end, next_tag }` |
