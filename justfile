@@ -24,9 +24,20 @@ worker:
 worker-vulkan:
     cargo build --release -p voice-bridge-stt-worker --manifest-path {{manifest}} --features vulkan
 
+# Check formatting.
+fmt-check:
+    cargo fmt --manifest-path {{manifest}} --all -- --check
+
+# Lint the workspace.
+clippy:
+    cargo clippy --workspace --manifest-path {{manifest}} --all-targets --locked -- -D warnings
+
 # Run the Rust unit and plugin tests.
 test:
-    cargo test --manifest-path {{manifest}}
+    cargo test --workspace --manifest-path {{manifest}} --locked
+
+# Run the same checks as CI.
+ci: fmt-check clippy test
 
 # Run tests for one workspace package (e.g. just test-pkg voice-bridge-core).
 test-pkg pkg:
@@ -75,6 +86,14 @@ marker: build
 # Type-check the workspace without building release artifacts.
 check:
     cargo check --workspace --all-targets --manifest-path {{manifest}}
+
+# Check that a release tag matches the workspace version.
+release-check tag:
+    scripts/check-release-version.sh {{tag}}
+
+# Build and package the Linux x86_64 release artifacts into dist/.
+dist version:
+    scripts/build-release.sh {{version}} x86_64-unknown-linux-gnu dist
 
 # Clean Cargo build artifacts.
 clean:
