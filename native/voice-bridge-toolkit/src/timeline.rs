@@ -1,4 +1,4 @@
-use voice_bridge_core::tokens::Token;
+use crate::tokens::Token;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -73,7 +73,7 @@ impl Timeline {
 mod tests {
     use super::*;
     use crate::formatting::Tag;
-    use voice_bridge_core::tokens::Token;
+    use crate::tokens::Token;
     use serde_json::json;
 
     #[test]

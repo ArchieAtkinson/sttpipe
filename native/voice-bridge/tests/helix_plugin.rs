@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use voice_bridge_core::stream::{CoreSink, OutputOp};
+use voice_bridge_toolkit::stream::{CoreSink, OutputOp};
 
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -45,7 +45,7 @@ impl RecordingSink {
 }
 
 impl ActionSink for RecordingSink {
-    fn apply(&self, _actions: Vec<voice_bridge_core::stream::Action>) {}
+    fn apply(&self, _actions: Vec<voice_bridge_toolkit::stream::Action>) {}
 
     fn fatal(&self, message: String) {
         self.fatals.lock().unwrap().push(message);

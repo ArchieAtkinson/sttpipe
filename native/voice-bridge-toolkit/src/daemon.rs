@@ -1,15 +1,15 @@
 use voice_bridge_core::capture::{
     frame_level, frame_samples, AudioFrame, Capture, BYTES_PER_SAMPLE, SAMPLE_RATE,
 };
+use voice_bridge_core::engine::{CoreEngine, EngineConfig, RawSttEvent};
+use voice_bridge_core::stt::{SttBackend, SttProcess};
 use crate::formatting::{Formatter, Tag};
 use crate::output::SegmentOutput;
+use crate::pipeline::TextPipeline;
+use crate::stream::{Action, CoreSink, ErrorSource, Event, OutputOp};
 use crate::timeline::Timeline;
-use voice_bridge_core::pipeline::TextPipeline;
-use voice_bridge_core::stt::{SttCallbacks, SttProcess};
-use voice_bridge_core::stream::{Action, CoreSink, ErrorSource, Event, OutputOp};
-use voice_bridge_core::tokens::{SttToken, Token, TokenBuilder};
+use crate::tokens::{SttToken, Token, TokenBuilder};
 use serde_json::{json, Map, Value};
-use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 
@@ -71,52 +71,6 @@ struct StatusSnapshot {
     input_level: f32,
 }
 
-pub trait SttBackend: Send {
-    fn start(&mut self, callbacks: SttCallbacks) -> io::Result<()>;
-    fn begin(&self, segment: u64, stream: Value);
-    fn feed(&self, segment: u64, samples: &[u8]);
-    fn end(&self, segment: u64);
-    fn cancel(&self, segment: u64);
-    fn close(&mut self);
-}
-
-impl SttBackend for SttProcess {
-    fn start(&mut self, callbacks: SttCallbacks) -> io::Result<()> {
-        SttProcess::start(self, callbacks)
-    }
-    fn begin(&self, segment: u64, stream: Value) {
-        SttProcess::begin(self, segment, stream)
-    }
-    fn feed(&self, segment: u64, samples: &[u8]) {
-        SttProcess::feed(self, segment, samples)
-    }
-    fn end(&self, segment: u64) {
-        SttProcess::end(self, segment)
-    }
-    fn cancel(&self, segment: u64) {
-        SttProcess::cancel(self, segment)
-    }
-    fn close(&mut self) {
-        SttProcess::close(self)
-    }
-}
-
-struct ClosedStt;
-
-impl SttBackend for ClosedStt {
-    fn start(&mut self, _callbacks: SttCallbacks) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            "daemon is closed",
-        ))
-    }
-    fn begin(&self, _segment: u64, _stream: Value) {}
-    fn feed(&self, _segment: u64, _samples: &[u8]) {}
-    fn end(&self, _segment: u64) {}
-    fn cancel(&self, _segment: u64) {}
-    fn close(&mut self) {}
-}
-
 #[derive(Clone)]
 struct Boundary {
     at_sample: i64,
@@ -129,7 +83,7 @@ struct Segment {
     id: u64,
     tag: Tag,
     output: SegmentOutput,
-    token_builder: voice_bridge_core::tokens::TokenBuilder,
+    token_builder: TokenBuilder,
     raw_fed: String,
     ending: bool,
 }
@@ -140,11 +94,23 @@ pub struct Daemon {
     status: Arc<RwLock<StatusSnapshot>>,
 }
 
+fn stream_spec(config: &CoreConfig) -> Value {
+    match config.stt_stream_mode {
+        SttStreamMode::CacheAware => {
+            json!({"mode": "cache_aware", "att_right": config.stt_att_right})
+        }
+        SttStreamMode::Buffered => json!({
+            "mode": "buffered",
+            "left_ms": config.stt_left_ms,
+            "chunk_ms": config.stt_chunk_ms,
+            "right_ms": config.stt_right_ms,
+        }),
+    }
+}
+
 struct Inner {
     config: CoreConfig,
-    capture: Box<dyn Capture>,
-    stt: Box<dyn SttBackend>,
-    stt_factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send>,
+    engine: Arc<CoreEngine>,
     pipeline: TextPipeline,
     formatter: Arc<dyn Formatter>,
     sink: Arc<dyn CoreSink>,
@@ -157,8 +123,6 @@ struct Inner {
     silence_next_tick_sample: i64,
     state: String,
     tag: Tag,
-    stt_started: bool,
-    stt_error: Option<String>,
     segment: Option<Segment>,
     next_segment_id: u64,
     next_boundary: Option<Boundary>,
@@ -166,7 +130,6 @@ struct Inner {
     queued_audio: std::collections::VecDeque<AudioFrame>,
     feed_buffer: Vec<u8>,
     segment_sent_until: i64,
-    captured_samples: i64,
     accepting_audio: bool,
     stopping: bool,
     input_level: f32,
@@ -215,11 +178,15 @@ impl Daemon {
             tag: tag.clone(),
             input_level: 0.0,
         }));
+        let engine_config = EngineConfig {
+            stream: stream_spec(&config),
+            feed_ms: config.stt_feed_ms,
+        };
+        let engine =
+            CoreEngine::new_adapter(engine_config, capture, stt, stt_factory, log.clone());
         let inner = Inner {
             config,
-            capture,
-            stt,
-            stt_factory,
+            engine: Arc::clone(&engine),
             pipeline,
             formatter,
             sink,
@@ -232,8 +199,6 @@ impl Daemon {
             silence_next_tick_sample: 0,
             state: IDLE.to_string(),
             tag,
-            stt_started: false,
-            stt_error: None,
             segment: None,
             next_segment_id: 0,
             next_boundary: None,
@@ -241,7 +206,6 @@ impl Daemon {
             queued_audio: std::collections::VecDeque::new(),
             feed_buffer: Vec::new(),
             segment_sent_until: 0,
-            captured_samples: 0,
             accepting_audio: false,
             stopping: false,
             input_level: 0.0,
@@ -251,7 +215,63 @@ impl Daemon {
             timeline,
             status: status_snapshot,
         });
-        daemon.inner.lock().unwrap().self_ref = Arc::downgrade(&daemon);
+        {
+            let mut inner = daemon.lock();
+            inner.self_ref = Arc::downgrade(&daemon);
+            let weak = inner.self_ref.clone();
+            let frame_weak = weak.clone();
+            engine.set_frame_hook(Arc::new(move |frame: AudioFrame| {
+                let Some(daemon) = frame_weak.upgrade() else {
+                    return;
+                };
+                let mut inner = daemon.lock();
+                if let Err(message) = inner.on_frame(frame) {
+                    inner.fail(&message, ErrorSource::Capture);
+                }
+            }));
+            let error_weak = weak.clone();
+            engine.set_capture_error_hook(Arc::new(move |message: String| {
+                let Some(daemon) = error_weak.upgrade() else {
+                    return;
+                };
+                let mut inner = daemon.lock();
+                if inner.state == RECORDING {
+                    inner.fail(&message, ErrorSource::Capture);
+                }
+            }));
+            engine.set_raw_stt_hook(Arc::new(move |event: RawSttEvent| {
+                let Some(daemon) = weak.upgrade() else {
+                    return;
+                };
+                let mut inner = daemon.lock();
+                match event {
+                    RawSttEvent::Update {
+                        stream,
+                        committed,
+                        tokens,
+                        ..
+                    } => {
+                        if let Err((message, source)) =
+                            inner.update_inner(stream, committed, tokens)
+                        {
+                            inner.fail(&message, source);
+                        }
+                    }
+                    RawSttEvent::Final {
+                        stream,
+                        text,
+                        tokens,
+                    } => {
+                        if let Err((message, source)) =
+                            inner.on_final_inner(stream, &text, &tokens)
+                        {
+                            inner.fail(&message, source);
+                        }
+                    }
+                    RawSttEvent::Error { message } => inner.on_stt_error(message),
+                }
+            }));
+        }
         daemon
     }
 
@@ -260,24 +280,25 @@ impl Daemon {
     }
 
     pub fn prepare(&self) {
-        let mut inner = self.lock();
-        if let Err(error) = inner.ensure_stt() {
-            inner.stt_error = Some(error.clone());
+        let engine = {
+            let inner = self.lock();
+            Arc::clone(&inner.engine)
+        };
+        if let Err(error) = engine.ensure_stt() {
+            let inner = self.lock();
             (inner.log)(&format!("stt worker failed to start: {error}"));
         }
     }
 
     pub fn close(&self) {
-        let mut inner = self.lock();
-        inner.closed = true;
-        inner.stop_capture();
-        inner.accepting_audio = false;
-        inner.clear_silence();
-        // Close the STT process after releasing the daemon lock: its reader
-        // thread invokes callbacks that lock the daemon.
-        let mut stt = std::mem::replace(&mut inner.stt, Box::new(ClosedStt));
-        drop(inner);
-        stt.close();
+        let engine = {
+            let mut inner = self.lock();
+            inner.closed = true;
+            inner.accepting_audio = false;
+            inner.clear_silence();
+            Arc::clone(&inner.engine)
+        };
+        engine.close();
     }
 
     pub fn status(&self) -> Value {
@@ -448,21 +469,11 @@ impl Inner {
     }
 
     fn stream_spec(&self) -> Value {
-        match self.config.stt_stream_mode {
-            SttStreamMode::CacheAware => {
-                json!({"mode": "cache_aware", "att_right": self.config.stt_att_right})
-            }
-            SttStreamMode::Buffered => json!({
-                "mode": "buffered",
-                "left_ms": self.config.stt_left_ms,
-                "chunk_ms": self.config.stt_chunk_ms,
-                "right_ms": self.config.stt_right_ms,
-            }),
-        }
+        stream_spec(&self.config)
     }
 
     fn dispatch_command(&mut self, name: &str, args: Map<String, Value>) {
-        let at = self.captured_samples;
+        let at = self.engine.sample();
         let data = value_map(vec![
             ("name", json!(name)),
             ("args", Value::Object(args.clone())),
@@ -555,7 +566,7 @@ impl Inner {
                     Some(duration_ms) => value_map(vec![("duration_ms", json!(duration_ms))]),
                     None => Map::new(),
                 };
-                let at = self.captured_samples;
+                let at = self.engine.sample();
                 self.emit_event("silence", at, data);
             }
             Action::Boundary {
@@ -567,7 +578,7 @@ impl Inner {
                     (self.log)("plugin boundary action ignored: not recording");
                     return Ok(());
                 }
-                let at = self.captured_samples;
+                let at = self.engine.sample();
                 let tag = match next_tag {
                     Some(name) if !name.is_empty() => Tag::new(name),
                     Some(_) => {
@@ -663,8 +674,7 @@ impl Inner {
 
     fn session_toggle_inner(&mut self) -> Result<Value, (String, ErrorSource)> {
         if self.state == IDLE {
-            if let Err(error) = self.ensure_stt() {
-                self.stt_error = Some(error.clone());
+            if let Err(error) = self.engine.ensure_stt() {
                 return Err((error, ErrorSource::Stt));
             }
             self.queued_audio.clear();
@@ -672,7 +682,6 @@ impl Inner {
             self.pending_boundaries.clear();
             self.next_boundary = None;
             self.stopping = false;
-            self.captured_samples = 0;
             self.segment_sent_until = 0;
             let id = self.next_segment_id;
             self.next_segment_id += 1;
@@ -690,7 +699,7 @@ impl Inner {
             self.input_level = 0.0;
             self.clear_silence();
             self.publish_status();
-            self.stt.begin(id, self.stream_spec());
+            self.engine.stt_begin(id, self.stream_spec());
             if let Err(error) = self.start_capture() {
                 return Err((error, ErrorSource::Capture));
             }
@@ -704,7 +713,7 @@ impl Inner {
         if self.state == RECORDING && !self.stopping {
             self.stopping = true;
             self.input_level = 0.0;
-            let at = self.captured_samples;
+            let at = self.engine.sample();
             self.end_silence(at, "session_stop");
             self.publish_status();
             let data = value_map(vec![("action", json!("stop"))]);
@@ -725,7 +734,7 @@ impl Inner {
         if self.state != RECORDING || self.stopping {
             return Ok(self.reply(true, None, Map::new()));
         }
-        let at = self.captured_samples;
+        let at = self.engine.sample();
         self.emit_event("end_paragraph", at, Map::new());
         self.tag = Tag::prose();
         self.add_boundary(Boundary {
@@ -756,7 +765,7 @@ impl Inner {
         }
         self.tag = new_tag.clone();
         self.publish_status();
-        let at = self.captured_samples;
+        let at = self.engine.sample();
         let data = value_map(vec![("name", json!(name))]);
         self.emit_event("tag", at, data);
         self.add_boundary(Boundary {
@@ -780,102 +789,14 @@ impl Inner {
         self.pump();
     }
 
-    fn ensure_stt(&mut self) -> Result<(), String> {
-        if let Some(previous) = self.stt_error.clone() {
-            (self.log)(&format!("restarting stt worker after: {previous}"));
-            self.stt.close();
-            self.stt = (self.stt_factory)();
-            self.stt_started = false;
-            self.stt_error = None;
-        }
-        if !self.stt_started {
-            self.start_stt_callbacks()?;
-            self.stt_started = true;
-        }
-        Ok(())
-    }
-
-    fn start_stt_callbacks(&mut self) -> Result<(), String> {
-        let weak = self.self_ref.clone();
-        let weak_update = weak.clone();
-        let on_update: Arc<dyn Fn(u64, String, String, Vec<SttToken>) + Send + Sync> = Arc::new(
-            move |segment_id, committed, _tentative, tokens| {
-                let Some(daemon) = weak_update.upgrade() else {
-                    return;
-                };
-                let mut inner = daemon.lock();
-                if let Err((message, source)) = inner.update_inner(segment_id, committed, tokens)
-                {
-                    inner.fail(&message, source);
-                }
-            },
-        );
-        let weak_final = weak.clone();
-        let on_final: Arc<dyn Fn(u64, String, Vec<SttToken>) + Send + Sync> =
-            Arc::new(move |segment_id, text, tokens| {
-                let Some(daemon) = weak_final.upgrade() else {
-                    return;
-                };
-                let mut inner = daemon.lock();
-                if let Err((message, source)) = inner.on_final_inner(segment_id, &text, &tokens) {
-                    inner.fail(&message, source);
-                }
-            });
-        let weak_error = weak.clone();
-        let on_error: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |message| {
-            let Some(daemon) = weak_error.upgrade() else {
-                return;
-            };
-            let mut inner = daemon.lock();
-            inner.on_stt_error(message);
-        });
-        let weak_ready = weak;
-        let on_ready: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(move || {
-            let Some(daemon) = weak_ready.upgrade() else {
-                return;
-            };
-            let inner = daemon.lock();
-            (inner.log)("stt worker ready");
-        }));
-        let callbacks = SttCallbacks {
-            on_update,
-            on_final,
-            on_error,
-            on_ready,
-        };
-        self.stt.start(callbacks).map_err(|error| error.to_string())
-    }
-
     fn start_capture(&mut self) -> Result<(), String> {
         self.accepting_audio = true;
-        let weak = self.self_ref.clone();
-        let on_frame = Box::new(move |frame: AudioFrame| {
-            let Some(daemon) = weak.upgrade() else {
-                return;
-            };
-            let mut inner = daemon.lock();
-            if let Err(message) = inner.on_frame(frame) {
-                inner.fail(&message, ErrorSource::Capture);
-            }
-        });
-        let weak_error = self.self_ref.clone();
-        let on_error = Box::new(move |message: String| {
-            let Some(daemon) = weak_error.upgrade() else {
-                return;
-            };
-            let mut inner = daemon.lock();
-            if inner.state == RECORDING {
-                inner.fail(&message, ErrorSource::Capture);
-            }
-        });
-        self.capture
-            .start(on_frame, on_error)
-            .map_err(|error| error.to_string())
+        self.engine.start_capture()
     }
 
     fn stop_capture(&mut self) {
         self.accepting_audio = false;
-        self.capture.stop();
+        self.engine.stop_capture();
     }
 
     fn on_frame(&mut self, frame: AudioFrame) -> Result<(), String> {
@@ -899,7 +820,6 @@ impl Inner {
         let frame_start = frame.start_sample;
         let frame_end = frame.end_sample();
         self.detect_silence(frame_start, frame_end, target);
-        self.captured_samples = self.captured_samples.max(frame_end);
         self.queued_audio.push_back(frame);
         if self.queued_audio.len() > MAX_UNSENT_FRAMES {
             return Err(
@@ -911,12 +831,11 @@ impl Inner {
     }
 
     fn on_stt_error(&mut self, message: String) {
-        self.stt_error = Some(message.clone());
         if self.state == RECORDING {
             self.fail(&message, ErrorSource::Stt);
         } else {
             (self.log)(&format!("stt worker error: {message}"));
-            let at = self.captured_samples;
+            let at = self.engine.sample();
             self.emit_event("error", at, error_data(&message, ErrorSource::Stt));
         }
     }
@@ -1040,7 +959,7 @@ impl Inner {
             ending: false,
         });
         self.segment_sent_until = start;
-        self.stt.begin(new_id, self.stream_spec());
+        self.engine.stt_begin(new_id, self.stream_spec());
         self.next_boundary = self.pending_boundaries.pop_front();
         (self.log)(&format!(
             "segment {seg_id} committed under tag={}; next tag={}",
@@ -1151,7 +1070,7 @@ impl Inner {
         let segment = self.segment.take();
         if let Some(mut segment) = segment {
             if !segment.ending {
-                self.stt.cancel(segment.id);
+                self.engine.stt_cancel(segment.id);
             }
             let closing = segment.output.finish();
             if !closing.is_empty() {
@@ -1171,7 +1090,7 @@ impl Inner {
         self.clear_silence();
         self.publish_status();
         (self.log)(&format!("error: {message}"));
-        let at = self.captured_samples;
+        let at = self.engine.sample();
         self.emit_event("error", at, error_data(message, source));
         self.reply(false, Some(message), Map::new())
     }
@@ -1231,7 +1150,7 @@ impl Inner {
                 if let Some(segment) = self.segment.as_mut() {
                     segment.ending = true;
                 }
-                self.stt.end(seg_id);
+                self.engine.stt_end(seg_id);
                 (self.log)(&format!(
                     "segment {seg_id} ending tag={tag} at={limit}"
                 ));
@@ -1247,14 +1166,14 @@ impl Inner {
             .saturating_mul(BYTES_PER_SAMPLE)
             / 1000;
         if self.feed_buffer.len() >= feed_bytes {
-            self.stt.feed(segment_id, &self.feed_buffer);
+            self.engine.stt_feed(segment_id, &self.feed_buffer);
             self.feed_buffer.clear();
         }
     }
 
     fn flush_audio(&mut self, segment_id: u64) {
         if !self.feed_buffer.is_empty() {
-            self.stt.feed(segment_id, &self.feed_buffer);
+            self.engine.stt_feed(segment_id, &self.feed_buffer);
             self.feed_buffer.clear();
         }
     }
@@ -1263,9 +1182,11 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::{Action, CoreSink, Event, OutputOp, TransformResult, Transformer};
+    use crate::tokens::{SttToken, Token};
+    use std::io;
     use voice_bridge_core::capture::AudioFrame;
-    use voice_bridge_core::stream::{Action, CoreSink, Event, OutputOp, TransformResult, Transformer};
-    use voice_bridge_core::tokens::{SttToken, Token};
+    use voice_bridge_core::stt::SttCallbacks;
     use serde_json::{json, Map, Value};
     use std::collections::HashMap;
     use std::path::PathBuf;

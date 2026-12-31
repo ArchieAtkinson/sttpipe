@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use voice_bridge_core::stream::{Action, CoreSink, Event, OutputOp};
+use crate::stream::{Action, CoreSink, Event, OutputOp};
 
 pub enum Message {
     Ops(Vec<OutputOp>),
@@ -540,7 +540,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use crate::formatting::Tag;
-    use voice_bridge_core::stream::{Action, CoreSink, Event, OutputOp};
+    use crate::stream::{Action, CoreSink, Event, OutputOp};
 
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);

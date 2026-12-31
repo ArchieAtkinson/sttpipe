@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Opaque tag name attached to tokens and segments. Temporarily kept in the
-/// core during the crate split; toolkit re-exports it and Task 3 removes it
-/// from core along with the remaining dictation types.
+/// Opaque tag name attached to tokens and segments.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Tag(String);

@@ -45,6 +45,36 @@ pub struct SttCallbacks {
     pub on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+pub trait SttBackend: Send {
+    fn start(&mut self, callbacks: SttCallbacks) -> io::Result<()>;
+    fn begin(&self, stream: u64, spec: Value);
+    fn feed(&self, stream: u64, samples: &[u8]);
+    fn end(&self, stream: u64);
+    fn cancel(&self, stream: u64);
+    fn close(&mut self);
+}
+
+impl SttBackend for SttProcess {
+    fn start(&mut self, callbacks: SttCallbacks) -> io::Result<()> {
+        SttProcess::start(self, callbacks)
+    }
+    fn begin(&self, stream: u64, spec: Value) {
+        SttProcess::begin(self, stream, spec)
+    }
+    fn feed(&self, stream: u64, samples: &[u8]) {
+        SttProcess::feed(self, stream, samples)
+    }
+    fn end(&self, stream: u64) {
+        SttProcess::end(self, stream)
+    }
+    fn cancel(&self, stream: u64) {
+        SttProcess::cancel(self, stream)
+    }
+    fn close(&mut self) {
+        SttProcess::close(self)
+    }
+}
+
 impl Clone for SttCallbacks {
     fn clone(&self) -> Self {
         Self {

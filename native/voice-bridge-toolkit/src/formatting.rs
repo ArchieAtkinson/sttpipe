@@ -1,4 +1,4 @@
-pub use voice_bridge_core::tag::Tag;
+pub use crate::tag::Tag;
 
 use std::sync::Arc;
 

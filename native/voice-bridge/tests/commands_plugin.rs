@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use voice_bridge_toolkit::formatting::Tag;
-use voice_bridge_core::stream::{Action, TransformResult, Transformer};
-use voice_bridge_core::tokens::Token;
+use voice_bridge_toolkit::stream::{Action, TransformResult, Transformer};
+use voice_bridge_toolkit::tokens::Token;
 
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);

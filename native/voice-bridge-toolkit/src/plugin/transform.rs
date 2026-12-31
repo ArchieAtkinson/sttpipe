@@ -4,8 +4,8 @@ use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::sync::Arc;
 use crate::formatting::Tag;
-use voice_bridge_core::stream::{Action, TransformResult, Transformer};
-use voice_bridge_core::tokens::Token;
+use crate::stream::{Action, TransformResult, Transformer};
+use crate::tokens::Token;
 
 /// Validates one Lua action table using the neutral action vocabulary.
 pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
@@ -420,7 +420,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use voice_bridge_core::pipeline::TextPipeline;
+    use crate::pipeline::TextPipeline;
 
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -1,4 +1,3 @@
-use crate::tag::Tag;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,13 +7,11 @@ pub struct SttToken {
     pub t1_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Token {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenTiming {
     pub text: String,
-    pub segment: u64,
-    pub tag: Tag,
-    pub t0_sample: Option<i64>,
-    pub t1_sample: Option<i64>,
+    pub t0_sample: i64,
+    pub t1_sample: i64,
 }
 
 pub fn split_delta(delta: &str) -> Vec<String> {
@@ -52,18 +49,14 @@ fn find_chars(haystack: &[char], needle: &[char], from: usize) -> Option<usize> 
 }
 
 pub struct TokenBuilder {
-    segment: u64,
-    tag: Tag,
     start_sample: i64,
     cursor: usize,
     last_sample: i64,
 }
 
 impl TokenBuilder {
-    pub fn new(segment: u64, tag: Tag, start_sample: i64) -> Self {
+    pub fn new(start_sample: i64) -> Self {
         Self {
-            segment,
-            tag,
             start_sample,
             cursor: 0,
             last_sample: start_sample,
@@ -75,7 +68,7 @@ impl TokenBuilder {
         delta: &str,
         stt_tokens: &[SttToken],
         audio_end_sample: i64,
-    ) -> Vec<Token> {
+    ) -> Vec<TokenTiming> {
         let mut concat: Vec<char> = Vec::new();
         let mut rows: Vec<(usize, usize, &SttToken)> = Vec::new();
         for token in stt_tokens {
@@ -126,12 +119,10 @@ impl TokenBuilder {
                 (Some(start), Some(start.max(audio_end_sample)))
             };
             self.last_sample = t1.unwrap();
-            result.push(Token {
+            result.push(TokenTiming {
                 text: piece,
-                segment: self.segment,
-                tag: self.tag.clone(),
-                t0_sample: t0,
-                t1_sample: t1,
+                t0_sample: t0.unwrap(),
+                t1_sample: t1.unwrap(),
             });
         }
         result
@@ -141,7 +132,6 @@ impl TokenBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tag::Tag;
 
     fn stt(text: &str, t0: Option<i64>, t1: Option<i64>) -> SttToken {
         SttToken {
@@ -160,110 +150,112 @@ mod tests {
 
     #[test]
     fn token_times_use_stt_rows() {
-        let mut builder = TokenBuilder::new(2, Tag::new("thought"), 16000);
+        let mut builder = TokenBuilder::new(16000);
         let tokens = builder.feed(
             "Hello world",
             &[stt("Hello", Some(0), Some(400)), stt("world", Some(400), Some(800))],
             30000,
         );
-        let got: Vec<(&str, Option<i64>, Option<i64>)> = tokens
+        let got: Vec<(&str, i64, i64)> = tokens
             .iter()
             .map(|t| (t.text.as_str(), t.t0_sample, t.t1_sample))
             .collect();
-        assert_eq!(got, vec![("Hello ", Some(16000), Some(22400)), ("world", Some(22400), Some(28800))]);
-        assert!(tokens.iter().all(|t| t.segment == 2 && t.tag == Tag::new("thought")));
+        assert_eq!(got, vec![("Hello ", 16000, 22400), ("world", 22400, 28800)]);
     }
 
     #[test]
     fn token_times_fall_back_to_audio_bounds() {
-        let mut builder = TokenBuilder::new(0, Tag::prose(), 8000);
+        let mut builder = TokenBuilder::new(8000);
         let tokens = builder.feed("Hello", &[stt("Hello", None, None)], 16000);
-        let got: Vec<(Option<i64>, Option<i64>)> =
-            tokens.iter().map(|t| (t.t0_sample, t.t1_sample)).collect();
-        assert_eq!(got, vec![(Some(8000), Some(16000))]);
+        let got: Vec<(i64, i64)> = tokens
+            .iter()
+            .map(|t| (t.t0_sample, t.t1_sample))
+            .collect();
+        assert_eq!(got, vec![(8000, 16000)]);
     }
 
     #[test]
     fn token_times_fall_back_when_rows_do_not_match_text() {
-        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
+        let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed("Hello", &[stt("unrelated", Some(0), Some(100))], 3200);
-        let got: Vec<(Option<i64>, Option<i64>)> =
-            tokens.iter().map(|t| (t.t0_sample, t.t1_sample)).collect();
-        assert_eq!(got, vec![(Some(0), Some(3200))]);
+        let got: Vec<(i64, i64)> = tokens
+            .iter()
+            .map(|t| (t.t0_sample, t.t1_sample))
+            .collect();
+        assert_eq!(got, vec![(0, 3200)]);
     }
 
     #[test]
     fn token_times_align_across_cumulative_snapshot_feeds() {
-        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
+        let mut builder = TokenBuilder::new(0);
         let snapshot = [stt("Hello ", Some(0), Some(200)), stt("world", Some(200), Some(400))];
         let first = builder.feed("Hello ", &snapshot, 8000);
         let second = builder.feed("world", &snapshot, 16000);
-        let first_got: Vec<(&str, Option<i64>, Option<i64>)> = first
+        let first_got: Vec<(&str, i64, i64)> = first
             .iter()
             .map(|t| (t.text.as_str(), t.t0_sample, t.t1_sample))
             .collect();
-        let second_got: Vec<(&str, Option<i64>, Option<i64>)> = second
+        let second_got: Vec<(&str, i64, i64)> = second
             .iter()
             .map(|t| (t.text.as_str(), t.t0_sample, t.t1_sample))
             .collect();
-        assert_eq!(first_got, vec![("Hello ", Some(0), Some(3200))]);
-        assert_eq!(second_got, vec![("world", Some(3200), Some(6400))]);
+        assert_eq!(first_got, vec![("Hello ", 0, 3200)]);
+        assert_eq!(second_got, vec![("world", 3200, 6400)]);
     }
 
     #[test]
     fn repeated_words_match_successive_rows() {
-        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
+        let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed(
             "go go",
             &[stt("go ", Some(0), Some(100)), stt("go", Some(100), Some(200))],
             16000,
         );
-        let got: Vec<(&str, Option<i64>, Option<i64>)> = tokens
+        let got: Vec<(&str, i64, i64)> = tokens
             .iter()
             .map(|t| (t.text.as_str(), t.t0_sample, t.t1_sample))
             .collect();
-        assert_eq!(
-            got,
-            vec![("go ", Some(0), Some(1600)), ("go", Some(1600), Some(3200))]
-        );
+        assert_eq!(got, vec![("go ", 0, 1600), ("go", 1600, 3200)]);
     }
 
     #[test]
     fn tentative_rows_do_not_shift_committed_times() {
-        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
+        let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed(
             "Hello",
             &[stt("Hello", Some(0), Some(100)), stt(" there", Some(100), Some(200))],
             16000,
         );
-        let got: Vec<(&str, Option<i64>, Option<i64>)> = tokens
+        let got: Vec<(&str, i64, i64)> = tokens
             .iter()
             .map(|t| (t.text.as_str(), t.t0_sample, t.t1_sample))
             .collect();
-        assert_eq!(got, vec![("Hello", Some(0), Some(1600))]);
+        assert_eq!(got, vec![("Hello", 0, 1600)]);
     }
 
     #[test]
     fn repeated_committed_word_uses_first_snapshot_row() {
-        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
+        let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed(
             "go",
             &[stt("go", Some(0), Some(100)), stt(" go", Some(100), Some(200))],
             16000,
         );
-        let got: Vec<(&str, Option<i64>, Option<i64>)> = tokens
+        let got: Vec<(&str, i64, i64)> = tokens
             .iter()
             .map(|t| (t.text.as_str(), t.t0_sample, t.t1_sample))
             .collect();
-        assert_eq!(got, vec![("go", Some(0), Some(1600))]);
+        assert_eq!(got, vec![("go", 0, 1600)]);
     }
 
     #[test]
     fn missing_token_rows_fall_back_to_audio_bounds() {
-        let mut builder = TokenBuilder::new(0, Tag::prose(), 0);
+        let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed("Hello", &[], 3200);
-        let got: Vec<(Option<i64>, Option<i64>)> =
-            tokens.iter().map(|t| (t.t0_sample, t.t1_sample)).collect();
-        assert_eq!(got, vec![(Some(0), Some(3200))]);
+        let got: Vec<(i64, i64)> = tokens
+            .iter()
+            .map(|t| (t.t0_sample, t.t1_sample))
+            .collect();
+        assert_eq!(got, vec![(0, 3200)]);
     }
 }
