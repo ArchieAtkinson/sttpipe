@@ -206,9 +206,8 @@ fn cues_plays_on_tag_marker_session_start_error() {
     let mut tag_data = JsonMap::new();
     tag_data.insert("name".to_string(), json!("comment"));
     harness.send(event("tag", Tag::prose(), tag_data));
-    let mut marker_data = JsonMap::new();
-    marker_data.insert("number".to_string(), json!(1));
-    harness.send(event("marker", Tag::prose(), marker_data));
+    harness.dispatcher.command("marker", json!({}));
+    assert!(harness.dispatcher.drain(Duration::from_secs(5)));
     harness.send(event("error", Tag::prose(), JsonMap::new()));
 
     let p = |name: &str| harness.cue_dir.join(name).to_string_lossy().into_owned();
@@ -234,15 +233,23 @@ fn cues_plays_on_tag_marker_session_start_error() {
     harness.send(event("tag", Tag::prose(), unknown));
     assert_eq!(harness.calls().len(), 4);
     assert!(!harness.cue_dir.join("nope.wav").exists());
+    // Legacy marker/end_paragraph events are no longer cue triggers.
+    harness.send(event("marker", Tag::prose(), JsonMap::new()));
+    harness.send(event("end_paragraph", Tag::prose(), JsonMap::new()));
+    assert_eq!(harness.calls().len(), 4);
     assert!(harness.sink.fatals().is_empty());
     assert!(harness.logs.lock().unwrap().is_empty());
 }
 
 #[test]
-fn cues_plays_paragraph_tone_on_end_paragraph() {
+fn cues_plays_paragraph_tone_on_end_paragraph_command() {
     let dir = temp_dir("paragraph");
     let harness = Harness::with_fake_player(&dir);
-    harness.send(event("end_paragraph", Tag::prose(), JsonMap::new()));
+    let mut start_data = JsonMap::new();
+    start_data.insert("action".to_string(), json!("start"));
+    harness.send(event("session_toggle", Tag::prose(), start_data));
+    harness.dispatcher.command("end-paragraph", json!({}));
+    assert!(harness.dispatcher.drain(Duration::from_secs(5)));
     let path = harness.cue_dir.join("paragraph.wav");
     assert_eq!(
         harness.calls(),
@@ -252,6 +259,12 @@ fn cues_plays_paragraph_tone_on_end_paragraph() {
     let (_, _, _, _, _, frames, max_abs) = parse_wav(&bytes);
     assert_eq!(frames, 44100 * 100 / 1000);
     assert!(max_abs > 6000 && max_abs <= 6553, "max_abs={max_abs}");
+
+    // The command lifecycle event must not double-play the paragraph tone.
+    let mut command_data = JsonMap::new();
+    command_data.insert("name".to_string(), json!("end-paragraph"));
+    harness.send(event("command", Tag::prose(), command_data));
+    assert_eq!(harness.calls().len(), 1);
 }
 
 #[test]
@@ -385,10 +398,9 @@ fn cues_ignores_ops() {
     assert!(harness.calls().is_empty());
     assert!(!harness.cue_dir.join("marker.wav").exists());
 
-    // A marker event plays exactly one marker tone.
-    let mut marker_data = JsonMap::new();
-    marker_data.insert("number".to_string(), json!(1));
-    harness.send(event("marker", Tag::prose(), marker_data));
+    // A marker command plays exactly one marker tone; legacy marker events do not.
+    harness.dispatcher.command("marker", json!({}));
+    assert!(harness.dispatcher.drain(Duration::from_secs(5)));
     assert_eq!(
         harness.calls(),
         vec![harness
@@ -398,4 +410,35 @@ fn cues_ignores_ops() {
             .into_owned()]
     );
     assert!(harness.cue_dir.join("marker.wav").is_file());
+    harness.send(event("marker", Tag::prose(), JsonMap::new()));
+    assert_eq!(harness.calls().len(), 1);
+}
+
+#[test]
+fn cues_ignores_legacy_top_level_tag_cues() {
+    let dir = temp_dir("legacy-tag-cues");
+    let (script, player_log) = write_player(&dir);
+    let cue_dir = dir.join("cues");
+    let (log, _) = capture_logs();
+    let config = json!({
+        "plugin_dir": dir.to_string_lossy(),
+        "state_dir": dir.to_string_lossy(),
+        "plugins": ["cues"],
+        "player_cmd": [script.to_string_lossy()],
+        "cue_dir": cue_dir.to_string_lossy(),
+        "tag_cues": {
+            "note": { "freq": 600, "duration_ms": 80 }
+        },
+    });
+    let plugin = load_plugin(&config, "cues", log.clone()).unwrap();
+    let consumer = LuaConsumer::from_plugin(plugin);
+    let sink = Arc::new(RecordingSink::default());
+    let dispatcher = Dispatcher::new(vec![consumer], sink, log);
+    let mut data = JsonMap::new();
+    data.insert("name".to_string(), json!("note"));
+    dispatcher.event(event("tag", Tag::prose(), data));
+    assert!(dispatcher.drain(Duration::from_secs(5)));
+    dispatcher.close();
+    assert!(!cue_dir.join("note.wav").exists());
+    assert!(player_calls(&player_log).is_empty());
 }

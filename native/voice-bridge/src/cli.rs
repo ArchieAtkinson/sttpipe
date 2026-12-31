@@ -1074,8 +1074,6 @@ mod tests {
             stt_backend: "auto".to_string(),
             stt_perf_log: false,
             stream_output: true,
-            silence_threshold: 0.05,
-            silence_tick_ms: 250,
         };
         let pipeline = TextPipeline::new(Vec::new(), log.clone());
         let formatter: Arc<dyn Formatter> = Arc::new(FormatterChain::plain());

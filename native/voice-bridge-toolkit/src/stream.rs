@@ -112,6 +112,7 @@ pub enum Action {
     Event {
         name: String,
         data: Map<String, Value>,
+        at_sample: Option<i64>,
     },
 }
 
@@ -130,6 +131,9 @@ pub trait Transformer: Send {
 pub trait CoreSink: Send + Sync {
     fn output(&self, op: OutputOp);
     fn event(&self, event: Event);
+    /// Raw audio level updates while recording, delivered to consumer plugins
+    /// that opt in with `on_level(level, at_sample)`.
+    fn level(&self, _level: f32, _at_sample: i64) {}
 }
 
 #[cfg(test)]

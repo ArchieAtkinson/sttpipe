@@ -84,8 +84,6 @@ pub struct CoreConfig {
     pub stt_backend: String,
     pub stt_perf_log: bool,
     pub stream_output: bool,
-    pub silence_threshold: f32,
-    pub silence_tick_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -149,8 +147,6 @@ struct Inner {
     status_snapshot: Arc<RwLock<StatusSnapshot>>,
     display: Arc<DisplayStore>,
     hub: Option<Arc<Broadcaster>>,
-    silence_started_sample: Option<i64>,
-    silence_next_tick_sample: i64,
     state: String,
     tag: Option<Tag>,
     segment: Option<Segment>,
@@ -244,8 +240,6 @@ impl Daemon {
             status_snapshot: Arc::clone(&status_snapshot),
             display: Arc::clone(&display),
             hub: None,
-            silence_started_sample: None,
-            silence_next_tick_sample: 0,
             state: IDLE.to_string(),
             tag: None,
             segment: None,
@@ -366,7 +360,6 @@ impl Daemon {
         let engine = {
             let mut inner = self.lock();
             inner.closed = true;
-            inner.clear_silence();
             self.engine()
         };
         engine.close();
@@ -578,54 +571,6 @@ impl Inner {
         self.sink.event(event);
     }
 
-    fn end_silence(&mut self, at: i64, reason: &str) {
-        if let Some(start) = self.silence_started_sample.take() {
-            let at = at.max(start);
-            let data = value_map(vec![
-                ("silent_ms", json!(at.saturating_sub(start) as f64 / 16.0)),
-                ("reason", json!(reason)),
-            ]);
-            self.emit_event("silence_end", at, data);
-        }
-        self.silence_next_tick_sample = 0;
-    }
-
-    fn clear_silence(&mut self) {
-        self.silence_started_sample = None;
-        self.silence_next_tick_sample = 0;
-    }
-
-    fn detect_silence(&mut self, frame_start: i64, frame_end: i64, level: f32) {
-        let threshold = self.config.silence_threshold;
-        let tick_ms = self.config.silence_tick_ms.max(1);
-        let tick_samples = (tick_ms * 16) as i64;
-        if level < threshold {
-            if self.silence_started_sample.is_none() {
-                self.silence_started_sample = Some(frame_start);
-                self.silence_next_tick_sample = frame_start + tick_samples;
-                self.emit_event("silence_start", frame_start, Map::new());
-            }
-            while self.silence_next_tick_sample <= frame_end {
-                let start = self.silence_started_sample.unwrap_or(frame_start);
-                let at = self.silence_next_tick_sample;
-                let data = value_map(vec![(
-                    "silent_ms",
-                    json!(at.saturating_sub(start) as f64 / 16.0),
-                )]);
-                self.emit_event("silence_tick", at, data);
-                self.silence_next_tick_sample += tick_samples;
-            }
-        } else if let Some(start) = self.silence_started_sample.take() {
-            self.silence_next_tick_sample = 0;
-            let at = frame_start.max(start);
-            let data = value_map(vec![
-                ("silent_ms", json!(at.saturating_sub(start) as f64 / 16.0)),
-                ("reason", json!("speech")),
-            ]);
-            self.emit_event("silence_end", at, data);
-        }
-    }
-
     fn dispatch_command(&mut self, name: &str, args: Map<String, Value>) {
         let at = self.sample;
         let data = value_map(vec![
@@ -787,8 +732,12 @@ impl Inner {
             Action::Command { name, args } => {
                 self.dispatch_command(&name, args);
             }
-            Action::Event { name, data } => {
-                let at = self.sample;
+            Action::Event {
+                name,
+                data,
+                at_sample,
+            } => {
+                let at = at_sample.unwrap_or(self.sample);
                 self.emit_event(&name, at, data);
             }
             Action::Boundary {
@@ -906,7 +855,6 @@ impl Inner {
         self.input_level = 0.0;
         self.buffering = false;
         self.pending_output = None;
-        self.clear_silence();
     }
 
     fn on_recording(&mut self) {
@@ -924,7 +872,6 @@ impl Inner {
         self.final_revised = false;
         self.buffering = false;
         self.pending_output = None;
-        self.clear_silence();
         self.display.clear_all();
         let id = self.next_segment_id;
         self.next_segment_id += 1;
@@ -948,7 +895,6 @@ impl Inner {
         self.stopping = true;
         self.input_level = 0.0;
         let at = self.sample;
-        self.end_silence(at, "session_stop");
         self.publish_status();
         let data = value_map(vec![("action", json!("stop"))]);
         self.emit_event("session_toggle", at, data);
@@ -975,7 +921,7 @@ impl Inner {
         let frame_end = at_sample.max(frame_start);
         self.last_level_sample = frame_end;
         self.sample = frame_end;
-        self.detect_silence(frame_start, frame_end, target);
+        self.sink.level(target, at_sample);
     }
 
     fn on_tokens(
@@ -1257,7 +1203,6 @@ impl Inner {
         self.stopping = false;
         self.state = IDLE.to_string();
         self.input_level = 0.0;
-        self.clear_silence();
         self.display.clear_all();
         self.publish_status();
         if log_error {
@@ -1718,8 +1663,6 @@ mod tests {
             stt_backend: "auto".to_string(),
             stt_perf_log: false,
             stream_output,
-            silence_threshold: 0.05,
-            silence_tick_ms: 250,
         };
         configure(&mut config);
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2197,6 +2140,38 @@ mod tests {
             .iter()
             .any(|op| matches!(op, OutputOp::Append { text, .. } if text.contains("Next"))));
         assert_eq!(h.rendered(), "Hello Next");
+    }
+
+    #[test]
+    fn end_paragraph_boundary_breaks_and_resumes_prose_at_sample() {
+        let h = make();
+        h.daemon.tag("thought");
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("one");
+        assert_eq!(h.rendered(), "*one");
+        // This is the action the bundled dictation plugin returns for the
+        // `end-paragraph` command.
+        h.daemon.apply_actions(vec![Action::Boundary {
+            paragraph_end: true,
+            next_tag: Some("prose".to_string()),
+            after: Vec::new(),
+        }]);
+        h.capture.emit(1280);
+        h.stt.update("one two");
+        h.daemon.session_toggle();
+        h.stt.final_text("one two");
+        assert_eq!(h.rendered(), "*one*\n\ntwo\n\n");
+        let finals: Vec<_> = h
+            .events()
+            .into_iter()
+            .filter(|event| event.name == "segment_final")
+            .collect();
+        assert_eq!(finals[0].at_sample, 8000);
+        assert_eq!(finals[0].data["paragraph_end"], json!(true));
+        assert_eq!(finals[0].data["next_tag"], json!("prose"));
+        assert_eq!(finals[0].data["tag"], json!("thought"));
+        assert!(h.log_contains("segment 0 committed under tag=thought; next tag=prose"));
     }
 
     #[test]
@@ -2914,62 +2889,22 @@ mod tests {
     }
 
     #[test]
-    fn silence_start_tick_and_end_follow_audio_levels() {
+    fn plugin_emitted_event_uses_explicit_sample_when_given() {
         let h = make();
         h.start();
-        h.capture.emit(1280);
-        h.capture.emit(1280);
-        h.capture.emit(1280);
-        h.capture.emit(1280);
-        h.capture.emit_audio(0.5, 1280);
+        h.capture.emit(8000);
+        h.daemon.apply_actions(vec![Action::Event {
+            name: "custom_event".to_string(),
+            data: value_map(vec![("duration_ms", json!(420))]),
+            at_sample: Some(4000),
+        }]);
         let events: Vec<Event> = h
             .events()
             .into_iter()
-            .filter(|event| event.name.starts_with("silence"))
-            .collect();
-        assert_eq!(
-            events.iter().map(|event| event.name.as_str()).collect::<Vec<_>>(),
-            vec!["silence_start", "silence_tick", "silence_end"]
-        );
-        assert_eq!(events[0].at_sample, 0);
-        assert_eq!(events[1].at_sample, 4000);
-        assert_eq!(events[1].data["silent_ms"], json!(250.0));
-        assert_eq!(events[2].at_sample, 5120);
-        assert_eq!(events[2].data["silent_ms"], json!(320.0));
-        assert_eq!(events[2].data["reason"], json!("speech"));
-    }
-
-    #[test]
-    fn stopping_session_closes_active_silence() {
-        let h = make();
-        h.start();
-        h.capture.emit(1280);
-        h.daemon.session_toggle();
-        let events: Vec<Event> = h
-            .events()
-            .into_iter()
-            .filter(|event| event.name == "silence_end")
+            .filter(|event| event.name == "custom_event")
             .collect();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].at_sample, 1280);
-        assert_eq!(events[0].data["silent_ms"], json!(80.0));
-        assert_eq!(events[0].data["reason"], json!("session_stop"));
-    }
-
-    #[test]
-    fn silence_action_emits_silence_event() {
-        let h = make();
-        h.daemon
-            .apply_actions(vec![Action::Event {
-                name: "silence".to_string(),
-                data: value_map(vec![("duration_ms", json!(420))]),
-            }]);
-        let events: Vec<Event> = h
-            .events()
-            .into_iter()
-            .filter(|event| event.name == "silence")
-            .collect();
-        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].at_sample, 4000);
         assert_eq!(events[0].data["duration_ms"], json!(420));
     }
 
@@ -3124,6 +3059,7 @@ mod tests {
         h.daemon.apply_actions(vec![Action::Event {
             name: "custom_event".to_string(),
             data: value_map(vec![("value", json!(7))]),
+            at_sample: None,
         }]);
         let payload = h.timeline_payload();
         let event = payload["events"]
@@ -3353,6 +3289,7 @@ mod tests {
                         ("index", json!(index)),
                         ("pad", json!(pad.clone())),
                     ]),
+                    at_sample: None,
                 })
                 .collect();
             h.daemon.apply_actions(actions);

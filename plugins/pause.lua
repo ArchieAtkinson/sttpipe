@@ -124,8 +124,8 @@ local function build_actions(silent_ms)
   end
   if settings.action == "paragraph" then
     actions[#actions + 1] = {
-      op = "trigger",
-      command = "end-paragraph",
+      op = "command",
+      name = "end-paragraph",
       args = {},
     }
   elseif settings.action == "marker" then

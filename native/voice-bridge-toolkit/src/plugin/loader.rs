@@ -73,12 +73,14 @@ impl std::error::Error for LoadError {}
 /// Returns the bundled Lua source for a known plugin name.
 pub fn embedded_source(name: &str) -> Option<&'static str> {
     match name {
+        "dictation" => Some(include_str!("../../../../plugins/dictation.lua")),
         "markdown" => Some(include_str!("../../../../plugins/markdown.lua")),
         "commands" => Some(include_str!("../../../../plugins/commands.lua")),
         "helix" => Some(include_str!("../../../../plugins/helix.lua")),
         "hooks" => Some(include_str!("../../../../plugins/hooks.lua")),
         "cues" => Some(include_str!("../../../../plugins/cues.lua")),
         "pause" => Some(include_str!("../../../../plugins/pause.lua")),
+        "silence" => Some(include_str!("../../../../plugins/silence.lua")),
         _ => None,
     }
 }
@@ -637,5 +639,21 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("commands entries"));
+    }
+
+    #[test]
+    fn dictation_and_silence_are_embedded_consumers() {
+        let dir = temp_dir("defaults-embedded");
+        let (log, _) = capture_logs();
+        let config = config_for(&dir, &["dictation", "silence"]);
+        let loaded = load_plugins(&config, log).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "dictation");
+        assert_eq!(loaded[0].commands, Some(vec!["end-paragraph".to_string()]));
+        assert!(loaded[0].roles.consumer);
+        assert_eq!(loaded[1].name, "silence");
+        assert!(loaded[1].roles.consumer);
+        assert!(embedded_source("dictation").is_some());
+        assert!(embedded_source("silence").is_some());
     }
 }

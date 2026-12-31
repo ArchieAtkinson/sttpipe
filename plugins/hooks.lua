@@ -2,22 +2,6 @@ local vb = require("voice_bridge")
 
 local config = vb.config
 
-local HOOK_EVENTS = {
-  session_start = true,
-  session_stop = true,
-  segment_final = true,
-  tag = true,
-  marker = true,
-  command = true,
-  end_paragraph = true,
-  session_toggle = true,
-  error = true,
-  silence = true,
-  silence_start = true,
-  silence_tick = true,
-  silence_end = true,
-}
-
 local job_commands = {}
 
 local function log_command_error(command, detail)
@@ -29,9 +13,12 @@ local function validate(cfg)
   if hooks == nil then
     return
   end
+  if type(hooks) ~= "table" then
+    error("hooks must be a table of lists of strings", 0)
+  end
   for name in pairs(hooks) do
-    if not HOOK_EVENTS[name] then
-      error("unknown hook event: '" .. tostring(name) .. "'", 0)
+    if type(name) ~= "string" or name:match("^%s*$") then
+      error("hook event name must be a non-empty string", 0)
     end
   end
 end
@@ -158,7 +145,25 @@ local function parse_actions(text)
       elseif json_type(data) ~= "object" then
         error("hook action field 'data' must be an object", 0)
       end
-      actions[#actions + 1] = { op = "event", name = name, data = data }
+      local at_sample = item.at_sample
+      if at_sample ~= nil then
+        if
+          type(at_sample) ~= "number"
+          or math.type(at_sample) ~= "integer"
+          or at_sample < 0
+        then
+          error(
+            "hook action field 'at_sample' must be a non-negative integer",
+            0
+          )
+        end
+      end
+      actions[#actions + 1] = {
+        op = "event",
+        name = name,
+        data = data,
+        at_sample = at_sample,
+      }
     else
       error("unknown hook action op: '" .. op .. "'", 0)
     end

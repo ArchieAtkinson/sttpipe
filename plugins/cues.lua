@@ -76,11 +76,6 @@ local function settings_from_config(cfg)
       cues = parse_tag_cues(cue_config.tag_cues, "plugin_config.cues")
     end
   end
-  local legacy = cfg and cfg.tag_cues
-  local legacy_cues = parse_tag_cues(legacy, "cues")
-  if cues == nil then
-    cues = legacy_cues
-  end
   return cues
 end
 
@@ -206,7 +201,12 @@ local function play(cue)
   pcall(vb.spawn, argv, {})
 end
 
+local state = "idle"
+
 local function on_event(event)
+  if type(event.state) == "string" then
+    state = event.state
+  end
   local kind = event.event
   if kind == "session_start" then
     local tag = event.tag
@@ -221,10 +221,6 @@ local function on_event(event)
     if type(name) == "string" and TONE_SPECS[name] ~= nil then
       play(name)
     end
-  elseif kind == "marker" then
-    play("marker")
-  elseif kind == "end_paragraph" then
-    play("paragraph")
   elseif kind == "error" then
     play("error")
   end
@@ -233,6 +229,13 @@ end
 local function on_command(name, _args)
   if name == "marker" then
     play("marker")
+    return true
+  end
+  if name == "end-paragraph" then
+    if state ~= "idle" then
+      play("paragraph")
+    end
+    return true
   end
   return false
 end
@@ -242,7 +245,7 @@ local function validate(cfg)
 end
 
 return {
-  commands = { "marker" },
+  commands = { "marker", "end-paragraph" },
   validate = validate,
   on_event = on_event,
   on_command = on_command,

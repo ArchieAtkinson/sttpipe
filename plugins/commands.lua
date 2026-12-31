@@ -210,7 +210,7 @@ local function command_action(command)
     return { op = "command", name = "marker", args = {} }
   end
   if command == "paragraph" then
-    return { op = "trigger", command = "end-paragraph", args = {} }
+    return { op = "command", name = "end-paragraph", args = {} }
   end
   return { op = "trigger", command = "tag", args = { name = command } }
 end

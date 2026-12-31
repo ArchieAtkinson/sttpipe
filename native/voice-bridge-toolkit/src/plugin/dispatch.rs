@@ -16,6 +16,7 @@ use crate::stream::{Action, CoreSink, Event, OutputOp};
 pub enum Message {
     Ops(Vec<OutputOp>),
     Event(Event),
+    Level { level: f32, at_sample: i64 },
     Command { name: String, args: JsonValue },
     JobDone { job: Job, result: JobResult },
     PluginMessage { from: String, message: JsonValue },
@@ -33,15 +34,21 @@ pub struct LuaConsumer {
     pub name: String,
     pub table: Table,
     pub commands: Option<Vec<String>>,
+    pub on_level: bool,
     pub host: LuaHost,
 }
 
 impl LuaConsumer {
     pub fn from_plugin(plugin: LoadedPlugin) -> Self {
+        let on_level = matches!(
+            plugin.table.get::<Value>("on_level"),
+            Ok(Value::Function(_))
+        );
         Self {
             name: plugin.name,
             table: plugin.table,
             commands: plugin.commands,
+            on_level,
             host: plugin.host,
         }
     }
@@ -186,6 +193,7 @@ pub struct ConsumerWorker {
     queue: Arc<WorkerQueue>,
     shared: Arc<HostShared>,
     commands: Option<Vec<String>>,
+    on_level: bool,
     handle: Mutex<Option<JoinHandle<()>>>,
     finished: Arc<FinishSignal>,
 }
@@ -196,6 +204,7 @@ impl ConsumerWorker {
         let queue = Arc::new(WorkerQueue::new());
         let shared = consumer.host.shared();
         let commands = consumer.commands.clone();
+        let on_level = consumer.on_level;
         if let Some(bus) = shared.message_bus() {
             let deliver_queue = queue.clone();
             bus.set_deliverer(
@@ -229,6 +238,7 @@ impl ConsumerWorker {
                 let display = host.display_store();
                 let on_ops = table.get::<Option<Function>>("on_ops").ok().flatten();
                 let on_event = table.get::<Option<Function>>("on_event").ok().flatten();
+                let on_level = table.get::<Option<Function>>("on_level").ok().flatten();
                 let on_command = table.get::<Option<Function>>("on_command").ok().flatten();
                 let on_job = table.get::<Option<Function>>("on_job").ok().flatten();
                 let on_message = table
@@ -240,6 +250,7 @@ impl ConsumerWorker {
                     lua,
                     on_ops,
                     on_event,
+                    on_level,
                     on_command,
                     on_job,
                     on_message,
@@ -283,9 +294,14 @@ impl ConsumerWorker {
             queue,
             shared,
             commands,
+            on_level,
             handle: Mutex::new(Some(handle)),
             finished,
         }
+    }
+
+    fn accepts_level(&self) -> bool {
+        self.on_level
     }
 
     fn accepts_command(&self, name: &str) -> bool {
@@ -301,6 +317,7 @@ struct WorkerCtx {
     lua: Lua,
     on_ops: Option<Function>,
     on_event: Option<Function>,
+    on_level: Option<Function>,
     on_command: Option<Function>,
     on_job: Option<Function>,
     on_message: Option<Function>,
@@ -335,6 +352,17 @@ impl WorkerCtx {
                 self.budget.reset();
                 let value = callback
                     .call::<Value>(Value::Table(lua_event))
+                    .map_err(|e| e.to_string())?;
+                self.apply_returned_actions(value)?;
+                Ok(())
+            }
+            Message::Level { level, at_sample } => {
+                let Some(callback) = self.on_level.clone() else {
+                    return Ok(());
+                };
+                self.budget.reset();
+                let value = callback
+                    .call::<Value>((level as f64, at_sample))
                     .map_err(|e| e.to_string())?;
                 self.apply_returned_actions(value)?;
                 Ok(())
@@ -535,6 +563,14 @@ impl CoreSink for Dispatcher {
     fn event(&self, event: Event) {
         for worker in &self.workers {
             worker.queue.enqueue(Message::Event(event.clone()));
+        }
+    }
+
+    fn level(&self, level: f32, at_sample: i64) {
+        for worker in &self.workers {
+            if worker.accepts_level() {
+                worker.queue.enqueue(Message::Level { level, at_sample });
+            }
         }
     }
 }
@@ -1520,6 +1556,71 @@ mod tests {
         });
         assert!(wait_log(&logs, "plugin displayer disabled:", Duration::from_secs(2)));
         assert!(store.is_empty());
+        dispatcher.close();
+    }
+
+    #[test]
+    fn on_level_delivers_raw_levels_and_applies_actions() {
+        let dir = temp_dir("on-level");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "leveler",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_level = function(level, at_sample)
+                vb.log(string.format("level:%.2f:%d", level, at_sample))
+                if at_sample == 1280 then
+                  return {
+                    {
+                      op = "event",
+                      name = "silence_start",
+                      data = {},
+                      at_sample = 0,
+                    },
+                  }
+                end
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let ignored = load_consumer(
+            &dir,
+            "plain",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_event = function()
+                vb.log("plain-event")
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer, ignored], sink.clone(), log.clone());
+        dispatcher.level(0.25, 1280);
+        dispatcher.level(0.5, 2560);
+        assert!(wait_log(&logs, "level:0.50:2560", Duration::from_secs(2)));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert_eq!(
+            sink.actions(),
+            vec![Action::Event {
+                name: "silence_start".to_string(),
+                data: JsonMap::new(),
+                at_sample: Some(0),
+            }]
+        );
+        let captured = logs.lock().unwrap();
+        assert!(captured.iter().any(|line| line == "level:0.25:1280"));
+        assert_eq!(
+            captured.iter().filter(|line| line.contains("level:")).count(),
+            2,
+            "only on_level consumers receive levels: {captured:?}"
+        );
+        drop(captured);
         dispatcher.close();
     }
 }

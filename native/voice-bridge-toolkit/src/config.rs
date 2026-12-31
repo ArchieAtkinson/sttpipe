@@ -6,21 +6,6 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_PLAYER_CMD: &[&str] = &["pw-play"];
 pub const DEFAULT_MODEL_NAME: &str = "nemotron-speech-streaming-en-0.6b-Q8_0.gguf";
 pub const STREAM_MODES: &[&str] = &["cache_aware", "buffered"];
-pub const HOOK_EVENTS: &[&str] = &[
-    "session_start",
-    "session_stop",
-    "segment_final",
-    "tag",
-    "marker",
-    "command",
-    "end_paragraph",
-    "session_toggle",
-    "error",
-    "silence",
-    "silence_start",
-    "silence_tick",
-    "silence_end",
-];
 pub const WORKER_RELATIVE_PATH: &str =
     "native/target/release/voice-bridge-stt-worker";
 pub const DEFAULT_OVERLAY_BINDS: &[(&str, &str)] = &[
@@ -31,7 +16,9 @@ pub const DEFAULT_OVERLAY_BINDS: &[(&str, &str)] = &[
     ("Mod+Alt+Return", "paragraph"),
     ("Mod+Alt+M", "marker"),
 ];
-pub const DEFAULT_PLUGINS: &[&str] = &["markdown", "helix", "hooks", "cues"];
+pub const DEFAULT_PLUGINS: &[&str] = &[
+    "dictation", "markdown", "helix", "hooks", "cues", "silence",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayBind {
@@ -73,8 +60,6 @@ pub struct Config {
     pub hook_timeout_ms: i64,
     pub hooks: BTreeMap<String, Vec<String>>,
     pub commands: CommandsConfig,
-    pub silence_threshold: f64,
-    pub silence_tick_ms: i64,
     pub plugin_config: serde_json::Map<String, JsonValue>,
 }
 
@@ -355,8 +340,6 @@ fn default_config(env: &Env) -> Config {
         hook_timeout_ms: 2000,
         hooks: BTreeMap::new(),
         commands: CommandsConfig::default(),
-        silence_threshold: 0.05,
-        silence_tick_ms: 250,
         plugin_config: serde_json::Map::new(),
     }
 }
@@ -524,49 +507,6 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
         }
         config.commands = parsed;
     }
-    if let Some(value) = data.get("silence") {
-        let toml::Value::Table(table) = value else {
-            return Err(ConfigError(
-                "silence must be a table with threshold and tick_ms".to_string(),
-            ));
-        };
-        for (key, value) in table {
-            match key.as_str() {
-                "threshold" => {
-                    let threshold = match value {
-                        toml::Value::Float(value) => *value,
-                        toml::Value::Integer(value) => *value as f64,
-                        _ => {
-                            return Err(ConfigError(
-                                "silence.threshold must be a number".to_string(),
-                            ))
-                        }
-                    };
-                    if !threshold.is_finite() || threshold <= 0.0 || threshold > 1.0 {
-                        return Err(ConfigError(
-                            "silence.threshold must be between 0 and 1".to_string(),
-                        ));
-                    }
-                    config.silence_threshold = threshold;
-                }
-                "tick_ms" => match value {
-                    toml::Value::Integer(value) if *value > 0 => {
-                        config.silence_tick_ms = *value
-                    }
-                    _ => {
-                        return Err(ConfigError(
-                            "silence.tick_ms must be a positive integer".to_string(),
-                        ))
-                    }
-                },
-                other => {
-                    return Err(ConfigError(format!(
-                        "unknown silence key: {other}"
-                    )))
-                }
-            }
-        }
-    }
     if let Some(value) = data.get("plugin_config") {
         let toml::Value::Table(table) = value else {
             return Err(ConfigError(
@@ -682,10 +622,6 @@ impl Config {
             "hook_timeout_ms": self.hook_timeout_ms,
             "hooks": hooks,
             "commands": commands,
-            "silence": {
-                "threshold": self.silence_threshold,
-                "tick_ms": self.silence_tick_ms,
-            },
             "plugin_config": self.plugin_config,
         })
     }
@@ -711,8 +647,6 @@ impl Config {
             stt_backend: self.stt_backend.clone(),
             stt_perf_log: self.stt_perf_log,
             stream_output: self.stream_output,
-            silence_threshold: self.silence_threshold as f32,
-            silence_tick_ms: self.silence_tick_ms.max(1) as u64,
         }
     }
 }
@@ -979,17 +913,22 @@ mod tests {
         assert_eq!(
             config.plugins,
             vec![
+                "dictation".to_string(),
                 "markdown".to_string(),
                 "helix".to_string(),
                 "hooks".to_string(),
-                "cues".to_string()
+                "cues".to_string(),
+                "silence".to_string()
             ]
         );
         assert_eq!(config.hook_timeout_ms, 2000);
         assert!(config.hooks.is_empty());
         let view = config.config_view(&env);
         assert_eq!(view["state_dir"], json!(root.join("state").join("voice-bridge").to_string_lossy()));
-        assert_eq!(view["plugins"], json!(["markdown", "helix", "hooks", "cues"]));
+        assert_eq!(
+            view["plugins"],
+            json!(["dictation", "markdown", "helix", "hooks", "cues", "silence"])
+        );
     }
 
     #[test]
@@ -1185,7 +1124,10 @@ mod tests {
         assert!(view.get("editor").is_none());
         assert_eq!(view["capture_target"], json!("mic"));
         assert_eq!(view["overlay_binds"][0]["keys"], json!("Ctrl+O"));
-        assert_eq!(view["plugins"], json!(["markdown", "helix", "hooks", "cues"]));
+        assert_eq!(
+            view["plugins"],
+            json!(["dictation", "markdown", "helix", "hooks", "cues", "silence"])
+        );
         assert_eq!(view["player_cmd"], json!(["pw-play"]));
         assert_eq!(view["stt_stream_mode"], json!("cache_aware"));
         assert_eq!(view["stream_output"], json!(true));
@@ -1231,40 +1173,20 @@ mod tests {
     }
 
     #[test]
-    fn silence_defaults_and_overrides() {
-        let root = temp_dir("silence");
+    fn plugin_config_silence_section_is_passed_through() {
+        let root = temp_dir("silence-plugin-config");
         let env = fixture(&root);
-        let config = load_config(Some(&root.join("missing.toml")), &env).unwrap();
-        assert_eq!(config.silence_threshold, 0.05);
-        assert_eq!(config.silence_tick_ms, 250);
-        let path = write_config(&root, "[silence]\nthreshold = 0.2\ntick_ms = 500\n");
+        let path = write_config(
+            &root,
+            "[plugin_config.silence]\nthreshold = 0.2\ntick_ms = 500\n",
+        );
         let config = load_config(Some(&path), &env).unwrap();
-        assert_eq!(config.silence_threshold, 0.2);
-        assert_eq!(config.silence_tick_ms, 500);
         let view = config.config_view(&env);
-        assert_eq!(view["silence"]["threshold"], json!(0.2));
-        assert_eq!(view["silence"]["tick_ms"], json!(500));
-        let core = config.core_config();
-        assert_eq!(core.silence_threshold, 0.2);
-        assert_eq!(core.silence_tick_ms, 500);
-    }
-
-    #[test]
-    fn invalid_silence_config_rejected() {
-        let root = temp_dir("silence-invalid");
-        let env = fixture(&root);
-        let cases = [
-            ("silence = \"nope\"\n", "silence must be a table with threshold and tick_ms"),
-            ("[silence]\nthreshold = 0\n", "silence.threshold must be between 0 and 1"),
-            ("[silence]\nthreshold = 2\n", "silence.threshold must be between 0 and 1"),
-            ("[silence]\ntick_ms = 0\n", "silence.tick_ms must be a positive integer"),
-            ("[silence]\nwat = 1\n", "unknown silence key: wat"),
-        ];
-        for (body, expected) in cases {
-            let path = write_config(&root, body);
-            let err = load_config(Some(&path), &env).unwrap_err();
-            assert_eq!(err.0, expected, "body: {body}");
-        }
+        assert_eq!(
+            view["plugin_config"]["silence"],
+            json!({"threshold": 0.2, "tick_ms": 500})
+        );
+        assert!(view.get("silence").is_none());
     }
 
     #[test]

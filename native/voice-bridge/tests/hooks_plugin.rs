@@ -223,10 +223,12 @@ fn hooks_parse_generic_event_action() {
             Action::Event {
                 name: "silence".to_string(),
                 data: serde_json::Map::new(),
+                at_sample: None,
             },
             Action::Event {
                 name: "silence".to_string(),
                 data: [("duration_ms".to_string(), json!(120))].into_iter().collect(),
+                at_sample: None,
             },
         ]
     );
@@ -234,8 +236,8 @@ fn hooks_parse_generic_event_action() {
 }
 
 #[test]
-fn hooks_accept_error_and_silence_events() {
-    let dir = temp_dir("silence-events");
+fn hooks_accept_generic_event_names() {
+    let dir = temp_dir("generic-events");
     let (log, _) = capture_logs();
     let config = json!({
         "plugin_dir": dir.to_string_lossy(),
@@ -244,13 +246,12 @@ fn hooks_accept_error_and_silence_events() {
         "hook_timeout_ms": 2000,
         "hooks": {
             "error": ["/bin/true"],
-            "silence": ["/bin/true"],
             "silence_start": ["/bin/true"],
             "silence_tick": ["/bin/true"],
-            "silence_end": ["/bin/true"],
+            "custom_event": ["/bin/true"],
         },
     });
-    let loaded = load_plugins(&config, log).expect("silence and error events are valid");
+    let loaded = load_plugins(&config, log).expect("generic event names are valid");
     assert_eq!(loaded.len(), 1);
 }
 
@@ -446,7 +447,7 @@ fn hooks_concurrent_jobs_apply_actions_out_of_order() {
 }
 
 #[test]
-fn hooks_validate_rejects_unknown_event() {
+fn hooks_validate_rejects_empty_event_name() {
     let dir = temp_dir("validate");
     let (log, _) = capture_logs();
     let config = json!({
@@ -454,15 +455,15 @@ fn hooks_validate_rejects_unknown_event() {
         "state_dir": dir.to_string_lossy(),
         "plugins": ["hooks"],
         "hook_timeout_ms": 2000,
-        "hooks": {"nope": ["/bin/true"]},
+        "hooks": {" ": ["/bin/true"]},
     });
     let err = match load_plugins(&config, log) {
-        Ok(_) => panic!("unknown hook event should abort startup"),
+        Ok(_) => panic!("empty hook event name should abort startup"),
         Err(err) => err,
     };
     assert_eq!(
         err,
-        "plugin hooks validate failed: unknown hook event: 'nope'"
+        "plugin hooks validate failed: hook event name must be a non-empty string"
     );
 }
 

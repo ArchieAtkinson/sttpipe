@@ -147,12 +147,12 @@ fn pause_triggers_paragraph_once_per_silence_stretch() {
     assert!(harness.sink.actions().is_empty());
 
     harness.send(silence_tick(1500, 1));
-    let trigger_args = JsonMap::new();
+    let command_args = JsonMap::new();
     assert_eq!(
         harness.sink.actions(),
-        vec![Action::Trigger {
-            command: "end-paragraph".to_string(),
-            args: trigger_args,
+        vec![Action::Command {
+            name: "end-paragraph".to_string(),
+            args: command_args,
         }]
     );
 
@@ -198,6 +198,7 @@ fn pause_marker_action_emits_silence_marker_first() {
             Action::Event {
                 name: "silence".to_string(),
                 data: [("duration_ms".to_string(), json!(500))].into_iter().collect(),
+                at_sample: None,
             },
             Action::Command {
                 name: "marker".to_string(),
@@ -255,6 +256,7 @@ fn pause_supports_tag_stop_and_none_actions() {
         vec![Action::Event {
             name: "silence".to_string(),
             data: [("duration_ms".to_string(), json!(100))].into_iter().collect(),
+            at_sample: None,
         }]
     );
 }

@@ -145,11 +145,6 @@ local function handle_command_steps(steps, name, args)
     add_marker_steps(steps, args and args.number)
     return true
   end
-  if name == "marker" then
-    -- The markdown plugin owns the marker command; helix only types it when
-    -- asked through type_marker.
-    return true
-  end
   vb.log("unsupported plugin command: " .. tostring(name))
   return false
 end
@@ -194,7 +189,7 @@ local function on_ops(ops)
 end
 
 local function on_command(name, args)
-  if name == "jumplist" or name == "type_marker" or name == "marker" then
+  if name == "jumplist" or name == "type_marker" then
     if not failed then
       local steps = {}
       handle_command_steps(steps, name, args)
@@ -207,7 +202,7 @@ local function on_command(name, args)
 end
 
 return {
-  commands = { "jumplist", "type_marker", "marker" },
+  commands = { "jumplist", "type_marker" },
   on_ops = on_ops,
   on_command = on_command,
 }

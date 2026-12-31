@@ -79,7 +79,21 @@ pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
                     .map_err(|e| format!("action field 'data' must be an object: {e}"))?,
                 _ => return Err("action field 'data' must be an object".to_string()),
             };
-            Ok(Action::Event { name, data })
+            let at_sample = match table.get::<Value>("at_sample").map_err(|e| e.to_string())? {
+                Value::Nil => None,
+                Value::Integer(value) if value >= 0 => Some(value),
+                Value::Number(value) if value >= 0.0 && value.fract() == 0.0 => Some(value as i64),
+                _ => {
+                    return Err(
+                        "action field 'at_sample' must be a non-negative integer".to_string()
+                    )
+                }
+            };
+            Ok(Action::Event {
+                name,
+                data,
+                at_sample,
+            })
         }
         other => Err(format!("unknown action op: {other}")),
     }
@@ -867,6 +881,7 @@ mod tests {
             Action::Event {
                 name: "custom".to_string(),
                 data: serde_json::json!({"n": 3}).as_object().unwrap().clone(),
+                at_sample: None,
             }
         );
         assert_eq!(
@@ -874,6 +889,7 @@ mod tests {
             Action::Event {
                 name: "bare".to_string(),
                 data: JsonMap::new(),
+                at_sample: None,
             }
         );
         assert_eq!(

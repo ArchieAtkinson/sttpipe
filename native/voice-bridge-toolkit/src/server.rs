@@ -379,6 +379,10 @@ impl CoreSink for BroadcastSink {
         self.broadcaster.publish_event(&event);
         self.inner.event(event);
     }
+
+    fn level(&self, level: f32, at_sample: i64) {
+        self.inner.level(level, at_sample);
+    }
 }
 
 pub struct Server {

@@ -602,6 +602,7 @@ fn build_module(
     features.set("send", true)?;
     features.set("role", true)?;
     features.set("display", true)?;
+    features.set("level", true)?;
     module.set("features", features)?;
     module.set("config", Value::Table(config_table.clone()))?;
 

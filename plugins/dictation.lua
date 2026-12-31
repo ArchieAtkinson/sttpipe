@@ -1,0 +1,55 @@
+local vb = require("voice_bridge")
+
+local DEFAULT_TAG = "prose"
+
+local function set_tag_action()
+  return { op = "trigger", command = "tag", args = { name = DEFAULT_TAG } }
+end
+
+local function current_tag(event)
+  if event.tag ~= nil then
+    return event.tag
+  end
+  if event.data ~= nil then
+    return event.data.tag
+  end
+  return nil
+end
+
+local function on_event(event)
+  local kind = event.event
+  if kind == "session_start" then
+    if current_tag(event) == nil then
+      return { set_tag_action() }
+    end
+  elseif kind == "session_stop" then
+    if current_tag(event) ~= DEFAULT_TAG then
+      return { set_tag_action() }
+    end
+  elseif kind == "error" and event.state == "idle" then
+    if current_tag(event) ~= DEFAULT_TAG then
+      return { set_tag_action() }
+    end
+  end
+  return nil
+end
+
+local function on_command(name, _args)
+  if name ~= "end-paragraph" then
+    return false
+  end
+  return {
+    {
+      op = "boundary",
+      paragraph_end = true,
+      next_tag = DEFAULT_TAG,
+      after = {},
+    },
+  }
+end
+
+return {
+  commands = { "end-paragraph" },
+  on_event = on_event,
+  on_command = on_command,
+}

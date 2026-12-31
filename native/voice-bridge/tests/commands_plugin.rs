@@ -94,7 +94,7 @@ fn guard_then_marker_emits_command_action_and_drops_tokens() {
 }
 
 #[test]
-fn guard_then_paragraph_triggers_end_paragraph() {
+fn guard_then_paragraph_invokes_end_paragraph_command() {
     for phrase in ["blank", "paragraph", "para"] {
         let dir = temp_dir(phrase);
         let mut parser = transformer(&dir, json!({}));
@@ -104,8 +104,8 @@ fn guard_then_paragraph_triggers_end_paragraph() {
         assert!(done.tokens.is_empty(), "phrase {phrase}");
         assert_eq!(
             done.actions,
-            vec![Action::Trigger {
-                command: "end-paragraph".to_string(),
+            vec![Action::Command {
+                name: "end-paragraph".to_string(),
                 args: empty_args(),
             }],
             "phrase {phrase}"
@@ -343,8 +343,8 @@ fn multiple_commands_in_one_session() {
     let paragraph = feed(&mut parser, "blank.", 1);
     assert_eq!(
         paragraph.actions,
-        vec![Action::Trigger {
-            command: "end-paragraph".to_string(),
+        vec![Action::Command {
+            name: "end-paragraph".to_string(),
             args: empty_args(),
         }]
     );
@@ -397,8 +397,8 @@ fn configured_guard_and_multi_word_phrases_override_defaults() {
     let paragraph = feed(&mut parser, "paragraph.", 1);
     assert_eq!(
         paragraph.actions,
-        vec![Action::Trigger {
-            command: "end-paragraph".to_string(),
+        vec![Action::Command {
+            name: "end-paragraph".to_string(),
             args: empty_args(),
         }]
     );
