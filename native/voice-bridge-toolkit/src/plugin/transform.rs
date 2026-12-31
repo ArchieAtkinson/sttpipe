@@ -68,6 +68,9 @@ pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
         }
         "event" => {
             let name = require_string(table, "name")?;
+            if name.trim().is_empty() {
+                return Err("action field 'name' must not be empty".to_string());
+            }
             let data = match table.get::<Value>("data").map_err(|e| e.to_string())? {
                 Value::Nil => JsonMap::new(),
                 Value::Table(value) => lua
@@ -884,6 +887,39 @@ mod tests {
                 data: JsonMap::new(),
             }
         );
+    }
+
+
+    #[test]
+    fn empty_event_name_is_rejected() {
+        let dir = temp_dir("empty-event");
+        let (log, logs) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "empty_event",
+            r#"
+            return {
+              feed = function(token)
+                return {
+                  tokens = { token },
+                  actions = { { op = "event", name = "" } },
+                }
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let result = transformer.feed(tok("a")).unwrap();
+        assert_eq!(result.tokens.len(), 1);
+        assert_eq!(result.tokens[0].text, "a");
+        assert!(result.actions.is_empty());
+        assert!(transformer.is_disabled());
+        assert!(logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("action field 'name' must not be empty")));
     }
 
 }

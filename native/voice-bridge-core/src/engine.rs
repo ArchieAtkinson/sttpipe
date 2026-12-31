@@ -41,6 +41,8 @@ pub enum EngineEvent {
         committed: String,
         tentative: String,
         timings: Vec<(String, i64, i64)>,
+        final_text: Option<String>,
+        final_timings: Vec<(String, i64, i64)>,
     },
     Level {
         level: f32,
@@ -422,6 +424,8 @@ impl CoreEngine {
                     committed,
                     tentative: String::new(),
                     timings: Vec::new(),
+                    final_text: None,
+                    final_timings: Vec::new(),
                 },
                 EngineEvent::Level {
                     level: 0.0,
@@ -586,6 +590,8 @@ impl CoreEngine {
                 committed,
                 tentative,
                 timings,
+                final_text: None,
+                final_timings: Vec::new(),
             }
         };
         self.emit_events(vec![event]);
@@ -611,15 +617,6 @@ impl CoreEngine {
                 let stable = raw_fed.trim().to_string();
                 if text.starts_with(&stable) {
                     delta = text[stable.len()..].to_string();
-                } else {
-                    let message = format!(
-                        "stream {stream} final text revised the typed prefix; leaving already typed text"
-                    );
-                    (self.log)(&message);
-                    events.push(EngineEvent::Error {
-                        message,
-                        source: ErrorSource::SttFinal,
-                    });
                 }
             }
             inner.raw_fed = text.clone();
@@ -633,10 +630,20 @@ impl CoreEngine {
                     .map(|token| (token.text, token.t0_sample, token.t1_sample))
                     .collect()
             };
+            let final_timings = {
+                let mut builder = TokenBuilder::new(0);
+                builder
+                    .feed(&text, &tokens, fed)
+                    .into_iter()
+                    .map(|token| (token.text, token.t0_sample, token.t1_sample))
+                    .collect()
+            };
             events.push(EngineEvent::Tokens {
-                committed: text,
+                committed: text.clone(),
                 tentative: String::new(),
                 timings,
+                final_text: Some(text),
+                final_timings,
             });
             inner.ending = false;
             inner.capturing = false;
@@ -1057,7 +1064,9 @@ mod tests {
                     committed,
                     tentative,
                     timings,
-                } => Some((committed, tentative, timings)),
+                    final_text,
+                    final_timings,
+                } => Some((committed, tentative, timings, final_text, final_timings)),
                 _ => None,
             })
             .expect("tokens event");
@@ -1070,6 +1079,8 @@ mod tests {
                 ("world".to_string(), 160, 320),
             ]
         );
+        assert_eq!(tokens.3, &None);
+        assert!(tokens.4.is_empty());
     }
 
     #[test]

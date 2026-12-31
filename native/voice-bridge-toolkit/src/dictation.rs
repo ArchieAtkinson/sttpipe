@@ -104,6 +104,7 @@ struct Boundary {
 struct Segment {
     id: u64,
     tag: Option<Tag>,
+    start_sample: i64,
     output: SegmentOutput,
     buffered: Vec<Token>,
 }
@@ -151,6 +152,10 @@ struct Inner {
     next_segment_id: u64,
     boundaries: VecDeque<Boundary>,
     final_tokens: Vec<(String, i64, i64)>,
+    committed: String,
+    final_text: Option<String>,
+    final_timings: Vec<(String, i64, i64)>,
+    final_revised: bool,
     stop_at: Option<i64>,
     stopping: bool,
     sample: i64,
@@ -237,6 +242,10 @@ impl Daemon {
             next_segment_id: 0,
             boundaries: VecDeque::new(),
             final_tokens: Vec::new(),
+            committed: String::new(),
+            final_text: None,
+            final_timings: Vec::new(),
+            final_revised: false,
             stop_at: None,
             stopping: false,
             sample: 0,
@@ -298,7 +307,13 @@ impl Daemon {
                     state: CoreSessionState::Error,
                     ..
                 } => Ok(()),
-                EngineEvent::Tokens { timings, .. } => inner.on_tokens(timings),
+                EngineEvent::Tokens {
+                    committed,
+                    timings,
+                    final_text,
+                    final_timings,
+                    ..
+                } => inner.on_tokens(committed, timings, final_text, final_timings),
                 EngineEvent::Level { level, at_sample } => {
                     inner.on_level(level, at_sample);
                     Ok(())
@@ -845,6 +860,10 @@ impl Inner {
         self.segment = None;
         self.boundaries.clear();
         self.final_tokens.clear();
+        self.committed.clear();
+        self.final_text = None;
+        self.final_timings.clear();
+        self.final_revised = false;
         self.stopping = false;
         self.stop_at = None;
         self.sample = 0;
@@ -864,6 +883,10 @@ impl Inner {
         self.input_level = 0.0;
         self.boundaries.clear();
         self.final_tokens.clear();
+        self.committed.clear();
+        self.final_text = None;
+        self.final_timings.clear();
+        self.final_revised = false;
         self.buffering = false;
         self.pending_output = None;
         self.clear_silence();
@@ -873,6 +896,7 @@ impl Inner {
         self.segment = Some(Segment {
             id,
             tag: tag.clone(),
+            start_sample: 0,
             output: SegmentOutput::new(tag.clone(), self.formatter.clone()),
             buffered: Vec::new(),
         });
@@ -918,12 +942,42 @@ impl Inner {
         self.detect_silence(frame_start, frame_end, target);
     }
 
-    fn on_tokens(&mut self, timings: Vec<(String, i64, i64)>) -> Result<(), (String, ErrorSource)> {
+    fn on_tokens(
+        &mut self,
+        committed: String,
+        timings: Vec<(String, i64, i64)>,
+        final_text: Option<String>,
+        final_timings: Vec<(String, i64, i64)>,
+    ) -> Result<(), (String, ErrorSource)> {
+        let revised = final_text
+            .as_ref()
+            .map(|text| {
+                !self.committed.is_empty() && !text.starts_with(self.committed.trim())
+            })
+            .unwrap_or(false);
+        self.committed = committed;
+        if let Some(text) = final_text {
+            if revised {
+                self.final_revised = true;
+                if self.config.stream_output {
+                    let message =
+                        "final text revised the typed prefix; leaving already typed text".to_string();
+                    (self.log)(&message);
+                    let at = self.stop_at.unwrap_or(self.sample);
+                    let data = error_data(&message, ErrorSource::SttFinal);
+                    self.emit_event("error", at, data);
+                }
+            }
+            self.final_text = Some(text);
+            self.final_timings = final_timings;
+        }
         if self.state != RECORDING || timings.is_empty() {
             return Ok(());
         }
         if self.stopping {
-            self.final_tokens.extend(timings);
+            if !(self.final_revised && !self.config.stream_output) {
+                self.final_tokens.extend(timings);
+            }
             return Ok(());
         }
         for (text, t0, t1) in timings {
@@ -975,8 +1029,30 @@ impl Inner {
             self.stopping = true;
             self.stop_at = Some(self.sample);
         }
-        let final_tokens = std::mem::take(&mut self.final_tokens);
-        if !final_tokens.is_empty() {
+        let mut final_tokens = std::mem::take(&mut self.final_tokens);
+        if !self.config.stream_output && self.final_revised {
+            let timings = std::mem::take(&mut self.final_timings);
+            if let Some(segment) = self.segment.as_mut() {
+                let start = segment.start_sample;
+                let segment_id = segment.id;
+                let segment_tag = segment.tag.clone();
+                let mut replacement = Vec::new();
+                for (text, t0, t1) in timings {
+                    if start == 0 || t0 >= start || t1 > start {
+                        replacement.push(Token {
+                            text,
+                            segment: segment_id,
+                            tag: segment_tag.clone(),
+                            t0_sample: Some(t0),
+                            t1_sample: Some(t1),
+                        });
+                    }
+                }
+                segment.buffered = replacement;
+            }
+            final_tokens.clear();
+        }
+        if !final_tokens.is_empty() || self.final_text.is_some() {
             self.discard_pending_whitespace();
         }
         self.buffering = true;
@@ -998,6 +1074,10 @@ impl Inner {
         }
         self.buffering = false;
         self.pending_output = None;
+        self.committed.clear();
+        self.final_text = None;
+        self.final_timings.clear();
+        self.final_revised = false;
         Ok(())
     }
 
@@ -1054,6 +1134,10 @@ impl Inner {
             self.segment = None;
             self.boundaries.clear();
             self.final_tokens.clear();
+            self.committed.clear();
+            self.final_text = None;
+            self.final_timings.clear();
+            self.final_revised = false;
             self.stopping = false;
             self.stop_at = None;
             self.state = IDLE.to_string();
@@ -1077,6 +1161,7 @@ impl Inner {
         self.segment = Some(Segment {
             id: new_id,
             tag: next_tag.clone(),
+            start_sample: boundary.at_sample,
             output: SegmentOutput::new(next_tag.clone(), self.formatter.clone()),
             buffered: Vec::new(),
         });
@@ -1103,7 +1188,12 @@ impl Inner {
         if self.state == RECORDING {
             self.fail_inner(&message, source, false);
         } else {
-            (self.log)(&format!("stt worker error: {message}"));
+            match source {
+                ErrorSource::Capture => (self.log)(&format!("capture error: {message}")),
+                ErrorSource::Stt => (self.log)(&format!("stt worker error: {message}")),
+                ErrorSource::SttFinal => (self.log)(&format!("stt final error: {message}")),
+                ErrorSource::Plugin => (self.log)(&format!("plugin error: {message}")),
+            }
             let at = self.sample;
             let data = error_data(&message, source);
             self.emit_event("error", at, data);
@@ -1122,6 +1212,10 @@ impl Inner {
         self.buffering = false;
         self.boundaries.clear();
         self.final_tokens.clear();
+        self.committed.clear();
+        self.final_text = None;
+        self.final_timings.clear();
+        self.final_revised = false;
         self.stop_at = None;
         self.stopping = false;
         self.state = IDLE.to_string();
@@ -1242,6 +1336,7 @@ mod tests {
         cursor: i64,
         start_count: usize,
         stop_count: usize,
+        fail_start: Option<String>,
     }
 
     #[derive(Clone)]
@@ -1262,6 +1357,7 @@ mod tests {
                     cursor: 0,
                     start_count: 0,
                     stop_count: 0,
+                    fail_start: None,
                 })),
             }
         }
@@ -1313,6 +1409,9 @@ mod tests {
         fn start_count(&self) -> usize {
             self.flags.lock().unwrap().start_count
         }
+        fn set_fail_start(&self, message: &str) {
+            self.flags.lock().unwrap().fail_start = Some(message.to_string());
+        }
     }
 
     impl Capture for FakeCapture {
@@ -1321,6 +1420,9 @@ mod tests {
             on_frame: Box<dyn Fn(AudioFrame) + Send>,
             on_error: Box<dyn Fn(String) + Send>,
         ) -> io::Result<()> {
+            if let Some(message) = self.flags.lock().unwrap().fail_start.clone() {
+                return Err(io::Error::new(io::ErrorKind::Other, message));
+            }
             {
                 let mut callbacks = self.callbacks.lock().unwrap();
                 callbacks.on_frame = Some(on_frame);
@@ -2995,6 +3097,95 @@ mod tests {
         h.daemon.apply_actions(vec![Action::Remove { count: 4 }]);
         assert_eq!(h.rendered(), "one ");
         assert!(h.log_contains("remove action ignored"));
+    }
+
+
+    #[test]
+    fn stream_output_off_revision_types_final_text_once_without_error() {
+        let h = make_with(false, Vec::new(), |_| {});
+        h.start();
+        h.capture.emit(16000);
+        h.stt.update("helo");
+        assert_eq!(h.rendered(), "");
+        assert!(h.ops().is_empty());
+        h.daemon.session_toggle();
+        h.stt.final_text("Hello.");
+        assert_eq!(h.rendered(), "Hello.\n\n");
+        assert_eq!(
+            h.ops(),
+            vec![OutputOp::Append {
+                segment: Some(0),
+                text: "Hello.\n\n".to_string(),
+            }]
+        );
+        assert!(!h.events().iter().any(|event| event.name == "error"));
+        assert!(!h.log_contains("revised"));
+    }
+
+    #[test]
+    fn command_session_toggle_is_builtin_without_generic_command_event() {
+        let h = make();
+        let reply = h.daemon.command("session-toggle", Map::new());
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(h.daemon.status()["state"], json!("recording"));
+        assert!(h.capture.is_running());
+        assert!(!h.events().iter().any(|event| event.name == "command"));
+        assert!(!h
+            .ops()
+            .iter()
+            .any(|op| matches!(op, OutputOp::Command { .. })));
+        let reply = h.daemon.command("session-toggle", Map::new());
+        assert_eq!(reply["ok"], json!(true));
+        h.stt.final_text("bye");
+        assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert!(!h.events().iter().any(|event| event.name == "command"));
+        assert!(!h
+            .ops()
+            .iter()
+            .any(|op| matches!(op, OutputOp::Command { .. })));
+    }
+
+    #[test]
+    fn command_tag_is_builtin_without_generic_command_event() {
+        let h = make();
+        h.start();
+        let mut args = Map::new();
+        args.insert("name".to_string(), json!("thought"));
+        let reply = h.daemon.command("tag", args);
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(reply["tag"], json!("thought"));
+        assert_eq!(h.daemon.status()["tag"], json!("thought"));
+        let tag_event = h
+            .events()
+            .into_iter()
+            .find(|event| event.name == "tag")
+            .expect("tag event");
+        assert_eq!(tag_event.data["name"], json!("thought"));
+        assert!(!h.events().iter().any(|event| event.name == "command"));
+        assert!(!h
+            .ops()
+            .iter()
+            .any(|op| matches!(op, OutputOp::Command { .. })));
+    }
+
+    #[test]
+    fn capture_start_failure_logs_capture_source() {
+        let h = make();
+        h.capture.set_fail_start("no mic");
+        let reply = h.daemon.session_toggle();
+        assert_eq!(reply["ok"], json!(false));
+        assert_eq!(reply["error"], json!("no mic"));
+        assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert!(!h.capture.is_running());
+        assert!(h.log_contains("capture error: no mic"));
+        assert!(!h.log_contains("stt worker error: no mic"));
+        let errors: Vec<_> = h
+            .events()
+            .into_iter()
+            .filter(|event| event.name == "error")
+            .collect();
+        assert_eq!(errors.last().unwrap().data["source"], json!("capture"));
+        assert_eq!(errors.last().unwrap().data["message"], json!("no mic"));
     }
 
 }
