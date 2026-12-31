@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use voice_bridge_toolkit::display::DisplayStore;
 use voice_bridge_toolkit::formatting::Tag;
 use voice_bridge_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use voice_bridge_toolkit::plugin::host::LogFn;
@@ -65,6 +66,7 @@ impl ActionSink for RecordingSink {
 struct Harness {
     dispatcher: Dispatcher,
     sink: Arc<RecordingSink>,
+    display: Arc<DisplayStore>,
     _logs: Arc<Mutex<Vec<String>>>,
 }
 
@@ -82,6 +84,8 @@ impl Harness {
         }
         let plugin = load_plugin(&config, "silence", log.clone()).unwrap();
         assert!(plugin.roles.consumer, "silence plugin must be a consumer");
+        let display = Arc::new(DisplayStore::new());
+        plugin.host.set_display_store(Arc::clone(&display));
         let consumer = LuaConsumer::from_plugin(plugin);
         assert!(
             consumer.on_level,
@@ -92,6 +96,7 @@ impl Harness {
         Self {
             dispatcher,
             sink,
+            display,
             _logs: logs,
         }
     }
@@ -170,6 +175,39 @@ fn silence_start_tick_and_end_follow_level_samples() {
             5120
         )]
     );
+    assert!(harness.sink.fatals().is_empty());
+}
+
+#[test]
+fn speaking_light_tracks_voice_activity() {
+    let harness = Harness::new(None);
+    harness.send(session_start());
+    assert_eq!(
+        JsonValue::Object(harness.display.payload()),
+        json!({"silence.speaking": {"type": "light", "on": false}})
+    );
+    harness.level(0.5, 1280);
+    assert_eq!(
+        JsonValue::Object(harness.display.payload()),
+        json!({"silence.speaking": {"type": "light", "on": true}})
+    );
+    harness.level(0.0, 2560);
+    assert_eq!(
+        JsonValue::Object(harness.display.payload()),
+        json!({"silence.speaking": {"type": "light", "on": false}})
+    );
+    harness.level(0.5, 3840);
+    assert_eq!(
+        JsonValue::Object(harness.display.payload()),
+        json!({"silence.speaking": {"type": "light", "on": true}})
+    );
+    harness.send(event(
+        "session_stop",
+        3840,
+        "idle",
+        JsonMap::new(),
+    ));
+    assert!(harness.display.is_empty());
     assert!(harness.sink.fatals().is_empty());
 }
 

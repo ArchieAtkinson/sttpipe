@@ -8,19 +8,11 @@ pub const DEFAULT_MODEL_NAME: &str = "nemotron-speech-streaming-en-0.6b-Q8_0.ggu
 pub const STREAM_MODES: &[&str] = &["cache_aware", "buffered"];
 pub const WORKER_RELATIVE_PATH: &str =
     "native/target/release/voice-bridge-stt-worker";
-pub const DEFAULT_OVERLAY_BINDS: &[(&str, &str)] = &[
-    ("Mod+Alt+V", "talk"),
-    ("Mod+Alt+1", "prose"),
-    ("Mod+Alt+2", "comment"),
-    ("Mod+Alt+3", "thought"),
-    ("Mod+Alt+Return", "paragraph"),
-    ("Mod+Alt+M", "marker"),
-];
-/// Ordered display items shown by the overlay by default (matches the original
-/// panel). Other entries name plugin-published items as `<plugin>.<item>`.
-/// Unknown names are skipped and logged by the overlay; plugin items that are
-/// not currently published are skipped.
-pub const DEFAULT_OVERLAY_ITEMS: &[&str] = &["state", "tag", "level", "keybinds"];
+/// Ordered display items shown by the overlay by default. Entries other than
+/// the built-in `state` and `tag` name plugin-published items as
+/// `<plugin>.<item>`. Unknown names are skipped and logged by the overlay;
+/// plugin items that are not currently published are skipped.
+pub const DEFAULT_OVERLAY_ITEMS: &[&str] = &["state", "tag", "silence.speaking"];
 pub const DEFAULT_PLUGINS: &[&str] = &[
     "dictation", "markdown", "helix", "hooks", "cues", "silence",
 ];
@@ -52,7 +44,6 @@ pub struct Config {
     pub stt_chunk_ms: i64,
     pub stt_right_ms: i64,
     pub stream_output: bool,
-    pub niri_config_path: PathBuf,
     pub overlay_items: Vec<String>,
     pub plugin_dir: PathBuf,
     pub plugins: Vec<String>,
@@ -294,10 +285,6 @@ fn default_config(env: &Env) -> Config {
     let cache_home = xdg_dir(env, "XDG_CACHE_HOME", home.join(".cache"));
     let data_home = xdg_dir(env, "XDG_DATA_HOME", home.join(".local").join("share"));
     let config_home = xdg_dir(env, "XDG_CONFIG_HOME", home.join(".config"));
-    let niri_config_path = match env.get("NIRI_CONFIG").filter(|value| !value.is_empty()) {
-        Some(value) => expand_tilde(value, &home),
-        None => config_home.join("niri").join("config.kdl"),
-    };
     Config {
         socket_path,
         wtype_bin: "wtype".to_string(),
@@ -321,7 +308,6 @@ fn default_config(env: &Env) -> Config {
         stt_chunk_ms: 1040,
         stt_right_ms: 1040,
         stream_output: true,
-        niri_config_path,
         overlay_items: DEFAULT_OVERLAY_ITEMS.iter().map(|s| s.to_string()).collect(),
         plugin_dir: config_home.join("voice-bridge").join("plugins"),
         plugins: DEFAULT_PLUGINS.iter().map(|s| s.to_string()).collect(),
@@ -367,7 +353,6 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
         "cue_dir",
         "markers_path",
         "model_path",
-        "niri_config_path",
         "plugin_dir",
     ] {
         if let Some(value) = string_field(data, key)? {
@@ -377,7 +362,6 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
                 "cue_dir" => config.cue_dir = path,
                 "markers_path" => config.markers_path = path,
                 "model_path" => config.model_path = path,
-                "niri_config_path" => config.niri_config_path = path,
                 "plugin_dir" => config.plugin_dir = path,
                 _ => unreachable!(),
             }
@@ -594,7 +578,6 @@ impl Config {
             "stt_chunk_ms": self.stt_chunk_ms,
             "stt_right_ms": self.stt_right_ms,
             "stream_output": self.stream_output,
-            "niri_config_path": self.niri_config_path.to_string_lossy().into_owned(),
             "overlay_items": self.overlay_items,
             "plugin_dir": self.plugin_dir.to_string_lossy().into_owned(),
             "plugins": self.plugins,
@@ -728,16 +711,11 @@ mod tests {
         );
         assert!(config.stream_output);
         assert_eq!(
-            config.niri_config_path,
-            root.join("home").join(".config").join("niri").join("config.kdl")
-        );
-        assert_eq!(
             config.overlay_items,
             vec![
                 "state".to_string(),
                 "tag".to_string(),
-                "level".to_string(),
-                "keybinds".to_string()
+                "silence.speaking".to_string()
             ]
         );
         assert_eq!(config.hook_timeout_ms, 2000);
@@ -786,32 +764,12 @@ mod tests {
     }
 
     #[test]
-    fn niri_config_path_override() {
-        let root = temp_dir("niri");
-        let mut env = fixture(&root);
-        let from_env = root.join("env-niri.kdl");
-        env.set("NIRI_CONFIG", from_env.to_string_lossy());
-        assert_eq!(
-            load_config(Some(&root.join("missing.toml")), &env)
-                .unwrap()
-                .niri_config_path,
-            from_env
-        );
-
-        let path = write_config(&root, "niri_config_path = \"~/custom-niri.kdl\"\n");
-        assert_eq!(
-            load_config(Some(&path), &env).unwrap().niri_config_path,
-            root.join("home").join("custom-niri.kdl")
-        );
-    }
-
-    #[test]
     fn overlay_items_override_in_order() {
         let root = temp_dir("overlay-items");
         let env = fixture(&root);
         let path = write_config(
             &root,
-            "overlay_items = [\"tag\", \"cues.active\", \"state\", \"level\"]\n",
+            "overlay_items = [\"tag\", \"cues.active\", \"state\"]\n",
         );
         let config = load_config(Some(&path), &env).unwrap();
         assert_eq!(
@@ -820,13 +778,12 @@ mod tests {
                 "tag".to_string(),
                 "cues.active".to_string(),
                 "state".to_string(),
-                "level".to_string()
             ]
         );
         let view = config.config_view(&env);
         assert_eq!(
             view["overlay_items"],
-            json!(["tag", "cues.active", "state", "level"])
+            json!(["tag", "cues.active", "state"])
         );
     }
 
@@ -1069,7 +1026,6 @@ mod tests {
             "stt_chunk_ms",
             "stt_right_ms",
             "stream_output",
-            "niri_config_path",
             "overlay_items",
             "plugin_dir",
             "plugins",

@@ -93,7 +93,7 @@ By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silen
 | `helix` | Types output through `wtype`, coalescing consecutive text into one invocation; handles markers and jumplist saves. |
 | `hooks` | Runs configured subprocesses for configured events. |
 | `cues` | Plays generated cue tones for tags, markers, paragraph breaks and errors. |
-| `silence` | Watches input audio level and emits generic `silence_start` / `silence_tick` / `silence_end` events. |
+| `silence` | Watches input audio level, emits generic `silence_start` / `silence_tick` / `silence_end` events and publishes the `silence.speaking` speech light for the overlay. |
 
 Set `plugins = []` to disable every plugin: the toolkit still produces plain untagged text with no default tag, formatters, typing, cues or hooks. If you override `plugins`, include `dictation` if you want the default `prose` tag and `end-paragraph`, and include `helix` if you want text typed.
 
@@ -161,7 +161,7 @@ threshold = 0.05
 tick_ms = 250
 ```
 
-A plugin or hook can react to these events; the `pause` plugin is the bundled consumer. Without the `silence` plugin loaded there are no silence events.
+A plugin or hook can react to these events; the `pause` plugin is the bundled consumer. While recording, the plugin also publishes the `silence.speaking` display item: a `light` that is on when the input level is at or above the threshold ("talking") and off when below ("silent"). It is removed when recording stops. Without the `silence` plugin loaded there are no silence events and no speech light.
 
 ## Optional plugins
 
@@ -219,7 +219,7 @@ It consumes `silence_tick` events and once `pause_ms` of silence passes performs
 
 ## Floating overlay
 
-The overlay is a separate, read-only client process, not part of the daemon. It opens a small always-on-top panel at the top center of the output (Wayland layer-shell, top anchor, no keyboard focus, pointer input passes through), polls the daemon over the socket every 80 ms, and shows `OFFLINE` when the daemon is not running or unreachable. It uses software rendering (tiny-skia/fontdue) with embedded Liberation Mono (SIL Open Font License 1.1, `native/voice-bridge/assets/LiberationMono-LICENSE.txt`), with no GTK stack. It does not need to be running for dictation to work.
+The overlay is a separate, read-only client process, not part of the daemon. It opens a small always-on-top panel at the top center of the output (Wayland layer-shell, top anchor, no keyboard focus, pointer input passes through), polls the daemon over the socket every 80 ms, and shows `OFF` when the daemon is not running or unreachable. It sizes itself to its content and renders one compact row. It uses software rendering (tiny-skia/fontdue) with embedded Liberation Mono (SIL Open Font License 1.1, `native/voice-bridge/assets/LiberationMono-LICENSE.txt`), with no GTK stack. It does not need to be running for dictation to work.
 
 ```sh
 native/target/release/voice-bridge serve --overlay   # launches overlay as a child and stops it with the daemon
@@ -228,21 +228,19 @@ native/target/release/voice-bridge overlay           # standalone panel
 
 If the overlay cannot start, `serve --overlay` logs it and dictation keeps running.
 
-The panel renders a fixed set of items chosen by `overlay_items` in order. Default: `["state", "tag", "level", "keybinds"]`.
+The panel renders a fixed set of items chosen by `overlay_items` in order. Default: `["state", "tag", "silence.speaking"]`.
 
-- `state`: `RECORDING`, `IDLE` or `OFFLINE`.
+- `state`: a recording dot plus `REC` (recording), `IDLE`, or `OFF` (offline/unreachable).
 - `tag`: the active tag (omitted when none is active).
-- `level`: smoothed microphone input level (`status.input_level`, 0–1; zero while idle).
-- `keybinds`: keybind hints read from the Niri config.
-- `<plugin>.<item>`: a display item published by a plugin (for example `overlay_items = ["state", "tag", "level", "keybinds", "myplugin.status"]`). Missing or unpublished items are skipped.
+- `<plugin>.<item>`: a display item published by a plugin. The default `silence.speaking` is a light that is lit while you are talking and dim while silent; it is omitted outside recording. Missing or unpublished items are skipped.
 
 Unknown item names are skipped and logged once at startup. There is no stylesheet, script module, click handling or free-form bar configuration in this pass.
 
 ```toml
-overlay_items = ["state", "tag", "level", "keybinds"]
+overlay_items = ["state", "tag", "silence.speaking"]
 ```
 
-The `keybinds` item reads `niri_config_path` (`$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl`, following top-level `include` files). It picks out `spawn` / `spawn-sh` binds that run `voice-bridge` with `session-toggle`, `tag <name>` or `command <name>`, and labels them `talk`, the tag name, `paragraph` (for `command end-paragraph`), or the command name (for example `marker`). Later binds with the same keys win. If no matching binds are found, it falls back to the six default binds shown in the quick start. To change the hints, edit the Niri binds.
+For example, `overlay_items = ["state", "tag", "silence.speaking", "myplugin.status"]` adds a plugin item after the defaults. The available plugin display types are listed in [docs/api.md](docs/api.md#display-items).
 
 ## CLI
 
@@ -282,8 +280,7 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 | `stt_perf_log` | `false` | Log `stream perf:` lines. |
 | `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` | Buffered-mode geometry. |
 | `stream_output` | `true` | Emit committed text as segments grow; `false` emits at segment end. |
-| `niri_config_path` | `$NIRI_CONFIG`, else `$XDG_CONFIG_HOME/niri/config.kdl` | Niri config read by the overlay for `keybinds`. |
-| `overlay_items` | `["state", "tag", "level", "keybinds"]` | Ordered overlay display items. |
+| `overlay_items` | `["state", "tag", "silence.speaking"]` | Ordered overlay display items. |
 | `plugin_dir` | `$XDG_CONFIG_HOME/voice-bridge/plugins` | User plugin override directory. |
 | `plugins` | `["dictation", "markdown", "helix", "hooks", "cues", "silence"]` | Ordered plugin list; `plugins = []` disables all. |
 | `hook_timeout_ms` | `2000` | Timeout for each hook command. |
@@ -305,7 +302,7 @@ Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by e
 - **Focused window and caret.** All typing targets the focused window. Moving the caret mid-utterance moves subsequent text too. Do not press another dictation tool's hotkey during a session; both would record and type independently.
 - **Boundary timing.** Tag changes and boundaries land on 80 ms capture frames, so audio ownership has up to that quantisation plus PipeWire latency. A sentence already in flight may cross a late key.
 - **Failure isolation.** A Lua error, invalid return, invalid action or instruction-budget overrun disables only that plugin (or role VM) and drops its state/items; capture, STT and other plugins continue. A capture, worker or `vb.fail` failure stops the session, closes the open wrapper, keeps already typed text, logs an error, emits the error event and plays the error tone. Nothing is captured or typed while idle.
-- **Overlay problems.** The overlay needs a Wayland compositor with layer-shell. It shows `OFFLINE` when the daemon is down and reconnects on its next poll. If the panel does not open, run `voice-bridge overlay` directly to see the error; dictation still works without it. Unknown `overlay_items` names are skipped and logged.
+- **Overlay problems.** The overlay needs a Wayland compositor with layer-shell. It shows `OFF` when the daemon is down and reconnects on its next poll. If the panel does not open, run `voice-bridge overlay` directly to see the error; dictation still works without it. Unknown `overlay_items` names are skipped and logged.
 - **Cues are silent.** Ensure `player_cmd` exists (default `pw-play`) and `cue_dir` is writable; generated WAVs are cached there.
 - **Hooks or spoken commands not reacting.** Check `plugins` includes `hooks` / `commands`, the event name matches exactly, hook stdout is a JSON list, and the hook exits zero within `hook_timeout_ms`. Spoken commands need an exact guard+phrase phrase match and are applied only when the final word is committed. Misconfigured `commands` or plugin settings abort startup with a validation error.
 

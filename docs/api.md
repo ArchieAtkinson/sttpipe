@@ -77,8 +77,9 @@ Plugins publish named items with `vb.display(name, item)` or remove them with `v
 | `value` | `value` (string, number or boolean) | Named numeric/text value. |
 | `badge` | `text` (string) | Short status label. |
 | `meter` | `value` (finite number in `0..=1`) | Bar meter value. |
+| `light` | `on` (boolean) | Indicator dot, lit when `on` is true and dim when false. |
 
-Extra fields are rejected. Plugin items are cleared for the owning plugin when that plugin role disables (callback error or action validation failure). All plugin items are also cleared on each session transition (start, stop, failure) before the corresponding lifecycle event is delivered, so a plugin may publish fresh items from its `session_start`, `session_stop` or `error` handler. Items are not persisted across daemon restarts. See [docs/protocol.md](protocol.md) for the socket shape.
+Extra fields are rejected. The bundled `silence` plugin publishes `silence.speaking` as a `light` while recording: `on` when the input level is at or above its threshold, `false` below, and cleared when recording stops. Plugin items are cleared for the owning plugin when that plugin role disables (callback error or action validation failure). All plugin items are also cleared on each session transition (start, stop, failure) before the corresponding lifecycle event is delivered, so a plugin may publish fresh items from its `session_start`, `session_stop` or `error` handler. Items are not persisted across daemon restarts. See [docs/protocol.md](protocol.md) for the socket shape.
 
 ### Message bus, jobs and spawn
 

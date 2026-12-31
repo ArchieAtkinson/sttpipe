@@ -1,11 +1,6 @@
-use crate::overlay::niri::read_niri_binds;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use voice_bridge_toolkit::config::Config;
 use voice_bridge_toolkit::display::DisplayPrimitive;
-
-pub const METER_TIME_CONSTANT_S: f32 = 0.08;
-pub const METER_SNAP: f32 = 0.001;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlaySnapshot {
@@ -116,20 +111,10 @@ pub fn display_items_from_reply(reply: &Value) -> Option<BTreeMap<String, Displa
     parse_display_items(object.get("items"))
 }
 
-pub fn effective_level(snapshot: &OverlaySnapshot) -> f32 {
-    if snapshot.connected && snapshot.state == "recording" {
-        snapshot.input_level.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayItem {
     State,
     Tag,
-    Level,
-    Keybinds,
     Plugin(String),
 }
 
@@ -157,18 +142,16 @@ fn is_plugin_key(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Resolves configured item names in order. Built-ins are `state`, `tag`,
-/// `level` and `keybinds`; any other valid `<plugin>.<item>` name selects a
-/// plugin-published item. Unknown names are returned in `skipped` so the
-/// overlay can log them once at startup, and they are not rendered.
+/// Resolves configured item names in order. Built-ins are `state` and `tag`;
+/// any other valid `<plugin>.<item>` name selects a plugin-published item.
+/// Unknown names are returned in `skipped` so the overlay can log them once at
+/// startup, and they are not rendered.
 pub fn parse_overlay_items(names: &[String]) -> SelectedOverlayItems {
     let mut selected = SelectedOverlayItems::default();
     for name in names {
         match name.as_str() {
             "state" => selected.items.push(OverlayItem::State),
             "tag" => selected.items.push(OverlayItem::Tag),
-            "level" => selected.items.push(OverlayItem::Level),
-            "keybinds" => selected.items.push(OverlayItem::Keybinds),
             other if is_plugin_key(other) => selected
                 .items
                 .push(OverlayItem::Plugin(other.to_string())),
@@ -182,69 +165,51 @@ pub fn parse_overlay_items(names: &[String]) -> SelectedOverlayItems {
 pub enum InlineItem {
     State { text: String, style: String },
     Tag { text: String },
-    Level { value: f32 },
     Plugin { key: String, primitive: DisplayPrimitive },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PanelRow {
-    Inline(Vec<InlineItem>),
-    Keybinds(Vec<(String, String)>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelModel {
     pub style: String,
-    pub rows: Vec<PanelRow>,
+    pub items: Vec<InlineItem>,
 }
 
-/// Builds the panel rows from the selected items in order. Consecutive inline
-/// items share a row; `keybinds` always starts its own row. Missing plugin
-/// items (not currently published) and a null tag are skipped without error.
-pub fn build_panel(
-    snapshot: &OverlaySnapshot,
-    items: &[OverlayItem],
-    binds: &[(String, String)],
-) -> PanelModel {
+fn state_label(connected: bool, state: &str) -> &'static str {
+    if !connected {
+        return "OFF";
+    }
+    match state {
+        "recording" => "REC",
+        _ => "IDLE",
+    }
+}
+
+/// Builds the single panel row from the selected items in order. Missing
+/// plugin items (not currently published) and a null tag are skipped without
+/// error.
+pub fn build_panel(snapshot: &OverlaySnapshot, items: &[OverlayItem]) -> PanelModel {
     let style = if snapshot.connected {
         snapshot.state.clone()
     } else {
         "offline".to_string()
     };
-    let mut rows = Vec::new();
-    let mut inline = Vec::new();
-    let flush = |rows: &mut Vec<PanelRow>, inline: &mut Vec<InlineItem>| {
-        if !inline.is_empty() {
-            rows.push(PanelRow::Inline(std::mem::take(inline)));
-        }
-    };
+    let mut row = Vec::new();
     for item in items {
         match item {
-            OverlayItem::State => inline.push(InlineItem::State {
-                text: if snapshot.connected {
-                    snapshot.state.to_uppercase()
-                } else {
-                    "OFFLINE".to_string()
-                },
+            OverlayItem::State => row.push(InlineItem::State {
+                text: state_label(snapshot.connected, &snapshot.state).to_string(),
                 style: style.clone(),
             }),
             OverlayItem::Tag => {
                 if let Some(tag) = &snapshot.tag {
                     if !tag.is_empty() {
-                        inline.push(InlineItem::Tag { text: tag.clone() });
+                        row.push(InlineItem::Tag { text: tag.clone() });
                     }
                 }
             }
-            OverlayItem::Level => inline.push(InlineItem::Level {
-                value: effective_level(snapshot),
-            }),
-            OverlayItem::Keybinds => {
-                flush(&mut rows, &mut inline);
-                rows.push(PanelRow::Keybinds(binds.to_vec()));
-            }
             OverlayItem::Plugin(key) => {
                 if let Some(primitive) = snapshot.display.get(key) {
-                    inline.push(InlineItem::Plugin {
+                    row.push(InlineItem::Plugin {
                         key: key.clone(),
                         primitive: primitive.clone(),
                     });
@@ -252,35 +217,11 @@ pub fn build_panel(
             }
         }
     }
-    flush(&mut rows, &mut inline);
-    PanelModel { style, rows }
-}
-
-pub fn smooth_meter(current: f32, target: f32, dt: f32) -> f32 {
-    if dt <= 0.0 {
-        return current;
-    }
-    let alpha = 1.0 - (-dt / METER_TIME_CONSTANT_S).exp();
-    let value = (current + (target - current) * alpha).clamp(0.0, 1.0);
-    if (value - target).abs() < METER_SNAP {
-        return target;
-    }
-    value
+    PanelModel { style, items: row }
 }
 
 /// Resolves the `keybinds` item from the Niri config, falling back to the
 /// bundled default binds when no matching bind is found.
-pub fn resolve_overlay_binds(config: &Config) -> Vec<(String, String)> {
-    let binds = read_niri_binds(&config.niri_config_path);
-    if !binds.is_empty() {
-        return binds;
-    }
-    voice_bridge_toolkit::config::DEFAULT_OVERLAY_BINDS
-        .iter()
-        .map(|(keys, label)| (keys.to_string(), label.to_string()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,7 +233,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
-    use voice_bridge_toolkit::config::{load_config, Env};
 
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -305,13 +245,6 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-        items
-            .iter()
-            .map(|(keys, label)| (keys.to_string(), label.to_string()))
-            .collect()
     }
 
     #[test]
@@ -342,7 +275,6 @@ mod tests {
         }));
         assert!(idle.connected);
         assert_eq!(idle.tag.as_deref(), Some("comment"));
-        assert_eq!(effective_level(&idle), 0.0);
 
         let custom = snapshot_from_reply(&json!({
             "ok": true,
@@ -365,28 +297,15 @@ mod tests {
         }));
         assert!(snapshot.connected);
         assert_eq!(snapshot.tag, None);
-        let binds = pairs(&[("Mod+Alt+V", "talk")]);
-        let items = parse_overlay_items(&[
-            "state".to_string(),
-            "tag".to_string(),
-            "level".to_string(),
-            "keybinds".to_string(),
-        ])
-        .items;
-        let panel = build_panel(&snapshot, &items, &binds);
+        let items = parse_overlay_items(&["state".to_string(), "tag".to_string()]).items;
+        let panel = build_panel(&snapshot, &items);
         assert_eq!(panel.style, "idle");
         assert_eq!(
-            panel.rows,
-            vec![
-                PanelRow::Inline(vec![
-                    InlineItem::State {
-                        text: "IDLE".to_string(),
-                        style: "idle".to_string(),
-                    },
-                    InlineItem::Level { value: 0.0 },
-                ]),
-                PanelRow::Keybinds(binds),
-            ]
+            panel.items,
+            vec![InlineItem::State {
+                text: "IDLE".to_string(),
+                style: "idle".to_string(),
+            }]
         );
     }
 
@@ -414,30 +333,22 @@ mod tests {
     }
 
     #[test]
-    fn overlay_offline_panel_shows_offline_and_selected_items() {
+    fn overlay_offline_panel_shows_off_and_selected_items() {
         let snapshot = OverlaySnapshot::offline();
         let items = parse_overlay_items(&[
             "state".to_string(),
             "tag".to_string(),
-            "level".to_string(),
-            "keybinds".to_string(),
+            "silence.speaking".to_string(),
         ])
         .items;
-        let binds = pairs(&[("Mod+Alt+V", "talk")]);
-        let panel = build_panel(&snapshot, &items, &binds);
+        let panel = build_panel(&snapshot, &items);
         assert_eq!(panel.style, "offline");
         assert_eq!(
-            panel.rows,
-            vec![
-                PanelRow::Inline(vec![
-                    InlineItem::State {
-                        text: "OFFLINE".to_string(),
-                        style: "offline".to_string(),
-                    },
-                    InlineItem::Level { value: 0.0 },
-                ]),
-                PanelRow::Keybinds(binds),
-            ]
+            panel.items,
+            vec![InlineItem::State {
+                text: "OFF".to_string(),
+                style: "offline".to_string(),
+            }]
         );
     }
 
@@ -480,13 +391,16 @@ mod tests {
                 OverlayItem::Tag,
                 OverlayItem::State,
                 OverlayItem::Plugin("cues.active".to_string()),
-                OverlayItem::Keybinds,
-                OverlayItem::Level,
             ]
         );
         assert_eq!(
             selected.skipped,
-            vec!["bogus".to_string(), "bad.name.extra".to_string()]
+            vec![
+                "bogus".to_string(),
+                "bad.name.extra".to_string(),
+                "keybinds".to_string(),
+                "level".to_string(),
+            ]
         );
 
         let snapshot = snapshot_from_reply(&json!({
@@ -499,27 +413,22 @@ mod tests {
                 "cues.missing": {"type": "text", "text": "ignored"}
             }
         }));
-        let binds = pairs(&[("Mod+Alt+V", "talk")]);
-        let panel = build_panel(&snapshot, &selected.items, &binds);
+        let panel = build_panel(&snapshot, &selected.items);
         assert_eq!(panel.style, "recording");
         assert_eq!(
-            panel.rows,
+            panel.items,
             vec![
-                PanelRow::Inline(vec![
-                    InlineItem::Tag {
-                        text: "thought".to_string()
-                    },
-                    InlineItem::State {
-                        text: "RECORDING".to_string(),
-                        style: "recording".to_string(),
-                    },
-                    InlineItem::Plugin {
-                        key: "cues.active".to_string(),
-                        primitive: DisplayPrimitive::Badge("thought".to_string()),
-                    },
-                ]),
-                PanelRow::Keybinds(binds.clone()),
-                PanelRow::Inline(vec![InlineItem::Level { value: 0.4 }]),
+                InlineItem::Tag {
+                    text: "thought".to_string()
+                },
+                InlineItem::State {
+                    text: "REC".to_string(),
+                    style: "recording".to_string(),
+                },
+                InlineItem::Plugin {
+                    key: "cues.active".to_string(),
+                    primitive: DisplayPrimitive::Badge("thought".to_string()),
+                },
             ]
         );
 
@@ -530,19 +439,19 @@ mod tests {
             "cues.nope".to_string(),
         ])
         .items;
-        let panel = build_panel(&snapshot, &missing, &binds);
+        let panel = build_panel(&snapshot, &missing);
         assert_eq!(
-            panel.rows,
-            vec![PanelRow::Inline(vec![
+            panel.items,
+            vec![
                 InlineItem::State {
-                    text: "RECORDING".to_string(),
+                    text: "REC".to_string(),
                     style: "recording".to_string(),
                 },
                 InlineItem::Plugin {
                     key: "cues.missing".to_string(),
                     primitive: DisplayPrimitive::Text("ignored".to_string()),
                 },
-            ])]
+            ]
         );
     }
 
@@ -580,6 +489,7 @@ mod tests {
                 "demo.value": {"type": "value", "value": 3},
                 "demo.badge": {"type": "badge", "text": "on"},
                 "demo.meter": {"type": "meter", "value": 0.25},
+                "demo.light": {"type": "light", "on": true},
                 "demo.bad": {"type": "meter", "value": 9}
             }
         }));
@@ -588,13 +498,14 @@ mod tests {
             "demo.value".to_string(),
             "demo.badge".to_string(),
             "demo.meter".to_string(),
+            "demo.light".to_string(),
             "demo.bad".to_string(),
         ])
         .items;
-        let panel = build_panel(&snapshot, &items, &[]);
+        let panel = build_panel(&snapshot, &items);
         assert_eq!(
-            panel.rows,
-            vec![PanelRow::Inline(vec![
+            panel.items,
+            vec![
                 InlineItem::Plugin {
                     key: "demo.text".to_string(),
                     primitive: DisplayPrimitive::Text("hello".to_string()),
@@ -611,71 +522,11 @@ mod tests {
                     key: "demo.meter".to_string(),
                     primitive: DisplayPrimitive::Meter(0.25),
                 },
-            ])]
-        );
-    }
-
-    #[test]
-    fn overlay_smooth_meter_approaches_without_overshoot() {
-        let mut value = 0.0_f32;
-        let mut values = Vec::new();
-        for _ in 0..40 {
-            value = smooth_meter(value, 0.8, 0.016);
-            values.push(value);
-            assert!((0.0..=0.8).contains(&value), "value: {value}");
-        }
-        assert!(values[0] > 0.0);
-        assert!(values.windows(2).all(|pair| pair[1] >= pair[0]));
-        assert_eq!(value, 0.8);
-    }
-
-    #[test]
-    fn overlay_smooth_meter_decays_and_snaps() {
-        let mut value = 0.6_f32;
-        for _ in 0..40 {
-            value = smooth_meter(value, 0.0, 0.016);
-            assert!((0.0..=0.6).contains(&value), "value: {value}");
-        }
-        assert_eq!(value, 0.0);
-        assert_eq!(smooth_meter(0.9995, 1.0, 0.016), 1.0);
-        assert_eq!(smooth_meter(0.800, 0.8, 0.016), 0.8);
-    }
-
-    #[test]
-    fn overlay_binds_from_niri_vs_default() {
-        let dir = temp_dir("binds");
-        let env = Env::from_pairs(&[("HOME", &dir.to_string_lossy())]);
-        let mut config = load_config(Some(&dir.join("missing.toml")), &env).unwrap();
-
-        config.niri_config_path = dir.join("missing.kdl");
-        let defaults: Vec<(String, String)> = voice_bridge_toolkit::config::DEFAULT_OVERLAY_BINDS
-            .iter()
-            .map(|(keys, label)| (keys.to_string(), label.to_string()))
-            .collect();
-        assert_eq!(resolve_overlay_binds(&config), defaults);
-        assert_eq!(
-            defaults,
-            pairs(&[
-                ("Mod+Alt+V", "talk"),
-                ("Mod+Alt+1", "prose"),
-                ("Mod+Alt+2", "comment"),
-                ("Mod+Alt+3", "thought"),
-                ("Mod+Alt+Return", "paragraph"),
-                ("Mod+Alt+M", "marker"),
-            ])
-        );
-
-        let niri = dir.join("config.kdl");
-        fs::write(
-            &niri,
-            "binds {\n    Ctrl+D { spawn \"voice-bridge\" \"session-toggle\"; }\n\
-             Ctrl+M { spawn \"voice-bridge\" \"command\" \"marker\"; }\n}\n",
-        )
-        .unwrap();
-        config.niri_config_path = niri.clone();
-        assert_eq!(
-            resolve_overlay_binds(&config),
-            pairs(&[("Ctrl+D", "talk"), ("Ctrl+M", "marker")])
+                InlineItem::Plugin {
+                    key: "demo.light".to_string(),
+                    primitive: DisplayPrimitive::Light(true),
+                },
+            ]
         );
     }
 

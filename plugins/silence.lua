@@ -74,12 +74,28 @@ local active = false
 local last_sample = 0
 local silent_start = nil
 local next_tick_sample = 0
+local speaking = nil
+
+local function set_speaking(on)
+  if speaking ~= on then
+    vb.display("speaking", { type = "light", on = on })
+    speaking = on
+  end
+end
+
+local function clear_speaking()
+  if speaking ~= nil then
+    vb.display("speaking", nil)
+    speaking = nil
+  end
+end
 
 local function reset()
   active = false
   last_sample = 0
   silent_start = nil
   next_tick_sample = 0
+  clear_speaking()
 end
 
 local function silent_ms(at, start)
@@ -108,6 +124,7 @@ local function on_event(event)
     reset()
     active = true
     last_sample = tonumber(event.at_sample) or 0
+    set_speaking(false)
     return nil
   end
   if kind == "session_toggle" then
@@ -119,6 +136,7 @@ local function on_event(event)
         actions[#actions + 1] = ending
       end
       active = false
+      clear_speaking()
       if #actions > 0 then
         return actions
       end
@@ -142,6 +160,7 @@ local function on_level(level, at_sample)
   last_sample = frame_end
   local actions = {}
   if level < settings.threshold then
+    set_speaking(false)
     if silent_start == nil then
       silent_start = frame_start
       next_tick_sample = frame_start + settings.tick_samples
@@ -162,10 +181,13 @@ local function on_level(level, at_sample)
       }
       next_tick_sample = next_tick_sample + settings.tick_samples
     end
-  elseif silent_start ~= nil then
-    local ending = end_silence(frame_start, "speech")
-    if ending ~= nil then
-      actions[#actions + 1] = ending
+  else
+    set_speaking(true)
+    if silent_start ~= nil then
+      local ending = end_silence(frame_start, "speech")
+      if ending ~= nil then
+        actions[#actions + 1] = ending
+      end
     end
   end
   if #actions == 0 then

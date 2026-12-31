@@ -9,6 +9,7 @@ pub enum DisplayPrimitive {
     Value(Value),
     Badge(String),
     Meter(f64),
+    Light(bool),
 }
 
 impl DisplayPrimitive {
@@ -72,6 +73,13 @@ impl DisplayPrimitive {
                 };
                 Ok(Self::Meter(value))
             }
+            "light" => {
+                reject_extra(&["on"])?;
+                match object.get("on") {
+                    Some(Value::Bool(on)) => Ok(Self::Light(*on)),
+                    _ => Err("display light item field 'on' must be a boolean".to_string()),
+                }
+            }
             other => Err(format!("unknown display item type: {other}")),
         }
     }
@@ -82,6 +90,7 @@ impl DisplayPrimitive {
             Self::Value(value) => serde_json::json!({"type": "value", "value": value}),
             Self::Badge(text) => serde_json::json!({"type": "badge", "text": text}),
             Self::Meter(value) => serde_json::json!({"type": "meter", "value": value}),
+            Self::Light(on) => serde_json::json!({"type": "light", "on": on}),
         }
     }
 }
@@ -235,5 +244,33 @@ mod tests {
             .publish("bad.plugin", "x", Some(&json!({"type": "text", "text": "a"})))
             .unwrap_err();
         assert!(error.contains("plugin name"), "{error}");
+    }
+
+    #[test]
+    fn light_roundtrip_and_validation() {
+        let store = DisplayStore::new();
+        store
+            .publish("silence", "speaking", Some(&json!({"type": "light", "on": true})))
+            .unwrap();
+        assert_eq!(
+            Value::Object(store.payload()),
+            json!({"silence.speaking": {"type": "light", "on": true}})
+        );
+        store
+            .publish("silence", "speaking", Some(&json!({"type": "light", "on": false})))
+            .unwrap();
+        assert_eq!(
+            Value::Object(store.payload()),
+            json!({"silence.speaking": {"type": "light", "on": false}})
+        );
+        for item in [
+            json!({"type": "light"}),
+            json!({"type": "light", "on": "yes"}),
+            json!({"type": "light", "on": 1}),
+            json!({"type": "light", "on": true, "text": "x"}),
+        ] {
+            let error = store.publish("silence", "speaking", Some(&item)).unwrap_err();
+            assert!(error.contains("light"), "item {item}: {error}");
+        }
     }
 }
