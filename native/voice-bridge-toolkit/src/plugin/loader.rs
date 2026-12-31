@@ -169,6 +169,7 @@ fn evaluate_plugin(
     log: LogFn,
 ) -> Result<EvaluatedPlugin, LoadError> {
     let host = LuaHost::new(config.clone(), log).map_err(LoadError::Plugin)?;
+    host.set_plugin_name(name);
     let source = resolve_source(host.plugin_dir(), name).map_err(LoadError::Plugin)?;
     let table = host
         .eval_plugin(name, &source)
@@ -563,6 +564,28 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert!(loaded[0].roles.consumer);
         assert!(!loaded[0].roles.transformer);
+    }
+
+    #[test]
+    fn plugin_validate_sees_api_version_two_and_display_feature() {
+        let dir = temp_dir("api-v2");
+        let (log, _) = capture_logs();
+        write_plugin(
+            &dir,
+            "v2",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              validate = function(config)
+                assert(vb.api_version == 2)
+                assert(vb.features.display == true)
+              end,
+              on_event = function(event) end,
+            }
+            "#,
+        );
+        let loaded = load_plugins(&config_for(&dir, &["v2"]), log).unwrap();
+        assert_eq!(loaded.len(), 1);
     }
 
     #[test]

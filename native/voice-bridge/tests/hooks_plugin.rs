@@ -207,9 +207,9 @@ fn hooks_parse_actions_all_ops() {
 }
 
 #[test]
-fn hooks_parse_silence_action() {
-    let dir = temp_dir("silence-action");
-    let out = r#"[{"op":"silence"},{"op":"silence","duration_ms":120}]"#;
+fn hooks_parse_generic_event_action() {
+    let dir = temp_dir("event-action");
+    let out = r#"[{"op":"event","name":"silence"},{"op":"event","name":"silence","data":{"duration_ms":120}}]"#;
     let script = write_script(
         &dir,
         "silence.sh",

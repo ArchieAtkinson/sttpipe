@@ -117,8 +117,9 @@ local function build_actions(silent_ms)
   local actions = {}
   if settings.emit_marker then
     actions[#actions + 1] = {
-      op = "silence",
-      duration_ms = math.floor(silent_ms),
+      op = "event",
+      name = "silence",
+      data = { duration_ms = math.floor(silent_ms) },
     }
   end
   if settings.action == "paragraph" then

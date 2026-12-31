@@ -1,3 +1,4 @@
+use crate::display::DisplayStore;
 use crate::plugin::host::{json_to_lua, InstructionBudget, LogFn, MessageInbox};
 use crate::plugin::loader::LoadedPlugin;
 use mlua::{Function, Lua, Value};
@@ -12,6 +13,7 @@ struct FormatterInner {
     budget: InstructionBudget,
     log: LogFn,
     name: String,
+    display: Option<Arc<DisplayStore>>,
     disabled: bool,
 }
 
@@ -39,6 +41,7 @@ impl LuaFormatter {
                 budget: plugin.host.budget(),
                 log: plugin.host.log_fn(),
                 name: plugin.name.clone(),
+                display: plugin.host.display_store(),
                 disabled: false,
             }),
         })
@@ -47,6 +50,9 @@ impl LuaFormatter {
     fn disable(inner: &mut FormatterInner, err: &str) {
         if !inner.disabled {
             inner.disabled = true;
+            if let Some(display) = &inner.display {
+                display.clear_plugin(&inner.name);
+            }
             (inner.log)(&format!("formatter plugin {} disabled: {err}", inner.name));
         }
     }

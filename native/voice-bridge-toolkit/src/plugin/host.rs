@@ -1,3 +1,4 @@
+use crate::display::DisplayStore;
 use mlua::{HookTriggers, Lua, LuaSerdeExt, Table, Value, VmState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -14,7 +15,7 @@ pub const INSTRUCTION_BUDGET: u64 = 5_000_000;
 const HOOK_INTERVAL: u32 = 1_000;
 const MESSAGE_QUEUE_CAP: usize = 64;
 
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 pub const ROLE_FORMATTER: &str = "formatter";
 pub const ROLE_TRANSFORMER: &str = "transformer";
 pub const ROLE_CONSUMER: &str = "consumer";
@@ -192,6 +193,8 @@ pub struct HostShared {
     active_jobs: AtomicU64,
     cancelled: AtomicBool,
     role: Mutex<Option<String>>,
+    plugin_name: Mutex<Option<String>>,
+    display_store: Mutex<Option<Arc<DisplayStore>>>,
     bus: Mutex<Option<Arc<MessageBus>>>,
     status_provider: Mutex<Option<StatusFn>>,
     timeline_provider: Mutex<Option<TimelineFn>>,
@@ -210,6 +213,8 @@ impl HostShared {
             active_jobs: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             role: Mutex::new(None),
+            plugin_name: Mutex::new(None),
+            display_store: Mutex::new(None),
             bus: Mutex::new(None),
             status_provider: Mutex::new(None),
             timeline_provider: Mutex::new(None),
@@ -222,6 +227,34 @@ impl HostShared {
 
     pub fn role(&self) -> Option<String> {
         self.role.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_plugin_name(&self, name: &str) {
+        *self
+            .plugin_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(name.to_string());
+    }
+
+    pub fn plugin_name(&self) -> Option<String> {
+        self.plugin_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_display_store(&self, store: Arc<DisplayStore>) {
+        *self
+            .display_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(store);
+    }
+
+    pub fn display_store(&self) -> Option<Arc<DisplayStore>> {
+        self.display_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_message_bus(&self, bus: Arc<MessageBus>) {
@@ -490,6 +523,18 @@ impl LuaHost {
         let _ = self.module.set("role", role);
     }
 
+    pub fn set_plugin_name(&self, name: &str) {
+        self.shared.set_plugin_name(name);
+    }
+
+    pub fn set_display_store(&self, store: Arc<DisplayStore>) {
+        self.shared.set_display_store(store);
+    }
+
+    pub fn display_store(&self) -> Option<Arc<DisplayStore>> {
+        self.shared.display_store()
+    }
+
     pub fn set_message_bus(&self, bus: Arc<MessageBus>) {
         self.shared.set_message_bus(bus);
     }
@@ -556,6 +601,7 @@ fn build_module(
     features.set("timeline", true)?;
     features.set("send", true)?;
     features.set("role", true)?;
+    features.set("display", true)?;
     module.set("features", features)?;
     module.set("config", Value::Table(config_table.clone()))?;
 
@@ -579,6 +625,36 @@ fn build_module(
             json_to_lua(lua, &value)
         })?,
     )?;
+    let display_shared = shared.clone();
+    module.set(
+        "display",
+        lua.create_function(
+            move |lua, (name, item): (String, Value)| -> mlua::Result<bool> {
+                let plugin = display_shared.plugin_name().ok_or_else(|| {
+                    mlua::Error::RuntimeError("plugin name is not configured".to_string())
+                })?;
+                let store = display_shared.display_store().ok_or_else(|| {
+                    mlua::Error::RuntimeError("display is not available".to_string())
+                })?;
+                let parsed = match item {
+                    Value::Nil => None,
+                    other => {
+                        let json: JsonValue = lua.from_value(other).map_err(|e| {
+                            mlua::Error::RuntimeError(format!(
+                                "display item must be JSON-serializable: {e}"
+                            ))
+                        })?;
+                        Some(json)
+                    }
+                };
+                store
+                    .publish(&plugin, &name, parsed.as_ref())
+                    .map_err(mlua::Error::RuntimeError)?;
+                Ok(true)
+            },
+        )?,
+    )?;
+
     let send_shared = shared.clone();
     module.set(
         "send",
@@ -1426,20 +1502,98 @@ mod tests {
         let (log, _) = capture_logs();
         let host = LuaHost::new(config_for(&dir), log).unwrap();
         host.set_role(ROLE_TRANSFORMER);
-        let (version, status, timeline, send, role): (u32, bool, bool, bool, String) = host
+        let (version, status, timeline, send, display, role): (u32, bool, bool, bool, bool, String) =
+            host
+                .lua()
+                .load(
+                    r#"
+                    local vb = require("voice_bridge")
+                    return vb.api_version, vb.features.status, vb.features.timeline,
+                      vb.features.send, vb.features.display, vb.role
+                    "#,
+                )
+                .eval()
+                .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(version, API_VERSION);
+        assert!(status && timeline && send && display);
+        assert_eq!(role, "transformer");
+    }
+
+    #[test]
+    fn host_display_publish_validates_and_namespaces_items() {
+        let dir = temp_dir("display");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        let store = Arc::new(DisplayStore::new());
+        host.set_plugin_name("demo");
+        host.set_display_store(Arc::clone(&store));
+        let (ok, bad_type, bad_name, bad_value): (bool, bool, bool, bool) = host
             .lua()
             .load(
                 r#"
                 local vb = require("voice_bridge")
-                return vb.api_version, vb.features.status, vb.features.timeline,
-                  vb.features.send, vb.role
+                local ok = vb.display("status", { type = "badge", text = "active" })
+                vb.display("level", { type = "meter", value = 0.25 })
+                local bad_type = pcall(vb.display, "x", { type = "bogus" })
+                local bad_name = pcall(vb.display, "bad.name", { type = "text", text = "x" })
+                local bad_value = pcall(vb.display, "x", { type = "meter", value = 2 })
+                return ok, bad_type, bad_name, bad_value
                 "#,
             )
             .eval()
             .unwrap();
-        assert_eq!(version, API_VERSION);
-        assert!(status && timeline && send);
-        assert_eq!(role, "transformer");
+        assert!(ok);
+        assert!(!bad_type && !bad_name && !bad_value);
+        assert_eq!(
+            JsonValue::Object(store.payload()),
+            json!({
+                "demo.status": {"type": "badge", "text": "active"},
+                "demo.level": {"type": "meter", "value": 0.25},
+            })
+        );
+        host.lua()
+            .load(r#"require("voice_bridge").display("status", nil)"#)
+            .exec()
+            .unwrap();
+        assert_eq!(
+            JsonValue::Object(store.payload()),
+            json!({"demo.level": {"type": "meter", "value": 0.25}})
+        );
+    }
+
+    #[test]
+    fn host_display_requires_plugin_name_and_store() {
+        let dir = temp_dir("display-missing");
+        let (log, _) = capture_logs();
+        let host = LuaHost::new(config_for(&dir), log).unwrap();
+        let (ok, error): (bool, String) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                local ok, err = pcall(vb.display, "x", { type = "text", text = "a" })
+                return ok, tostring(err)
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(!ok);
+        assert!(error.contains("plugin name is not configured"), "{error}");
+        host.set_plugin_name("demo");
+        let (ok, error): (bool, String) = host
+            .lua()
+            .load(
+                r#"
+                local vb = require("voice_bridge")
+                local ok, err = pcall(vb.display, "x", { type = "text", text = "a" })
+                return ok, tostring(err)
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(!ok);
+        assert!(error.contains("display is not available"), "{error}");
     }
 
     #[test]

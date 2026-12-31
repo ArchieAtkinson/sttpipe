@@ -1,3 +1,4 @@
+use crate::display::DisplayStore;
 use crate::plugin::host::{
     job_to_lua, json_to_lua, result_to_lua_table, HostShared, InstructionBudget, Job, JobResult,
     LogFn, LuaHost, ROLE_CONSUMER,
@@ -225,6 +226,7 @@ impl ConsumerWorker {
                 } = consumer;
                 let lua = host.lua().clone();
                 let budget = host.budget();
+                let display = host.display_store();
                 let on_ops = table.get::<Option<Function>>("on_ops").ok().flatten();
                 let on_event = table.get::<Option<Function>>("on_event").ok().flatten();
                 let on_command = table.get::<Option<Function>>("on_command").ok().flatten();
@@ -243,6 +245,7 @@ impl ConsumerWorker {
                     on_message,
                     budget,
                     log: log.clone(),
+                    display,
                     actions,
                     disabled: false,
                 };
@@ -263,6 +266,9 @@ impl ConsumerWorker {
                     if let Err(err) = result {
                         if !ctx.disabled {
                             ctx.disabled = true;
+                            if let Some(display) = &ctx.display {
+                                display.clear_plugin(&name);
+                            }
                             (log)(&format!("plugin {name} disabled: {err}"));
                         }
                     }
@@ -300,6 +306,7 @@ struct WorkerCtx {
     on_message: Option<Function>,
     budget: InstructionBudget,
     log: LogFn,
+    display: Option<Arc<DisplayStore>>,
     actions: Arc<dyn ActionSink>,
     disabled: bool,
 }
@@ -1481,6 +1488,38 @@ mod tests {
         dispatcher.command("other", json!({}));
         assert!(dispatcher.drain(Duration::from_secs(2)));
         assert_eq!(logs.lock().unwrap().clone(), vec!["got:only".to_string()]);
+        dispatcher.close();
+    }
+
+    #[test]
+    fn consumer_display_item_is_cleared_when_plugin_disables() {
+        let dir = temp_dir("consumer-display");
+        let (log, logs) = capture_logs();
+        std::fs::write(
+            dir.join("displayer.lua"),
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.display("state", { type = "text", text = ops[1].text })
+                error("boom")
+              end,
+            }
+            "#,
+        )
+        .unwrap();
+        let plugin = load_plugin(&config_for(&dir), "displayer", log.clone()).unwrap();
+        let store = Arc::new(DisplayStore::new());
+        plugin.host.set_display_store(Arc::clone(&store));
+        let consumer = LuaConsumer::from_plugin(plugin);
+        let sink = Arc::new(RecordingSink::new());
+        let dispatcher = Dispatcher::new(vec![consumer], sink, log.clone());
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "a".to_string(),
+        });
+        assert!(wait_log(&logs, "plugin displayer disabled:", Duration::from_secs(2)));
+        assert!(store.is_empty());
         dispatcher.close();
     }
 }

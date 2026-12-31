@@ -10,8 +10,10 @@ use voice_bridge_core::engine::{
 };
 use voice_bridge_core::stt::{SttBackend, SttProcess};
 
+use crate::display::DisplayStore;
 use crate::formatting::{Formatter, Tag};
 use crate::output::SegmentOutput;
+use crate::server::Broadcaster;
 use crate::pipeline::TextPipeline;
 use crate::stream::{Action, CoreSink, ErrorSource, Event, OutputOp};
 use crate::timeline::Timeline;
@@ -118,6 +120,7 @@ pub struct Daemon {
     inner: Mutex<Inner>,
     timeline: Arc<Mutex<Timeline>>,
     status: Arc<RwLock<StatusSnapshot>>,
+    display: Arc<DisplayStore>,
     engine: OnceLock<Arc<CoreEngine>>,
 }
 
@@ -144,6 +147,8 @@ struct Inner {
     closed: bool,
     timeline: Arc<Mutex<Timeline>>,
     status_snapshot: Arc<RwLock<StatusSnapshot>>,
+    display: Arc<DisplayStore>,
+    hub: Option<Arc<Broadcaster>>,
     silence_started_sample: Option<i64>,
     silence_next_tick_sample: i64,
     state: String,
@@ -182,6 +187,7 @@ impl EngineSink for DaemonSink {
 impl Daemon {
     pub fn new(
         config: CoreConfig,
+        display: Arc<DisplayStore>,
         capture: Box<dyn Capture>,
         stt: SttProcess,
         stt_factory: Box<dyn Fn() -> SttProcess + Send>,
@@ -194,6 +200,7 @@ impl Daemon {
             Box::new(move || Box::new(stt_factory()));
         Self::build(
             config,
+            display,
             capture,
             Box::new(stt),
             factory,
@@ -207,6 +214,7 @@ impl Daemon {
     #[allow(clippy::too_many_arguments)]
     fn build(
         config: CoreConfig,
+        display: Arc<DisplayStore>,
         capture: Box<dyn Capture>,
         stt: Box<dyn SttBackend>,
         stt_factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send>,
@@ -234,6 +242,8 @@ impl Daemon {
             closed: false,
             timeline: Arc::clone(&timeline),
             status_snapshot: Arc::clone(&status_snapshot),
+            display: Arc::clone(&display),
+            hub: None,
             silence_started_sample: None,
             silence_next_tick_sample: 0,
             state: IDLE.to_string(),
@@ -259,6 +269,7 @@ impl Daemon {
             inner: Mutex::new(inner),
             timeline,
             status: status_snapshot,
+            display,
             engine: OnceLock::new(),
         });
         let weak = Arc::downgrade(&daemon);
@@ -366,6 +377,25 @@ impl Daemon {
         inner.reply(true, None, Map::new())
     }
 
+    pub fn timeline(&self) -> Value {
+        let mut payload = self.plugin_timeline();
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("ok".to_string(), Value::Bool(true));
+        }
+        payload
+    }
+
+    pub fn display(&self) -> Value {
+        json!({
+            "ok": true,
+            "items": Value::Object(self.display.payload()),
+        })
+    }
+
+    pub fn set_broadcaster(&self, hub: Arc<Broadcaster>) {
+        self.lock().hub = Some(hub);
+    }
+
     /// Lock-free status snapshot for plugin callbacks, which may run while
     /// the daemon lock is already held.
     pub fn plugin_status(&self) -> Value {
@@ -375,6 +405,7 @@ impl Daemon {
             "state": snapshot.state,
             "tag": tag_value(&snapshot.tag),
             "input_level": level,
+            "display": Value::Object(self.display.payload()),
         })
     }
 
@@ -520,6 +551,7 @@ impl Inner {
         reply.insert("tag".to_string(), tag_value(&self.tag));
         let level = ((self.input_level as f64) * 1000.0).round() / 1000.0;
         reply.insert("input_level".to_string(), json!(level));
+        reply.insert("display".to_string(), Value::Object(self.display.payload()));
         if let Some(error) = error {
             reply.insert("error".to_string(), Value::String(error.to_string()));
         }
@@ -687,6 +719,9 @@ impl Inner {
     }
 
     fn record_timeline_token(&self, token: &Token) {
+        if let Some(hub) = &self.hub {
+            hub.publish_token(token);
+        }
         self.timeline
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -890,6 +925,7 @@ impl Inner {
         self.buffering = false;
         self.pending_output = None;
         self.clear_silence();
+        self.display.clear_all();
         let id = self.next_segment_id;
         self.next_segment_id += 1;
         let tag = self.tag.clone();
@@ -1144,6 +1180,7 @@ impl Inner {
             self.input_level = 0.0;
             self.buffering = false;
             self.pending_output = None;
+            self.display.clear_all();
             self.publish_status();
             let data = value_map(vec![("tag", tag_value(&seg_tag))]);
             self.emit_event("session_stop", boundary.at_sample, data);
@@ -1221,6 +1258,7 @@ impl Inner {
         self.state = IDLE.to_string();
         self.input_level = 0.0;
         self.clear_silence();
+        self.display.clear_all();
         self.publish_status();
         if log_error {
             (self.log)(&format!("error: {message}"));
@@ -1269,7 +1307,11 @@ mod tests {
     use super::*;
     use crate::stream::{Action, CoreSink, Event, OutputOp, TransformResult, Transformer};
     use crate::tokens::{SttToken, Token};
+    use crate::server::{Broadcaster, Server};
     use std::io;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
     use voice_bridge_core::capture::AudioFrame;
     use voice_bridge_core::stt::SttCallbacks;
     use serde_json::{json, Map, Value};
@@ -1569,6 +1611,7 @@ mod tests {
         stt: FakeStt,
         factory_stts: Arc<Mutex<Vec<FakeStt>>>,
         sink: Arc<RecordingSink>,
+        display: Arc<DisplayStore>,
         logs: Arc<Mutex<Vec<String>>>,
     }
 
@@ -1651,6 +1694,15 @@ mod tests {
         plugins: Vec<Box<dyn Transformer>>,
         configure: F,
     ) -> Harness {
+        make_with_broadcaster(stream_output, plugins, configure, None)
+    }
+
+    fn make_with_broadcaster<F: FnOnce(&mut CoreConfig)>(
+        stream_output: bool,
+        plugins: Vec<Box<dyn Transformer>>,
+        configure: F,
+        broadcaster: Option<Arc<Broadcaster>>,
+    ) -> Harness {
         let mut config = CoreConfig {
             socket_path: PathBuf::from("/tmp/unused-voice-bridge.sock"),
             capture_bin: "pw-record".to_string(),
@@ -1686,23 +1738,36 @@ mod tests {
         });
         let pipeline = TextPipeline::new(plugins, log.clone());
         let sink = RecordingSink::new();
+        let core_sink: Arc<dyn CoreSink> = match &broadcaster {
+            Some(hub) => Arc::new(crate::server::BroadcastSink::new(
+                sink.clone(),
+                Arc::clone(hub),
+            )),
+            None => sink.clone(),
+        };
         let formatter: Arc<dyn Formatter> = Arc::new(TestMarkdownFormatter);
+        let display = Arc::new(DisplayStore::new());
         let daemon = Daemon::build(
             config,
+            display.clone(),
             Box::new(capture.clone()),
             Box::new(stt.clone()),
             stt_factory,
             pipeline,
             formatter,
-            sink.clone(),
+            core_sink,
             log,
         );
+        if let Some(hub) = broadcaster {
+            daemon.set_broadcaster(hub);
+        }
         Harness {
             daemon,
             capture,
             stt,
             factory_stts,
             sink,
+            display,
             logs,
         }
     }
@@ -1888,7 +1953,7 @@ mod tests {
         let h = make();
         assert_eq!(
             h.daemon.status(),
-            json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0})
+            json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0, "display": {}})
         );
     }
 
@@ -2218,7 +2283,7 @@ mod tests {
         assert_eq!(h.rendered(), "bye\n\n");
         assert_eq!(
             h.daemon.status(),
-            json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0})
+            json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0, "display": {}})
         );
         assert_eq!(h.stt.calls().last(), Some(&SttCall::End(0)));
     }
@@ -3186,6 +3251,139 @@ mod tests {
             .collect();
         assert_eq!(errors.last().unwrap().data["source"], json!("capture"));
         assert_eq!(errors.last().unwrap().data["message"], json!("no mic"));
+    }
+
+    #[test]
+    fn display_items_are_served_and_cleared_on_session_transition() {
+        let h = make();
+        h.display
+            .publish(
+                "cues",
+                "active",
+                Some(&json!({"type": "badge", "text": "prose"})),
+            )
+            .unwrap();
+        assert_eq!(
+            h.daemon.status()["display"]["cues.active"],
+            json!({"type": "badge", "text": "prose"})
+        );
+        assert_eq!(
+            h.daemon.display(),
+            json!({"ok": true, "items": {"cues.active": {"type": "badge", "text": "prose"}}})
+        );
+        h.start();
+        // Session start clears pre-session items before the session_start event.
+        assert_eq!(h.daemon.display()["items"], json!({}));
+        h.display
+            .publish("cues", "active", Some(&json!({"type": "text", "text": "live"})))
+            .unwrap();
+        assert_eq!(
+            h.daemon.status()["display"]["cues.active"],
+            json!({"type": "text", "text": "live"})
+        );
+        h.capture.emit(16000);
+        h.stt.update("hello ");
+        h.daemon.session_toggle();
+        h.stt.final_text("hello world");
+        assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert_eq!(h.daemon.display()["items"], json!({}));
+        assert_eq!(h.daemon.status()["display"], json!({}));
+    }
+
+    #[test]
+    fn stalled_subscriber_does_not_block_recording() {
+        let hub = Arc::new(Broadcaster::with_capacity(4));
+        let h = make_with_broadcaster(true, Vec::new(), |_| {}, Some(Arc::clone(&hub)));
+        let dir = std::env::temp_dir().join(format!(
+            "voice-bridge-stalled-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("vb.sock");
+        let handler_daemon = Arc::clone(&h.daemon);
+        let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> = Arc::new(move |request: Value| {
+            match request.get("cmd").and_then(Value::as_str) {
+                Some("session-toggle") => handler_daemon.session_toggle(),
+                Some("status") => handler_daemon.status(),
+                Some("display") => handler_daemon.display(),
+                Some("tag") => {
+                    let name = request
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    handler_daemon.tag(name)
+                }
+                other => json!({"ok": false, "error": format!("unknown command: {}", other.unwrap_or(""))}),
+            }
+        });
+        let server = Arc::new(
+            Server::bind_with_broadcaster(&socket_path, handler, Arc::clone(&hub)).unwrap(),
+        );
+        let serve = Arc::clone(&server);
+        let server_thread = std::thread::spawn(move || serve.serve_forever());
+
+        let mut stalled = UnixStream::connect(&socket_path).unwrap();
+        stalled
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stalled
+            .write_all(b"{\"cmd\":\"subscribe\",\"topics\":[\"events\",\"tokens\",\"output\"]}\n")
+            .unwrap();
+        let mut ack_reader = BufReader::new(stalled.try_clone().unwrap());
+        let mut ack_line = String::new();
+        ack_reader.read_line(&mut ack_line).unwrap();
+        let ack: Value = serde_json::from_str(ack_line.trim()).unwrap();
+        assert_eq!(ack["ok"], json!(true));
+        // The subscriber now never reads again.
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let driver = std::thread::spawn(move || {
+            h.start();
+            h.capture.emit(16000);
+            h.stt.update("hello ");
+            let pad = "x".repeat(4096);
+            let actions: Vec<Action> = (0..400)
+                .map(|index| Action::Event {
+                    name: "flood".to_string(),
+                    data: value_map(vec![
+                        ("index", json!(index)),
+                        ("pad", json!(pad.clone())),
+                    ]),
+                })
+                .collect();
+            h.daemon.apply_actions(actions);
+            h.stt.update("hello world");
+            h.daemon.session_toggle();
+            h.stt.final_text("hello world");
+            let _ = tx.send((
+                h.rendered(),
+                h.daemon.status()["state"].clone(),
+                h.daemon.status()["display"].clone(),
+            ));
+        });
+        let (rendered, state, display) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recording stalled on a slow subscriber");
+        assert_eq!(state, json!("idle"));
+        assert_eq!(display, json!({}));
+        assert!(rendered.contains("hello world"), "rendered: {rendered:?}");
+        driver.join().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hub.subscriber_count() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hub.subscriber_count(), 0);
+
+        server.shutdown();
+        server_thread.join().unwrap();
+        drop(ack_reader);
+        let _ = stalled.shutdown(std::net::Shutdown::Both);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

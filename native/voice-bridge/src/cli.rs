@@ -10,6 +10,7 @@ use voice_bridge_core::capture::{AudioFrame, Capture, PwRecordCapture};
 use voice_bridge_core::stt::SttProcess;
 use voice_bridge_toolkit::config::{load_config, resolve_worker_bin, Config, Env};
 use voice_bridge_toolkit::dictation::Daemon;
+use voice_bridge_toolkit::display::DisplayStore;
 use voice_bridge_toolkit::formatting::{Formatter, FormatterChain};
 use voice_bridge_toolkit::pipeline::TextPipeline;
 use voice_bridge_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
@@ -17,7 +18,7 @@ use voice_bridge_toolkit::plugin::format::LuaFormatter;
 use voice_bridge_toolkit::plugin::host::{LogFn, StatusFn, TimelineFn};
 use voice_bridge_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use voice_bridge_toolkit::plugin::transform::LuaTransformer;
-use voice_bridge_toolkit::server::{send_command, Server};
+use voice_bridge_toolkit::server::{send_command, BroadcastSink, Broadcaster, Server};
 use voice_bridge_toolkit::stream::{Action, CoreSink, Transformer};
 
 const USAGE: &str = "usage: voice-bridge [--config PATH] {serve,overlay,session-toggle,end-paragraph,status,tag,command} ...";
@@ -424,6 +425,7 @@ impl DaemonQueries {
 fn build_plugins(
     loaded: Vec<LoadedPlugin>,
     actions: Arc<dyn ActionSink>,
+    display: &Arc<DisplayStore>,
     queries: &Arc<DaemonQueries>,
     log: LogFn,
 ) -> (
@@ -445,6 +447,7 @@ fn build_plugins(
             ));
             continue;
         }
+        plugin.host.set_display_store(Arc::clone(display));
         let fatal_actions = actions.clone();
         plugin.host.set_fatal_handler(Arc::new(move |message| {
             fatal_actions.fatal(message.to_string());
@@ -516,9 +519,20 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
     };
     let actions = Arc::new(DaemonActions::new());
     let queries = Arc::new(DaemonQueries::new());
-    let (transformers, formatters, consumers) =
-        build_plugins(loaded, actions.clone(), &queries, log.clone());
+    let display = Arc::new(DisplayStore::new());
+    let hub = Arc::new(Broadcaster::new());
+    let (transformers, formatters, consumers) = build_plugins(
+        loaded,
+        actions.clone(),
+        &display,
+        &queries,
+        log.clone(),
+    );
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
+    let sink: Arc<dyn CoreSink> = Arc::new(BroadcastSink::new(
+        dispatcher.clone() as Arc<dyn CoreSink>,
+        Arc::clone(&hub),
+    ));
     let pipeline = TextPipeline::new(transformers, log.clone());
     let formatter: Arc<dyn Formatter> = Arc::new(FormatterChain::new(formatters));
 
@@ -547,14 +561,16 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
     let core_config = config.core_config();
     let daemon = Daemon::new(
         core_config,
+        Arc::clone(&display),
         Box::new(capture),
         stt,
         Box::new(make_stt),
         pipeline,
         formatter,
-        dispatcher.clone() as Arc<dyn CoreSink>,
+        sink,
         log.clone(),
     );
+    daemon.set_broadcaster(Arc::clone(&hub));
     actions.attach(&daemon);
     queries.attach(&daemon);
     daemon.prepare();
@@ -563,7 +579,7 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
     let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> =
         Arc::new(move |request| dispatch_request(&handler_daemon, request));
     let socket_path = config.socket_path.clone();
-    let server = match Server::bind(&socket_path, handler) {
+    let server = match Server::bind_with_broadcaster(&socket_path, handler, Arc::clone(&hub)) {
         Ok(server) => Arc::new(server),
         Err(error) => {
             eprintln!("voice-bridge: {error}");
@@ -620,6 +636,8 @@ fn dispatch_request(daemon: &Daemon, request: Value) -> Value {
         "session-toggle" => daemon.session_toggle(),
         "end-paragraph" => daemon.command("end-paragraph", Map::new()),
         "status" => daemon.status(),
+        "timeline" => daemon.timeline(),
+        "display" => daemon.display(),
         "command" => {
             let name = match object.get("name") {
                 Some(Value::String(value)) if !value.is_empty() => value.clone(),
@@ -846,8 +864,9 @@ mod tests {
             fatals: Mutex::new(Vec::new()),
         });
         let queries = Arc::new(DaemonQueries::new());
+        let display = Arc::new(DisplayStore::new());
         let (transformers, _formatters, consumers) =
-            build_plugins(loaded, sink.clone(), &queries, log.clone());
+            build_plugins(loaded, sink.clone(), &display, &queries, log.clone());
         assert!(consumers.is_empty());
         let mut pipeline = TextPipeline::new(transformers, log.clone());
         let token = voice_bridge_toolkit::tokens::Token {
@@ -899,8 +918,9 @@ mod tests {
             fatals: Mutex::new(Vec::new()),
         });
         let queries = Arc::new(DaemonQueries::new());
+        let display = Arc::new(DisplayStore::new());
         let (transformers, _formatters, consumers) =
-            build_plugins(loaded, sink.clone(), &queries, log.clone());
+            build_plugins(loaded, sink.clone(), &display, &queries, log.clone());
         assert_eq!(transformers.len(), 1);
         assert_eq!(consumers.len(), 1);
         let mut pipeline = TextPipeline::new(transformers, log.clone());

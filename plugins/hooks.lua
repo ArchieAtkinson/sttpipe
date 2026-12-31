@@ -147,12 +147,18 @@ local function parse_actions(text)
       local name = require_string(item, "name")
       local args = require_args(item, "args")
       actions[#actions + 1] = { op = "command", name = name, args = args }
-    elseif op == "silence" then
-      local action = { op = "silence" }
-      if item.duration_ms ~= nil then
-        action.duration_ms = require_count(item, "duration_ms")
+    elseif op == "event" then
+      local name = require_string(item, "name")
+      if name:match("^%s*$") then
+        error("hook action field 'name' must not be empty", 0)
       end
-      actions[#actions + 1] = action
+      local data = item.data
+      if data == nil then
+        data = {}
+      elseif json_type(data) ~= "object" then
+        error("hook action field 'data' must be an object", 0)
+      end
+      actions[#actions + 1] = { op = "event", name = name, data = data }
     else
       error("unknown hook action op: '" .. op .. "'", 0)
     end

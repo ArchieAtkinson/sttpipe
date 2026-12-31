@@ -1,5 +1,6 @@
 pub mod config;
 pub mod dictation;
+pub mod display;
 pub mod formatting;
 pub mod output;
 pub mod pipeline;

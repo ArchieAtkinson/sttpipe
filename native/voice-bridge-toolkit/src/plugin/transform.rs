@@ -1,3 +1,4 @@
+use crate::display::DisplayStore;
 use crate::plugin::host::{json_to_lua, InstructionBudget, LogFn, MessageInbox};
 use crate::plugin::loader::LoadedPlugin;
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
@@ -80,27 +81,6 @@ pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
             };
             Ok(Action::Event { name, data })
         }
-        "silence" => {
-            let mut data = JsonMap::new();
-            match table.get::<Value>("duration_ms").map_err(|e| e.to_string())? {
-                Value::Nil => {}
-                Value::Integer(value) if value >= 0 => {
-                    data.insert("duration_ms".to_string(), JsonValue::from(value));
-                }
-                Value::Number(value) if value >= 0.0 && value.fract() == 0.0 => {
-                    data.insert("duration_ms".to_string(), JsonValue::from(value as i64));
-                }
-                _ => {
-                    return Err(
-                        "action field 'duration_ms' must be a non-negative integer".to_string(),
-                    )
-                }
-            };
-            Ok(Action::Event {
-                name: "silence".to_string(),
-                data,
-            })
-        }
         other => Err(format!("unknown action op: {other}")),
     }
 }
@@ -160,6 +140,7 @@ fn require_count(table: &Table, key: &str) -> Result<usize, String> {
 
 fn require_args(lua: &Lua, table: &Table, key: &str) -> Result<JsonMap<String, JsonValue>, String> {
     match table.get::<Value>(key) {
+        Ok(Value::Nil) => Ok(JsonMap::new()),
         Ok(Value::Table(value)) => lua
             .from_value::<JsonMap<String, JsonValue>>(Value::Table(value))
             .map_err(|e| format!("action field '{key}' must be an object: {e}")),
@@ -280,6 +261,7 @@ pub struct LuaTransformer {
     inbox: Option<Arc<MessageInbox>>,
     budget: InstructionBudget,
     log: LogFn,
+    display: Option<Arc<DisplayStore>>,
     disabled: bool,
 }
 
@@ -291,6 +273,7 @@ impl LuaTransformer {
         budget: InstructionBudget,
         log: LogFn,
         inbox: Option<Arc<MessageInbox>>,
+        display: Option<Arc<DisplayStore>>,
     ) -> Result<Self, String> {
         let feed_fn = table
             .get::<Option<Function>>("feed")
@@ -310,6 +293,7 @@ impl LuaTransformer {
             inbox,
             budget,
             log,
+            display,
             disabled: false,
         })
     }
@@ -322,6 +306,7 @@ impl LuaTransformer {
             plugin.host.budget(),
             plugin.host.log_fn(),
             plugin.host.message_inbox(),
+            plugin.host.display_store(),
         )
     }
 
@@ -350,6 +335,9 @@ impl LuaTransformer {
     fn disable(&mut self, err: &str) {
         if !self.disabled {
             self.disabled = true;
+            if let Some(display) = &self.display {
+                display.clear_plugin(&self.name);
+            }
             (self.log)(&format!("text plugin {} disabled: {err}", self.name));
         }
     }
@@ -863,6 +851,7 @@ mod tests {
                   actions = {
                     { op = "event", name = "custom", data = { n = 3 } },
                     { op = "event", name = "bare" },
+                    { op = "command", name = "end-paragraph" },
                   },
                 }
               end,
@@ -872,7 +861,7 @@ mod tests {
         );
         let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
         let result = transformer.feed(tok("a")).unwrap();
-        assert_eq!(result.actions.len(), 2);
+        assert_eq!(result.actions.len(), 3);
         assert_eq!(
             result.actions[0],
             Action::Event {
@@ -887,8 +876,82 @@ mod tests {
                 data: JsonMap::new(),
             }
         );
+        assert_eq!(
+            result.actions[2],
+            Action::Command {
+                name: "end-paragraph".to_string(),
+                args: JsonMap::new(),
+            }
+        );
     }
 
+
+    #[test]
+    fn legacy_silence_action_is_rejected() {
+        let dir = temp_dir("legacy-silence");
+        let (log, logs) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "silence_legacy",
+            r#"
+            return {
+              feed = function(token)
+                return {
+                  tokens = { token },
+                  actions = { { op = "silence", duration_ms = 10 } },
+                }
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let result = transformer.feed(tok("a")).unwrap();
+        assert_eq!(result.tokens.len(), 1);
+        assert_eq!(result.tokens[0].text, "a");
+        assert!(result.actions.is_empty());
+        assert!(transformer.is_disabled());
+        assert!(logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("unknown action op: silence")));
+    }
+
+    #[test]
+    fn transformer_publishes_display_items_and_disable_clears_them() {
+        let dir = temp_dir("display-clear");
+        let (log, _) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "displayer",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              feed = function(token)
+                vb.display("tone", { type = "badge", text = "active" })
+                if token.text == "boom" then
+                  error("boom")
+                end
+                return { tokens = { token } }
+              end,
+            }
+            "#,
+            log,
+        );
+        let store = Arc::new(DisplayStore::new());
+        plugin.host.set_display_store(Arc::clone(&store));
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        transformer.feed(tok("ok")).unwrap();
+        assert_eq!(
+            serde_json::Value::Object(store.payload()),
+            serde_json::json!({"displayer.tone": {"type": "badge", "text": "active"}})
+        );
+        let result = transformer.feed(tok("boom")).unwrap();
+        assert_eq!(result.tokens[0].text, "boom");
+        assert!(transformer.is_disabled());
+        assert!(store.is_empty());
+    }
 
     #[test]
     fn empty_event_name_is_rejected() {

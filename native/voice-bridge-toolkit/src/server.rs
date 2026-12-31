@@ -1,13 +1,20 @@
+use crate::stream::{CoreSink, Event, OutputOp};
+use crate::tokens::Token;
 use serde_json::{Map, Value};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
+
+/// Default capacity of one subscriber's outbound queue, in stream messages.
+pub const SUBSCRIBER_QUEUE_CAPACITY: usize = 256;
+const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub fn send_command(
     socket_path: &Path,
@@ -51,18 +58,345 @@ pub fn send_command(
     serde_json::from_str::<Value>(line).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Topic {
+    Events,
+    Tokens,
+    Output,
+}
+
+impl Topic {
+    fn name(self) -> &'static str {
+        match self {
+            Topic::Events => "events",
+            Topic::Tokens => "tokens",
+            Topic::Output => "output",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SubscriptionFilter {
+    events: bool,
+    tokens: bool,
+    output: bool,
+}
+
+impl SubscriptionFilter {
+    fn accepts(self, topic: Topic) -> bool {
+        match topic {
+            Topic::Events => self.events,
+            Topic::Tokens => self.tokens,
+            Topic::Output => self.output,
+        }
+    }
+}
+
+fn parse_topics(value: Option<&Value>) -> Result<(SubscriptionFilter, Vec<String>), String> {
+    let topics = match value {
+        None | Some(Value::Null) => {
+            return Ok((
+                SubscriptionFilter {
+                    events: true,
+                    tokens: true,
+                    output: true,
+                },
+                vec![
+                    "events".to_string(),
+                    "tokens".to_string(),
+                    "output".to_string(),
+                ],
+            ))
+        }
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("subscribe topics must be a list of strings".to_string()),
+    };
+    let mut filter = SubscriptionFilter::default();
+    for item in topics {
+        let Some(topic) = item.as_str() else {
+            return Err("subscribe topics must be a list of strings".to_string());
+        };
+        match topic {
+            "events" => filter.events = true,
+            "tokens" => filter.tokens = true,
+            "output" => filter.output = true,
+            other => return Err(format!("unknown subscribe topic: {other}")),
+        }
+    }
+    let mut selected = Vec::new();
+    for topic in [Topic::Events, Topic::Tokens, Topic::Output] {
+        if filter.accepts(topic) {
+            selected.push(topic.name().to_string());
+        }
+    }
+    Ok((filter, selected))
+}
+
+struct SubscriberState {
+    queue: VecDeque<Value>,
+    closed: bool,
+}
+
+struct Subscriber {
+    id: u64,
+    filter: SubscriptionFilter,
+    state: Mutex<SubscriberState>,
+    cv: Condvar,
+}
+
+impl Subscriber {
+    fn new(id: u64, filter: SubscriptionFilter) -> Self {
+        Self {
+            id,
+            filter,
+            state: Mutex::new(SubscriberState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, message: Value, capacity: usize) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return false;
+        }
+        if state.queue.len() >= capacity {
+            state.closed = true;
+            state.queue.clear();
+            self.cv.notify_all();
+            return false;
+        }
+        state.queue.push_back(message);
+        self.cv.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.queue.clear();
+        self.cv.notify_all();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
+    fn next_message(&self) -> Option<Value> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(message) = state.queue.pop_front() {
+                return Some(message);
+            }
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+struct BroadcasterState {
+    subscribers: Vec<Arc<Subscriber>>,
+}
+
+/// Non-blocking fan-out for socket subscribers.
+///
+/// Publishing never waits on a subscriber's socket or queue: each subscriber
+/// has a bounded queue and a slow subscriber is disconnected when it overflows.
+pub struct Broadcaster {
+    state: Mutex<BroadcasterState>,
+    next_id: AtomicU64,
+    capacity: usize,
+}
+
+impl Default for Broadcaster {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Broadcaster {
+    pub fn new() -> Self {
+        Self::with_capacity(SUBSCRIBER_QUEUE_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(BroadcasterState {
+                subscribers: Vec::new(),
+            }),
+            next_id: AtomicU64::new(1),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn register(&self, filter: SubscriptionFilter) -> (u64, Arc<Subscriber>) {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let subscriber = Arc::new(Subscriber::new(id, filter));
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribers
+            .push(Arc::clone(&subscriber));
+        (id, subscriber)
+    }
+
+    fn unregister(&self, id: u64) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribers
+            .retain(|subscriber| subscriber.id != id);
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribers
+            .len()
+    }
+
+    fn publish(&self, topic: Topic, message: Value) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let capacity = self.capacity;
+        state.subscribers.retain(|subscriber| {
+            if subscriber.is_closed() {
+                return false;
+            }
+            if !subscriber.filter.accepts(topic) {
+                return true;
+            }
+            subscriber.push(message.clone(), capacity)
+        });
+    }
+
+    pub fn publish_event(&self, event: &Event) {
+        let mut map = Map::new();
+        map.insert("type".to_string(), Value::String("event".to_string()));
+        map.insert("name".to_string(), Value::String(event.name.clone()));
+        map.insert("at_sample".to_string(), Value::from(event.at_sample));
+        map.insert(
+            "at_ms".to_string(),
+            Value::from(event.at_sample as f64 / 16.0),
+        );
+        map.insert("state".to_string(), Value::String(event.state.clone()));
+        map.insert(
+            "tag".to_string(),
+            serde_json::to_value(&event.tag).unwrap_or(Value::Null),
+        );
+        map.insert("data".to_string(), Value::Object(event.data.clone()));
+        self.publish(Topic::Events, Value::Object(map));
+    }
+
+    pub fn publish_token(&self, token: &Token) {
+        self.publish(Topic::Tokens, token_message(token));
+    }
+
+    pub fn publish_output(&self, op: &OutputOp) {
+        let Ok(Value::Object(mut map)) = serde_json::to_value(op) else {
+            return;
+        };
+        map.insert("type".to_string(), Value::String("output".to_string()));
+        self.publish(Topic::Output, Value::Object(map));
+    }
+
+    pub fn close(&self) {
+        let subscribers: Vec<Arc<Subscriber>> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut state.subscribers)
+        };
+        for subscriber in subscribers {
+            subscriber.close();
+        }
+    }
+}
+
+fn token_message(token: &Token) -> Value {
+    let t0_ms = token.t0_sample.map(|s| s as f64 / 16.0);
+    let t1_ms = token.t1_sample.map(|s| s as f64 / 16.0);
+    let mut map = Map::new();
+    map.insert("type".to_string(), Value::String("token".to_string()));
+    map.insert("text".to_string(), Value::String(token.text.clone()));
+    map.insert("segment".to_string(), Value::from(token.segment));
+    map.insert(
+        "tag".to_string(),
+        serde_json::to_value(&token.tag).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "t0_sample".to_string(),
+        token.t0_sample.map(Value::from).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "t1_sample".to_string(),
+        token.t1_sample.map(Value::from).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "t0_ms".to_string(),
+        t0_ms.map(Value::from).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "t1_ms".to_string(),
+        t1_ms.map(Value::from).unwrap_or(Value::Null),
+    );
+    Value::Object(map)
+}
+
+/// Wraps a sink so every output op and event is fanned out to subscribers
+/// before being forwarded unchanged to the primary sink.
+pub struct BroadcastSink {
+    inner: Arc<dyn CoreSink>,
+    broadcaster: Arc<Broadcaster>,
+}
+
+impl BroadcastSink {
+    pub fn new(inner: Arc<dyn CoreSink>, broadcaster: Arc<Broadcaster>) -> Self {
+        Self { inner, broadcaster }
+    }
+}
+
+impl CoreSink for BroadcastSink {
+    fn output(&self, op: OutputOp) {
+        self.broadcaster.publish_output(&op);
+        self.inner.output(op);
+    }
+
+    fn event(&self, event: Event) {
+        self.broadcaster.publish_event(&event);
+        self.inner.event(event);
+    }
+}
+
 pub struct Server {
     socket_path: PathBuf,
     listener: UnixListener,
     handler: Arc<dyn Fn(Value) -> Value + Send + Sync>,
     lock: Arc<Mutex<()>>,
     stop: Arc<AtomicBool>,
+    broadcaster: Arc<Broadcaster>,
 }
 
 impl Server {
     pub fn bind(
         socket_path: &Path,
         handler: Arc<dyn Fn(Value) -> Value + Send + Sync>,
+    ) -> io::Result<Self> {
+        Self::bind_with_broadcaster(socket_path, handler, Arc::new(Broadcaster::new()))
+    }
+
+    pub fn bind_with_broadcaster(
+        socket_path: &Path,
+        handler: Arc<dyn Fn(Value) -> Value + Send + Sync>,
+        broadcaster: Arc<Broadcaster>,
     ) -> io::Result<Self> {
         match fs::remove_file(socket_path) {
             Ok(()) => {}
@@ -78,6 +412,7 @@ impl Server {
             handler,
             lock: Arc::new(Mutex::new(())),
             stop: Arc::new(AtomicBool::new(false)),
+            broadcaster,
         })
     }
 
@@ -85,8 +420,13 @@ impl Server {
         &self.socket_path
     }
 
+    pub fn broadcaster(&self) -> Arc<Broadcaster> {
+        Arc::clone(&self.broadcaster)
+    }
+
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.broadcaster.close();
     }
 
     pub fn serve_forever(&self) {
@@ -96,7 +436,8 @@ impl Server {
                     let _ = stream.set_nonblocking(false);
                     let handler = Arc::clone(&self.handler);
                     let lock = Arc::clone(&self.lock);
-                    thread::spawn(move || handle_connection(stream, handler, lock));
+                    let broadcaster = Arc::clone(&self.broadcaster);
+                    thread::spawn(move || handle_connection(stream, handler, lock, broadcaster));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
@@ -120,49 +461,106 @@ fn error_reply(message: String) -> Value {
     Value::Object(map)
 }
 
+fn write_line(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
+    let mut output = serde_json::to_vec(value)
+        .unwrap_or_else(|error| serde_json::to_vec(&error_reply(error.to_string())).unwrap());
+    output.push(b'\n');
+    stream.write_all(&output)?;
+    stream.flush()
+}
+
 fn handle_connection(
     mut stream: UnixStream,
     handler: Arc<dyn Fn(Value) -> Value + Send + Sync>,
     lock: Arc<Mutex<()>>,
+    broadcaster: Arc<Broadcaster>,
 ) {
     let reader_stream = match stream.try_clone() {
         Ok(stream) => stream,
         Err(_) => return,
     };
     let mut reader = BufReader::new(reader_stream);
-    let mut line = Vec::new();
-    match reader.read_until(b'\n', &mut line) {
-        Ok(0) => return,
-        Ok(_) => {}
-        Err(_) => return,
-    }
-    if line.is_empty() {
-        return;
-    }
-    let reply = match serde_json::from_slice::<Value>(&line) {
-        Ok(request) => {
+    loop {
+        let mut line = Vec::new();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
+            continue;
+        }
+        let request = match serde_json::from_slice::<Value>(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                if write_line(&mut stream, &error_reply(error.to_string())).is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        if request.get("cmd").and_then(Value::as_str) == Some("subscribe") {
+            let topics = match parse_topics(request.get("topics")) {
+                Ok((filter, topic_names)) => (filter, topic_names),
+                Err(error) => {
+                    let _ = write_line(&mut stream, &error_reply(error));
+                    continue;
+                }
+            };
+            let (filter, topic_names) = topics;
+            let (id, subscriber) = broadcaster.register(filter);
+            let ack = serde_json::json!({"ok": true, "topics": topic_names});
+            if write_line(&mut stream, &ack).is_err() {
+                subscriber.close();
+                broadcaster.unregister(id);
+                return;
+            }
+            let _ = stream.set_write_timeout(Some(SUBSCRIBER_WRITE_TIMEOUT));
+            let monitor_subscriber = Arc::clone(&subscriber);
+            thread::spawn(move || {
+                let mut buffer = [0u8; 64];
+                loop {
+                    match reader.get_mut().read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                monitor_subscriber.close();
+            });
+            while let Some(message) = subscriber.next_message() {
+                if write_line(&mut stream, &message).is_err() {
+                    break;
+                }
+            }
+            subscriber.close();
+            broadcaster.unregister(id);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        let reply = {
             let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             handler(request)
+        };
+        if let Err(error) = write_line(&mut stream, &reply) {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                return;
+            }
+            return;
         }
-        Err(error) => error_reply(error.to_string()),
-    };
-    let mut output = match serde_json::to_vec(&reply) {
-        Ok(bytes) => bytes,
-        Err(error) => match serde_json::to_vec(&error_reply(error.to_string())) {
-            Ok(bytes) => bytes,
-            Err(_) => return,
-        },
-    };
-    output.push(b'\n');
-    let _ = stream.write_all(&output).and_then(|_| stream.flush());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formatting::Tag;
+    use crate::stream::{Event, OutputOp};
+    use crate::tokens::Token;
     use serde_json::{json, Map, Value};
     use std::fs;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::Shutdown;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
@@ -170,7 +568,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -191,7 +589,7 @@ mod tests {
     struct FakeState {
         state: String,
         current_tag: String,
-        calls: Vec<String>,
+        calls: Vec<(String, String)>,
     }
 
     impl FakeState {
@@ -208,6 +606,11 @@ mod tests {
             map.insert("ok".to_string(), Value::Bool(true));
             map.insert("state".to_string(), Value::String(self.state.clone()));
             map.insert("tag".to_string(), Value::String(self.current_tag.clone()));
+            map.insert("input_level".to_string(), json!(0.0));
+            map.insert(
+                "display".to_string(),
+                json!({"demo.mode": {"type": "badge", "text": "idle"}}),
+            );
             if let Some((key, value)) = extra {
                 map.insert(key.to_string(), value);
             }
@@ -220,18 +623,28 @@ mod tests {
             let mut state = state.lock().unwrap();
             let cmd = request.get("cmd").and_then(Value::as_str);
             match cmd {
-                Some("status") => state.reply(None),
+                Some("status") => {
+                    state.calls.push(("status".to_string(), String::new()));
+                    state.reply(None)
+                }
+                Some("timeline") => {
+                    state.calls.push(("timeline".to_string(), String::new()));
+                    state.reply(Some((
+                        "events",
+                        json!([{"name": "tag", "at_sample": 16000, "at_ms": 1000.0, "data": {"name": "thought"}}]),
+                    )))
+                }
+                Some("display") => {
+                    state.calls.push(("display".to_string(), String::new()));
+                    json!({"ok": true, "items": {"demo.mode": {"type": "badge", "text": "idle"}}})
+                }
                 Some("session-toggle") => {
-                    state.calls.push("toggle".to_string());
+                    state.calls.push(("toggle".to_string(), String::new()));
                     state.state = if state.state == "idle" {
                         "recording".to_string()
                     } else {
                         "idle".to_string()
                     };
-                    state.reply(None)
-                }
-                Some("end-paragraph") => {
-                    state.calls.push("end-paragraph".to_string());
                     state.reply(None)
                 }
                 Some("tag") => {
@@ -240,13 +653,22 @@ mod tests {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    state.calls.push(format!("tag:{name}"));
+                    state.calls.push(("tag".to_string(), name.clone()));
                     state.current_tag = name;
                     state.reply(None)
                 }
-                Some("marker") => {
-                    state.calls.push("marker".to_string());
-                    state.reply(Some(("marker", json!(1))))
+                Some("command") => {
+                    let name = request
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let args = request
+                        .get("args")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    state.calls.push(("command".to_string(), name));
+                    state.reply(Some(("args", args)))
                 }
                 other => {
                     let mut map = Map::new();
@@ -265,23 +687,31 @@ mod tests {
         dir: PathBuf,
         sock: PathBuf,
         server: Arc<Server>,
+        broadcaster: Arc<Broadcaster>,
         join: Option<thread::JoinHandle<()>>,
     }
 
     impl Running {
         fn start(handler: Handler) -> Self {
-            Self::start_in(temp_dir(), handler)
+            Self::start_with(handler, Arc::new(Broadcaster::new()))
         }
 
-        fn start_in(dir: PathBuf, handler: Handler) -> Self {
+        fn start_with(handler: Handler, broadcaster: Arc<Broadcaster>) -> Self {
+            Self::start_in(temp_dir(), handler, broadcaster)
+        }
+
+        fn start_in(dir: PathBuf, handler: Handler, broadcaster: Arc<Broadcaster>) -> Self {
             let sock = dir.join("vb.sock");
-            let server = Arc::new(Server::bind(&sock, handler).unwrap());
+            let server = Arc::new(
+                Server::bind_with_broadcaster(&sock, handler, Arc::clone(&broadcaster)).unwrap(),
+            );
             let serve = Arc::clone(&server);
             let join = thread::spawn(move || serve.serve_forever());
             Self {
                 dir,
                 sock,
                 server,
+                broadcaster,
                 join: Some(join),
             }
         }
@@ -305,31 +735,88 @@ mod tests {
         send_command(sock, command, Duration::from_secs(2), fields).unwrap()
     }
 
+    fn read_line(reader: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(!line.trim().is_empty(), "connection closed without a line");
+        serde_json::from_str(line.trim()).unwrap()
+    }
+
     #[test]
-    fn roundtrip() {
+    fn roundtrip_control_and_queries() {
         let state = Arc::new(Mutex::new(FakeState::new()));
         let running = Running::start(fake_handler(state.clone()));
         assert_eq!(
+            send(running.sock(), "status", Map::new()),
+            json!({
+                "ok": true,
+                "state": "idle",
+                "tag": "prose",
+                "input_level": 0.0,
+                "display": {"demo.mode": {"type": "badge", "text": "idle"}},
+            })
+        );
+        assert_eq!(
+            send(running.sock(), "timeline", Map::new()),
+            json!({
+                "ok": true,
+                "state": "idle",
+                "tag": "prose",
+                "input_level": 0.0,
+                "display": {"demo.mode": {"type": "badge", "text": "idle"}},
+                "events": [{"name": "tag", "at_sample": 16000, "at_ms": 1000.0, "data": {"name": "thought"}}],
+            })
+        );
+        assert_eq!(
+            send(running.sock(), "display", Map::new()),
+            json!({"ok": true, "items": {"demo.mode": {"type": "badge", "text": "idle"}}})
+        );
+        assert_eq!(
             send(running.sock(), "session-toggle", Map::new()),
-            json!({"ok": true, "state": "recording", "tag": "prose"})
+            json!({
+                "ok": true,
+                "state": "recording",
+                "tag": "prose",
+                "input_level": 0.0,
+                "display": {"demo.mode": {"type": "badge", "text": "idle"}},
+            })
         );
         let mut fields = Map::new();
         fields.insert("tag".to_string(), json!("thought"));
         assert_eq!(
             send(running.sock(), "tag", fields),
-            json!({"ok": true, "state": "recording", "tag": "thought"})
+            json!({
+                "ok": true,
+                "state": "recording",
+                "tag": "thought",
+                "input_level": 0.0,
+                "display": {"demo.mode": {"type": "badge", "text": "idle"}},
+            })
         );
+        let mut fields = Map::new();
+        fields.insert("name".to_string(), json!("end-paragraph"));
+        fields.insert("args".to_string(), json!({"force": true}));
         assert_eq!(
-            send(running.sock(), "marker", Map::new()),
-            json!({"ok": true, "state": "recording", "tag": "thought", "marker": 1})
-        );
-        assert_eq!(
-            send(running.sock(), "end-paragraph", Map::new()),
-            json!({"ok": true, "state": "recording", "tag": "thought"})
+            send(running.sock(), "command", fields),
+            json!({
+                "ok": true,
+                "state": "recording",
+                "tag": "thought",
+                "input_level": 0.0,
+                "display": {"demo.mode": {"type": "badge", "text": "idle"}},
+                "args": {"force": true},
+            })
         );
         assert_eq!(
             state.lock().unwrap().calls,
-            vec!["toggle", "tag:thought", "marker", "end-paragraph"]
+            vec![
+                ("status".to_string(), String::new()),
+                ("timeline".to_string(), String::new()),
+                ("display".to_string(), String::new()),
+                ("toggle".to_string(), String::new()),
+                ("tag".to_string(), "thought".to_string()),
+                ("command".to_string(), "end-paragraph".to_string()),
+            ]
         );
     }
 
@@ -353,7 +840,7 @@ mod tests {
         let handler: Handler = Arc::new(move |request: Value| {
             let cmd = request.get("cmd").and_then(Value::as_str);
             match cmd {
-                Some("end-paragraph") => {
+                Some("command") => {
                     let _ = entered_tx.send(());
                     let _ = release_rx.lock().unwrap().recv();
                     done_handler.store(true, Ordering::SeqCst);
@@ -368,7 +855,9 @@ mod tests {
 
         let first_sock = sock.clone();
         let first = thread::spawn(move || {
-            send_command(&first_sock, "end-paragraph", Duration::from_secs(2), Map::new())
+            let mut fields = Map::new();
+            fields.insert("name".to_string(), json!("blocking"));
+            send_command(&first_sock, "command", Duration::from_secs(2), fields)
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let second_sock = sock.clone();
@@ -395,8 +884,8 @@ mod tests {
         drop(client);
         thread::sleep(Duration::from_millis(50));
         assert_eq!(
-            send(running.sock(), "status", Map::new()),
-            json!({"ok": true, "state": "idle", "tag": "prose"})
+            send(running.sock(), "status", Map::new())["state"],
+            json!("idle")
         );
     }
 
@@ -412,7 +901,165 @@ mod tests {
         let text = String::from_utf8(response).unwrap();
         assert_eq!(text.lines().count(), 1, "response: {text:?}");
         let value: Value = serde_json::from_str(text.trim()).unwrap();
-        assert_eq!(value, json!({"ok": true, "state": "idle", "tag": "prose"}));
+        assert_eq!(value["state"], json!("idle"));
+    }
+
+    #[test]
+    fn multiple_requests_on_one_connection() {
+        let state = Arc::new(Mutex::new(FakeState::new()));
+        let running = Running::start(fake_handler(state));
+        let mut client = UnixStream::connect(running.sock()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"{\"cmd\":\"status\"}\n{\"cmd\":\"display\"}\n")
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        assert_eq!(read_line(&mut reader)["state"], json!("idle"));
+        assert_eq!(
+            read_line(&mut reader)["items"]["demo.mode"]["type"],
+            json!("badge")
+        );
+    }
+
+    #[test]
+    fn subscribe_streams_selected_topics() {
+        let state = Arc::new(Mutex::new(FakeState::new()));
+        let running = Running::start(fake_handler(state));
+        let broadcaster = Arc::clone(&running.broadcaster);
+        let mut client = UnixStream::connect(running.sock()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"{\"cmd\":\"subscribe\",\"topics\":[\"events\",\"tokens\"]}\n")
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        assert_eq!(
+            read_line(&mut reader),
+            json!({"ok": true, "topics": ["events", "tokens"]})
+        );
+
+        broadcaster.publish_output(&OutputOp::Append {
+            segment: Some(0),
+            text: "not-selected".to_string(),
+        });
+        let mut data = Map::new();
+        data.insert("name".to_string(), json!("thought"));
+        let event = Event::lifecycle(
+            "tag",
+            16000,
+            "recording",
+            Some(Tag::new("thought")),
+            data,
+            json!({}),
+        );
+        broadcaster.publish_event(&event);
+        broadcaster.publish_token(&Token {
+            text: "hi".to_string(),
+            segment: 1,
+            tag: Some(Tag::new("thought")),
+            t0_sample: Some(8000),
+            t1_sample: Some(16000),
+        });
+        assert_eq!(
+            read_line(&mut reader),
+            json!({
+                "type": "event",
+                "name": "tag",
+                "at_sample": 16000,
+                "at_ms": 1000.0,
+                "state": "recording",
+                "tag": "thought",
+                "data": {"name": "thought"},
+            })
+        );
+        assert_eq!(
+            read_line(&mut reader),
+            json!({
+                "type": "token",
+                "text": "hi",
+                "segment": 1,
+                "tag": "thought",
+                "t0_sample": 8000,
+                "t1_sample": 16000,
+                "t0_ms": 500.0,
+                "t1_ms": 1000.0,
+            })
+        );
+    }
+
+    #[test]
+    fn subscribe_defaults_to_all_topics_and_streams_output() {
+        let state = Arc::new(Mutex::new(FakeState::new()));
+        let running = Running::start(fake_handler(state));
+        let broadcaster = Arc::clone(&running.broadcaster);
+        let mut client = UnixStream::connect(running.sock()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(b"{\"cmd\":\"subscribe\"}\n").unwrap();
+        let mut reader = BufReader::new(client);
+        assert_eq!(
+            read_line(&mut reader),
+            json!({"ok": true, "topics": ["events", "tokens", "output"]})
+        );
+        broadcaster.publish_output(&OutputOp::Append {
+            segment: Some(2),
+            text: "hello".to_string(),
+        });
+        assert_eq!(
+            read_line(&mut reader),
+            json!({"type": "output", "op": "append", "segment": 2, "text": "hello"})
+        );
+    }
+
+    #[test]
+    fn subscribe_rejects_unknown_topic() {
+        let state = Arc::new(Mutex::new(FakeState::new()));
+        let running = Running::start(fake_handler(state));
+        let mut client = UnixStream::connect(running.sock()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"{\"cmd\":\"subscribe\",\"topics\":[\"bogus\"]}\n")
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let reply = read_line(&mut reader);
+        assert_eq!(reply["ok"], json!(false));
+        assert!(reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown subscribe topic: bogus"));
+    }
+
+    #[test]
+    fn stalled_subscriber_is_dropped_without_blocking_publish() {
+        let hub = Broadcaster::with_capacity(2);
+        let (id, subscriber) = hub.register(SubscriptionFilter {
+            events: true,
+            tokens: false,
+            output: false,
+        });
+        let event = Event::lifecycle(
+            "tag",
+            0,
+            "recording",
+            None,
+            Map::new(),
+            json!({}),
+        );
+        let started = Instant::now();
+        for _ in 0..3 {
+            hub.publish_event(&event);
+        }
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(subscriber.is_closed());
+        assert!(subscriber.next_message().is_none());
+        assert_eq!(hub.subscriber_count(), 0);
+        let _ = id;
     }
 
     #[test]
@@ -421,10 +1068,10 @@ mod tests {
         let sock = dir.join("vb.sock");
         fs::write(&sock, "stale").unwrap();
         let state = Arc::new(Mutex::new(FakeState::new()));
-        let running = Running::start_in(dir, fake_handler(state));
+        let running = Running::start_in(dir, fake_handler(state), Arc::new(Broadcaster::new()));
         assert_eq!(
-            send(running.sock(), "status", Map::new()),
-            json!({"ok": true, "state": "idle", "tag": "prose"})
+            send(running.sock(), "status", Map::new())["state"],
+            json!("idle")
         );
     }
 
