@@ -15,7 +15,7 @@ use voice_bridge_toolkit::formatting::{Formatter, FormatterChain};
 use voice_bridge_toolkit::pipeline::TextPipeline;
 use voice_bridge_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use voice_bridge_toolkit::plugin::format::LuaFormatter;
-use voice_bridge_toolkit::plugin::host::{LogFn, StatusFn, TimelineFn};
+use voice_bridge_toolkit::plugin::host::{LogFn, SessionFn, StatusFn, TimelineFn};
 use voice_bridge_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use voice_bridge_toolkit::plugin::transform::LuaTransformer;
 use voice_bridge_toolkit::server::{send_command, BroadcastSink, Broadcaster, Server};
@@ -431,6 +431,12 @@ impl DaemonQueries {
             .map(|daemon| daemon.plugin_timeline())
             .unwrap_or(Value::Null)
     }
+
+    fn session(&self) -> u64 {
+        self.upgrade()
+            .map(|daemon| daemon.plugin_session_generation())
+            .unwrap_or(0)
+    }
 }
 
 fn build_plugins(
@@ -469,6 +475,9 @@ fn build_plugins(
         let timeline_queries = Arc::clone(queries);
         let timeline_provider: TimelineFn = Arc::new(move || timeline_queries.timeline());
         plugin.host.set_timeline_provider(timeline_provider);
+        let session_queries = Arc::clone(queries);
+        let session_provider: SessionFn = Arc::new(move || session_queries.session());
+        plugin.host.set_session_provider(session_provider);
         if plugin.roles.transformer {
             match LuaTransformer::from_plugin(&plugin) {
                 Ok(transformer) => transformers.push(Box::new(transformer)),

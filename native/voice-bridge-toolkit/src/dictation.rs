@@ -91,6 +91,7 @@ struct StatusSnapshot {
     state: String,
     tag: Option<Tag>,
     input_level: f32,
+    session_generation: u64,
 }
 
 #[derive(Clone)]
@@ -116,8 +117,8 @@ enum Control {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlAction {
-    Start,
-    Stop,
+    Start(u64),
+    Stop(u64),
 }
 
 struct ControlQueue {
@@ -252,6 +253,7 @@ impl Daemon {
             state: IDLE.to_string(),
             tag: None,
             input_level: 0.0,
+            session_generation: 0,
         }));
         let engine_config = EngineConfig {
             stream: stream_spec(&config),
@@ -331,11 +333,11 @@ impl Daemon {
                         break;
                     };
                     match action {
-                        ControlAction::Start => {
-                            daemon.start_session_if_idle();
+                        ControlAction::Start(generation) => {
+                            daemon.start_session_if_idle(generation);
                         }
-                        ControlAction::Stop => {
-                            daemon.stop_session_if_recording();
+                        ControlAction::Stop(generation) => {
+                            daemon.stop_session_if_recording(generation);
                         }
                     }
                 }
@@ -432,12 +434,12 @@ impl Daemon {
 
     fn dispatch_control_action(&self, action: ControlAction) {
         match action {
-            ControlAction::Stop => {
+            ControlAction::Stop(generation) => {
                 // Stopping does not wait on plugin workers, so it runs
                 // synchronously on the returning worker.
-                self.stop_session_if_recording();
+                self.stop_session_if_recording(generation);
             }
-            ControlAction::Start => {
+            ControlAction::Start(generation) => {
                 let Some(queue) = self.control.get() else {
                     let inner = self.lock();
                     (inner.log)(
@@ -445,7 +447,7 @@ impl Daemon {
                     );
                     return;
                 };
-                if let Err(error) = queue.enqueue(ControlAction::Start) {
+                if let Err(error) = queue.enqueue(ControlAction::Start(generation)) {
                     let inner = self.lock();
                     (inner.log)(&format!(
                         "plugin session-toggle start ignored: {error}"
@@ -541,6 +543,13 @@ impl Daemon {
         self.lock().hub = Some(hub);
     }
 
+    /// Session generation readable from plugin callbacks without the daemon
+    /// lock (formatter/transformer VMs use it to tag outgoing messages).
+    pub fn plugin_session_generation(&self) -> u64 {
+        let snapshot = self.status.read().unwrap_or_else(|e| e.into_inner());
+        snapshot.session_generation
+    }
+
     /// Lock-free status snapshot for plugin callbacks, which may run while
     /// the daemon lock is already held.
     pub fn plugin_status(&self) -> Value {
@@ -593,13 +602,14 @@ impl Daemon {
         }
     }
 
-    fn start_session_if_idle(&self) -> Value {
+    fn start_session_if_idle(&self, expected_generation: u64) -> Value {
         let should_start = {
             let mut inner = self.lock();
             if inner.closed {
                 return inner.reply(false, Some("daemon is closed"), Map::new());
             }
-            if inner.state != IDLE {
+            if inner.state != IDLE || inner.session_generation != expected_generation {
+                (inner.log)("plugin session-toggle start ignored: session changed");
                 return inner.reply(true, None, Map::new());
             }
             inner.prepare_start();
@@ -613,13 +623,16 @@ impl Daemon {
         }
     }
 
-    fn stop_session_if_recording(&self) -> Value {
+    fn stop_session_if_recording(&self, expected_generation: u64) -> Value {
         let should_stop = {
             let mut inner = self.lock();
             if inner.closed {
                 return inner.reply(false, Some("daemon is closed"), Map::new());
             }
-            if inner.state != RECORDING || inner.stopping {
+            if inner.state != RECORDING
+                || inner.stopping
+                || inner.session_generation != expected_generation
+            {
                 return inner.reply(true, None, Map::new());
             }
             inner.begin_stopping();
@@ -780,6 +793,7 @@ impl Inner {
         snapshot.state = self.state.clone();
         snapshot.tag = self.tag.clone();
         snapshot.input_level = self.input_level;
+        snapshot.session_generation = self.session_generation;
     }
 
     fn reply(&self, ok: bool, error: Option<&str>, extra: Map<String, Value>) -> Value {
@@ -1494,18 +1508,19 @@ impl Inner {
     }
 
     fn take_control_actions(&mut self) -> Vec<ControlAction> {
+        let generation = self.session_generation;
         let action = if self.state == IDLE {
-            Some(ControlAction::Start)
+            Some(ControlAction::Start(generation))
         } else if self.state == RECORDING && !self.stopping {
-            Some(ControlAction::Stop)
+            Some(ControlAction::Stop(generation))
         } else {
             None
         };
-        let count = self.pending_controls.len();
+        let had_controls = !self.pending_controls.is_empty();
         self.pending_controls.clear();
-        match action {
-            Some(action) => vec![action; count],
-            None => Vec::new(),
+        match (had_controls, action) {
+            (true, Some(action)) => vec![action],
+            _ => Vec::new(),
         }
     }
 
@@ -4014,25 +4029,80 @@ mod tests {
     #[test]
     fn queued_background_start_racing_user_start_is_a_noop() {
         let flow = make_plugin_flow(&[("noop", "return {}")], |_| {});
+        let idle_generation = flow.daemon.lock().session_generation;
         assert_eq!(flow.daemon.session_toggle()["ok"], json!(true));
         assert_eq!(flow.daemon.status()["state"], json!("recording"));
         // Captured Start action from an idle trigger executes after the user
-        // already started a session; it must not toggle the session back off.
-        flow.daemon.dispatch_control_action(ControlAction::Start);
+        // already started a session; it must be a no-op, not a toggle.
+        flow.daemon
+            .dispatch_control_action(ControlAction::Start(idle_generation));
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if flow.daemon.status()["state"] == json!("recording") {
+            let ignored = flow
+                .logs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.contains("session-toggle start ignored"))
+                .count();
+            if ignored >= 1 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(
+            flow.logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("session-toggle start ignored")),
+            "control queue did not process the queued start"
+        );
         assert_eq!(flow.daemon.status()["state"], json!("recording"));
-        flow.daemon.dispatch_control_action(ControlAction::Stop);
+
+        let recording_generation = flow.daemon.lock().session_generation;
+        flow.daemon
+            .dispatch_control_action(ControlAction::Stop(recording_generation));
         assert_eq!(flow.daemon.status()["state"], json!("recording"));
         flow.stt.final_text("bye");
         assert_eq!(flow.daemon.status()["state"], json!("idle"));
         // A duplicate captured Stop after idle is also a no-op.
-        flow.daemon.dispatch_control_action(ControlAction::Stop);
+        flow.daemon
+            .dispatch_control_action(ControlAction::Stop(recording_generation));
+        assert_eq!(flow.daemon.status()["state"], json!("idle"));
+
+        // A full user start/stop cycle also invalidates a Start queued while
+        // idle earlier: it must not start a new session afterwards.
+        let idle_generation = flow.daemon.lock().session_generation;
+        assert_eq!(flow.daemon.session_toggle()["ok"], json!(true));
+        assert_eq!(flow.daemon.session_toggle()["ok"], json!(true));
+        flow.stt.final_text("bye");
+        assert_eq!(flow.daemon.status()["state"], json!("idle"));
+        flow.daemon
+            .dispatch_control_action(ControlAction::Start(idle_generation));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let ignored = flow
+                .logs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.contains("session-toggle start ignored"))
+                .count();
+            if ignored >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            flow.logs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.contains("session-toggle start ignored"))
+                .count(),
+            2
+        );
         assert_eq!(flow.daemon.status()["state"], json!("idle"));
     }
 

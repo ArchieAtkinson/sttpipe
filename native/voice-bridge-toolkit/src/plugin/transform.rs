@@ -1,5 +1,5 @@
 use crate::display::DisplayStore;
-use crate::plugin::host::{json_to_lua, InstructionBudget, LogFn, MessageInbox};
+use crate::plugin::host::{json_to_lua, HostShared, InstructionBudget, LogFn, MessageInbox};
 use crate::plugin::loader::LoadedPlugin;
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -268,6 +268,7 @@ fn parse_result_value(lua: &Lua, value: Value) -> Result<TransformResult, String
 
 pub struct LuaTransformer {
     name: String,
+    shared: Arc<HostShared>,
     lua: Lua,
     feed_fn: Option<Function>,
     flush_fn: Option<Function>,
@@ -282,6 +283,7 @@ pub struct LuaTransformer {
 impl LuaTransformer {
     pub(crate) fn new(
         name: &str,
+        shared: Arc<HostShared>,
         lua: &Lua,
         table: &Table,
         budget: InstructionBudget,
@@ -300,6 +302,7 @@ impl LuaTransformer {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             name: name.to_string(),
+            shared,
             lua: lua.clone(),
             feed_fn,
             flush_fn,
@@ -315,6 +318,7 @@ impl LuaTransformer {
     pub fn from_plugin(plugin: &LoadedPlugin) -> Result<Self, String> {
         Self::new(
             &plugin.name,
+            plugin.host.shared(),
             plugin.host.lua(),
             &plugin.table,
             plugin.host.budget(),
@@ -334,6 +338,7 @@ impl LuaTransformer {
         };
         for (from, value) in messages {
             let lua_value = json_to_lua(&self.lua, &value).map_err(|e| e.to_string())?;
+            self.shared.refresh_callback_session();
             self.budget.reset();
             callback
                 .call::<Value>((from, lua_value))
@@ -369,6 +374,7 @@ impl LuaTransformer {
         let mut recovered = if self.disabled {
             TransformResult::default()
         } else if let Some(function) = self.flush_fn.clone() {
+            self.shared.refresh_callback_session();
             self.budget.reset();
             match function.call::<Value>(()) {
                 Ok(value) => parse_result_value(&self.lua, value).unwrap_or_default(),
@@ -403,6 +409,7 @@ impl Transformer for LuaTransformer {
             Ok(value) => value,
             Err(err) => return Ok(self.fail_feed(token, &err.to_string())),
         };
+        self.shared.refresh_callback_session();
         self.budget.reset();
         let value = match function.call::<Value>(lua_token) {
             Ok(value) => value,
@@ -425,6 +432,7 @@ impl Transformer for LuaTransformer {
         let Some(function) = self.flush_fn.clone() else {
             return Ok(TransformResult::default());
         };
+        self.shared.refresh_callback_session();
         self.budget.reset();
         let value = match function.call::<Value>(()) {
             Ok(value) => value,

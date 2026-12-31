@@ -25,6 +25,7 @@ pub type JobHandlerFn = Arc<dyn Fn(Job, JobResult) + Send + Sync>;
 pub type FatalHandlerFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type StatusFn = Arc<dyn Fn() -> JsonValue + Send + Sync>;
 pub type TimelineFn = Arc<dyn Fn() -> JsonValue + Send + Sync>;
+pub type SessionFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type DeliverFn = Arc<dyn Fn(String, u64, JsonValue) -> bool + Send + Sync>;
 
 pub(crate) struct MessageInbox {
@@ -212,6 +213,7 @@ pub struct HostShared {
     bus: Mutex<Option<Arc<MessageBus>>>,
     status_provider: Mutex<Option<StatusFn>>,
     timeline_provider: Mutex<Option<TimelineFn>>,
+    session_provider: Mutex<Option<SessionFn>>,
     callback_session: AtomicU64,
 }
 
@@ -233,7 +235,26 @@ impl HostShared {
             bus: Mutex::new(None),
             status_provider: Mutex::new(None),
             timeline_provider: Mutex::new(None),
+            session_provider: Mutex::new(None),
             callback_session: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_session_provider(&self, provider: SessionFn) {
+        *self
+            .session_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    pub(crate) fn refresh_callback_session(&self) {
+        let provider = self
+            .session_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(provider) = provider {
+            self.callback_session.store(provider(), Ordering::SeqCst);
         }
     }
 
@@ -569,6 +590,10 @@ impl LuaHost {
 
     pub fn set_timeline_provider(&self, provider: TimelineFn) {
         self.shared.set_timeline_provider(provider);
+    }
+
+    pub fn set_session_provider(&self, provider: SessionFn) {
+        self.shared.set_session_provider(provider);
     }
 
     pub(crate) fn message_inbox(&self) -> Option<Arc<MessageInbox>> {

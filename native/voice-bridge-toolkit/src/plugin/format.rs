@@ -1,5 +1,5 @@
 use crate::display::DisplayStore;
-use crate::plugin::host::{json_to_lua, InstructionBudget, LogFn, MessageInbox};
+use crate::plugin::host::{json_to_lua, HostShared, InstructionBudget, LogFn, MessageInbox};
 use crate::plugin::loader::LoadedPlugin;
 use mlua::{Function, Lua, Value};
 use std::sync::{Arc, Mutex};
@@ -7,6 +7,7 @@ use crate::formatting::Formatter;
 
 struct FormatterInner {
     _lua: Lua,
+    shared: Arc<HostShared>,
     format_fn: Function,
     on_message: Option<Function>,
     inbox: Option<Arc<MessageInbox>>,
@@ -35,6 +36,7 @@ impl LuaFormatter {
         Ok(Self {
             inner: Mutex::new(FormatterInner {
                 _lua: plugin.host.lua().clone(),
+                shared: plugin.host.shared(),
                 format_fn,
                 on_message,
                 inbox: plugin.host.message_inbox(),
@@ -73,6 +75,7 @@ impl Formatter for LuaFormatter {
                                 return None;
                             }
                         };
+                        inner.shared.refresh_callback_session();
                         inner.budget.reset();
                         if let Err(err) = callback.call::<Value>((from, lua_value)) {
                             Self::disable(&mut inner, &err.to_string());
@@ -85,6 +88,7 @@ impl Formatter for LuaFormatter {
         if inner.disabled {
             return None;
         }
+        inner.shared.refresh_callback_session();
         inner.budget.reset();
         let value = match inner.format_fn.call::<Value>((tag, raw, final_)) {
             Ok(value) => value,

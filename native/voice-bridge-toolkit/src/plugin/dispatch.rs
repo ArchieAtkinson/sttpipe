@@ -1980,6 +1980,102 @@ mod tests {
         dispatcher.close();
     }
 
+
+    #[test]
+    fn producer_send_uses_active_session_and_stale_producer_is_dropped() {
+        use crate::plugin::loader::load_plugins;
+        use crate::plugin::transform::LuaTransformer;
+        use crate::stream::Transformer;
+        use crate::tokens::Token;
+
+        let dir = temp_dir("producer-session");
+        let (log, logs) = capture_logs();
+        std::fs::write(
+            dir.join("producer.lua"),
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              feed = function(token)
+                vb.send("consumer", { n = token.text })
+                return { tokens = { token } }
+              end,
+              flush = function() return {} end,
+              on_message = function(from, message)
+                vb.log("message:" .. tostring(message.n))
+                return { { op = "append", text = "produced:" .. tostring(message.n) } }
+              end,
+            }
+            "#,
+        )
+        .unwrap();
+        let config = json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": ["producer"],
+        });
+        let loaded = load_plugins(&config, log.clone()).unwrap();
+        assert_eq!(loaded.len(), 2);
+        let mut transformer_plugin = None;
+        let mut consumer_plugin = None;
+        for plugin in loaded {
+            if plugin.roles.transformer {
+                transformer_plugin = Some(plugin);
+            } else if plugin.roles.consumer {
+                consumer_plugin = Some(plugin);
+            }
+        }
+        let transformer_plugin = transformer_plugin.expect("transformer role");
+        let consumer_plugin = consumer_plugin.expect("consumer role");
+        let session = Arc::new(std::sync::atomic::AtomicU64::new(2));
+        let provider_session = Arc::clone(&session);
+        transformer_plugin.host.set_session_provider(Arc::new(move || {
+            provider_session.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        let sink = Arc::new(SessionSink::new(2));
+        let consumer = LuaConsumer::from_plugin(consumer_plugin);
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+        let mut transformer = LuaTransformer::from_plugin(&transformer_plugin).unwrap();
+
+        let live = Token {
+            text: "live".to_string(),
+            segment: 0,
+            tag: Some(Tag::prose()),
+            t0_sample: Some(0),
+            t1_sample: Some(16),
+        };
+        transformer.feed(live).unwrap();
+        assert!(wait_log(&logs, "message:live", Duration::from_secs(2)));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        {
+            let applied = sink.applied.lock().unwrap();
+            assert_eq!(applied.len(), 1, "applied: {applied:?}");
+            assert_eq!(applied[0].0, 2);
+            assert!(matches!(&applied[0].1, Action::Append { text } if text == "produced:live"));
+            assert!(sink.dropped.lock().unwrap().is_empty());
+        }
+
+        // A producer callback still tagged with an older session generation
+        // cannot deliver actions into the current session.
+        session.store(1, std::sync::atomic::Ordering::SeqCst);
+        let stale = Token {
+            text: "stale".to_string(),
+            segment: 0,
+            tag: Some(Tag::prose()),
+            t0_sample: Some(16),
+            t1_sample: Some(32),
+        };
+        transformer.feed(stale).unwrap();
+        assert!(wait_log(&logs, "message:stale", Duration::from_secs(2)));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert_eq!(sink.applied.lock().unwrap().len(), 1);
+        let dropped = sink.dropped.lock().unwrap();
+        assert_eq!(dropped.len(), 1, "dropped: {dropped:?}");
+        assert_eq!(dropped[0].0, 1);
+        assert!(matches!(&dropped[0].1, Action::Append { text } if text == "produced:stale"));
+        drop(dropped);
+        dispatcher.close();
+    }
+
     #[test]
     fn stale_level_action_is_dropped_via_apply_for_session() {
         let dir = temp_dir("stale-level-session");
