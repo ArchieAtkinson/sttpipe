@@ -396,14 +396,14 @@ fn draw_dot(
     center_x: f32,
     center_y: f32,
     diameter: f32,
-    color: (u8, u8, u8),
+    color: (u8, u8, u8, u8),
     scale: f32,
 ) {
     let Some(circle) = PathBuilder::from_circle(center_x, center_y, diameter / 2.0) else {
         return;
     };
     let mut paint = Paint::default();
-    paint.set_color(Color::from_rgba8(color.0, color.1, color.2, 255));
+    paint.set_color(Color::from_rgba8(color.0, color.1, color.2, color.3));
     pixmap.fill_path(
         &circle,
         &paint,
@@ -499,12 +499,13 @@ fn draw_inline_row(
         let width = inline_item_width(font, item);
         match item {
             InlineItem::State { text, style } => {
+                let dot = palette(style).dot;
                 draw_dot(
                     pixmap,
                     x + DOT_DIAMETER / 2.0,
                     center_y,
                     DOT_DIAMETER,
-                    palette(style).dot,
+                    (dot.0, dot.1, dot.2, 255),
                     scale,
                 );
                 draw_text(
@@ -588,7 +589,11 @@ fn draw_inline_row(
                     draw_meter(pixmap, font, x, top, key, *value as f32, scale);
                 }
                 DisplayPrimitive::Light(on) => {
-                    let color = if *on { (74, 222, 128) } else { (75, 85, 99) };
+                    let color = if *on {
+                        (74, 222, 128, 255)
+                    } else {
+                        (75, 85, 99, 100)
+                    };
                     draw_dot(
                         pixmap,
                         x + DOT_DIAMETER / 2.0,

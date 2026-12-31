@@ -178,36 +178,56 @@ fn silence_start_tick_and_end_follow_level_samples() {
     assert!(harness.sink.fatals().is_empty());
 }
 
+fn speaking_on(harness: &Harness) -> Option<bool> {
+    match harness.display.payload().get("silence.speaking") {
+        Some(JsonValue::Object(item)) => item.get("on").and_then(JsonValue::as_bool),
+        _ => None,
+    }
+}
+
 #[test]
 fn speaking_light_tracks_voice_activity() {
     let harness = Harness::new(None);
     harness.send(session_start());
-    assert_eq!(
-        JsonValue::Object(harness.display.payload()),
-        json!({"silence.speaking": {"type": "light", "on": false}})
-    );
-    harness.level(0.5, 1280);
-    assert_eq!(
-        JsonValue::Object(harness.display.payload()),
-        json!({"silence.speaking": {"type": "light", "on": true}})
-    );
-    harness.level(0.0, 2560);
-    assert_eq!(
-        JsonValue::Object(harness.display.payload()),
-        json!({"silence.speaking": {"type": "light", "on": false}})
-    );
-    harness.level(0.5, 3840);
-    assert_eq!(
-        JsonValue::Object(harness.display.payload()),
-        json!({"silence.speaking": {"type": "light", "on": true}})
-    );
-    harness.send(event(
-        "session_stop",
-        3840,
-        "idle",
-        JsonMap::new(),
-    ));
+    assert_eq!(speaking_on(&harness), Some(false));
+    // Quiet baseline calibrates the noise floor.
+    harness.level(0.02, 1280);
+    assert_eq!(speaking_on(&harness), Some(false));
+    harness.level(0.5, 2560);
+    assert_eq!(speaking_on(&harness), Some(true));
+
+    // The release envelope needs several quiet frames before turning off.
+    let mut at = 2560;
+    let mut turned_off = false;
+    for _ in 0..30 {
+        at += 1280;
+        harness.level(0.02, at);
+        if speaking_on(&harness) == Some(false) {
+            turned_off = true;
+            break;
+        }
+    }
+    assert!(turned_off, "speaking light should turn off after a pause");
+
+    at += 1280;
+    harness.level(0.5, at);
+    assert_eq!(speaking_on(&harness), Some(true));
+
+    harness.send(event("session_stop", at, "idle", JsonMap::new()));
     assert!(harness.display.is_empty());
+    assert!(harness.sink.fatals().is_empty());
+}
+
+#[test]
+fn speaking_light_ignores_steady_ambient_noise() {
+    let harness = Harness::new(None);
+    harness.send(session_start());
+    let mut at = 0;
+    for _ in 0..30 {
+        at += 1280;
+        harness.level(0.2, at);
+        assert_eq!(speaking_on(&harness), Some(false), "at sample {at}");
+    }
     assert!(harness.sink.fatals().is_empty());
 }
 

@@ -578,6 +578,9 @@ fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) 
         Map::new(),
         queries.timeline(),
     ));
+    if !dispatcher.drain(Duration::from_secs(1)) {
+        log("startup plugin actions did not finish within 1s");
+    }
 
     let handler_daemon = Arc::clone(&daemon);
     let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> =

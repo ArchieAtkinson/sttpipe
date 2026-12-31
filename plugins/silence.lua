@@ -75,6 +75,8 @@ local last_sample = 0
 local silent_start = nil
 local next_tick_sample = 0
 local speaking = nil
+local light_level = 0
+local light_floor = nil
 
 local function set_speaking(on)
   if speaking ~= on then
@@ -95,7 +97,43 @@ local function reset()
   last_sample = 0
   silent_start = nil
   next_tick_sample = 0
+  light_level = 0
+  light_floor = nil
   clear_speaking()
+end
+
+local function update_speaking(level, dt_ms)
+  local attack = 1 - math.exp(-dt_ms / 30)
+  local release = 1 - math.exp(-dt_ms / 250)
+  if level > light_level then
+    light_level = light_level + (level - light_level) * attack
+  else
+    light_level = light_level + (level - light_level) * release
+  end
+  if light_floor == nil then
+    light_floor = level
+  end
+  local on_threshold = light_floor + math.max(0.06, light_floor)
+  local off_threshold = light_floor + math.max(0.03, light_floor * 0.6)
+  local next_speaking
+  if speaking then
+    next_speaking = light_level > off_threshold
+  else
+    next_speaking = light_level > on_threshold
+  end
+  if not next_speaking then
+    if light_level < light_floor then
+      local fast = 1 - math.exp(-dt_ms / 50)
+      light_floor = light_floor + (light_level - light_floor) * fast
+    else
+      local slow = 1 - math.exp(-dt_ms / 2000)
+      light_floor = light_floor + (light_level - light_floor) * slow
+    end
+    if light_floor < 0 then
+      light_floor = 0
+    end
+  end
+  set_speaking(next_speaking)
 end
 
 local function silent_ms(at, start)
@@ -158,9 +196,9 @@ local function on_level(level, at_sample)
   local frame_start = last_sample
   local frame_end = math.max(at_sample, frame_start)
   last_sample = frame_end
+  update_speaking(level, (frame_end - frame_start) / 16)
   local actions = {}
   if level < settings.threshold then
-    set_speaking(false)
     if silent_start == nil then
       silent_start = frame_start
       next_tick_sample = frame_start + settings.tick_samples
@@ -181,13 +219,10 @@ local function on_level(level, at_sample)
       }
       next_tick_sample = next_tick_sample + settings.tick_samples
     end
-  else
-    set_speaking(true)
-    if silent_start ~= nil then
-      local ending = end_silence(frame_start, "speech")
-      if ending ~= nil then
-        actions[#actions + 1] = ending
-      end
+  elseif silent_start ~= nil then
+    local ending = end_silence(frame_start, "speech")
+    if ending ~= nil then
+      actions[#actions + 1] = ending
     end
   end
   if #actions == 0 then

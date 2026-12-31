@@ -314,6 +314,78 @@ fn hook_commands_are_gone() {
 }
 
 #[test]
+fn serve_sets_default_tag_before_accepting_requests() {
+    let dir = temp_dir("serve-startup-tag");
+    let socket = dir.join("vb.sock");
+    let config = dir.join("config.toml");
+    let home = dir.join("home");
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    for path in [&home, &state, &cache] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(
+        &config,
+        format!("socket_path = {}\n", toml_string(&socket)),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_voice-bridge"))
+        .arg("--config")
+        .arg(&config)
+        .arg("serve")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("serve exited early with {status}");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("socket was not created");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_voice-bridge"))
+        .arg("--config")
+        .arg(&config)
+        .arg("status")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .output()
+        .unwrap();
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let serve_output = child.wait_with_output().unwrap();
+    assert!(
+        serve_output.status.success(),
+        "serve exit: {:?}, stderr: {}",
+        serve_output.status,
+        String::from_utf8_lossy(&serve_output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "idle prose");
+}
+
+#[test]
 fn serve_overlay_starts_child_and_unlinks_socket_on_shutdown() {
     let dir = temp_dir("serve-overlay");
     let socket = dir.join("vb.sock");
