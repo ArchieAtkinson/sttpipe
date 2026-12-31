@@ -2838,6 +2838,15 @@ mod tests {
     }
 
     #[test]
+    fn prepare_after_close_does_not_respawn_worker() {
+        let h = make();
+        h.daemon.close();
+        h.daemon.prepare();
+        assert_eq!(h.factory_stts.lock().unwrap().len(), 0);
+        assert!(h.log_contains("stt worker failed to start: engine is closed"));
+    }
+
+    #[test]
     fn plugin_status_and_timeline_are_available_without_daemon_lock() {
         let h = make();
         assert_eq!(h.daemon.plugin_status()["state"], json!("idle"));

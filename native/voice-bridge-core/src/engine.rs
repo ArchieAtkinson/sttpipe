@@ -1,10 +1,21 @@
+//! Narrow core engine: capture, STT worker lifecycle and sample clock.
+//!
+//! The sample clock is session-relative and resets on each `start_session()`;
+//! it is monotonic across captured frames within a session. Stale STT updates
+//! and finals are isolated by a monotonically increasing stream id that is
+//! never reused across sessions.
+
 use crate::capture::{frame_level, AudioFrame, Capture, BYTES_PER_SAMPLE, SAMPLE_RATE};
 use crate::stt::{SttBackend, SttCallbacks};
 use crate::tokens::{SttToken, TokenBuilder};
 use serde_json::Value;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub const CLOSED_ERROR: &str = "engine is closed";
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -99,6 +110,7 @@ struct Inner {
     capturing: bool,
     ending: bool,
     stream_id: u64,
+    next_stream_id: u64,
     token_builder: TokenBuilder,
     raw_fed: String,
     feed_buffer: Vec<u8>,
@@ -178,6 +190,7 @@ impl CoreEngine {
                 capturing: false,
                 ending: false,
                 stream_id: 0,
+                next_stream_id: 0,
                 token_builder: TokenBuilder::new(0),
                 raw_fed: String::new(),
                 feed_buffer: Vec::new(),
@@ -221,8 +234,17 @@ impl CoreEngine {
     }
 
     pub fn ensure_stt(&self) -> Result<(), String> {
-        let previous = lock(&self.inner).stt_error.clone();
+        let previous = {
+            let inner = lock(&self.inner);
+            if inner.closed {
+                return Err(CLOSED_ERROR.to_string());
+            }
+            inner.stt_error.clone()
+        };
         let mut stt = lock(&self.stt);
+        if lock(&self.inner).closed {
+            return Err(CLOSED_ERROR.to_string());
+        }
         if let Some(previous) = previous {
             (self.log)(&format!("restarting stt worker after: {previous}"));
             stt.backend.close();
@@ -277,7 +299,17 @@ impl CoreEngine {
     }
 
     pub fn start_session(&self) -> Result<(), EngineError> {
-        if self.session_state() == SessionState::Recording {
+        let (closed, recording) = {
+            let inner = lock(&self.inner);
+            (inner.closed, inner.state == SessionState::Recording)
+        };
+        if closed {
+            return Err(EngineError {
+                message: CLOSED_ERROR.to_string(),
+                source: ErrorSource::Stt,
+            });
+        }
+        if recording {
             return Ok(());
         }
         if let Err(message) = self.ensure_stt() {
@@ -289,8 +321,8 @@ impl CoreEngine {
             });
         }
         let bridge = lock(&self.inner).bridge;
+        let stream = self.allocate_stream_id();
         if !bridge {
-            let stream = lock(&self.inner).stream_id;
             let stt = lock(&self.stt);
             stt.backend.begin(stream, self.config.stream.clone());
         }
@@ -313,9 +345,27 @@ impl CoreEngine {
         Ok(())
     }
 
+    fn allocate_stream_id(&self) -> u64 {
+        let mut inner = lock(&self.inner);
+        let stream = inner.next_stream_id;
+        inner.next_stream_id = inner.next_stream_id.saturating_add(1);
+        inner.stream_id = stream;
+        stream
+    }
+
     /// Compatibility entry point for the toolkit adapter. Starts capture and
     /// resets the sample clock without taking over STT stream boundaries.
     pub fn start_capture(&self) -> Result<(), String> {
+        {
+            let inner = lock(&self.inner);
+            if inner.closed {
+                return Err(CLOSED_ERROR.to_string());
+            }
+            if inner.capturing {
+                return Ok(());
+            }
+        }
+        self.allocate_stream_id();
         self.begin_capture()
     }
 
@@ -323,7 +373,7 @@ impl CoreEngine {
         {
             let mut inner = lock(&self.inner);
             if inner.closed {
-                return Err("engine is closed".to_string());
+                return Err(CLOSED_ERROR.to_string());
             }
             if inner.capturing {
                 return Ok(());
@@ -333,7 +383,6 @@ impl CoreEngine {
             inner.feed_buffer.clear();
             inner.raw_fed.clear();
             inner.token_builder = TokenBuilder::new(0);
-            inner.stream_id = 0;
             inner.ending = false;
             inner.state = SessionState::Recording;
             inner.capturing = true;
@@ -401,11 +450,72 @@ impl CoreEngine {
             at_sample: at,
         }]);
         lock(&self.capture).stop();
-        let stt = lock(&self.stt);
-        if !feed.is_empty() {
-            stt.backend.feed(stream, &feed);
+        {
+            let stt = lock(&self.stt);
+            if !feed.is_empty() {
+                stt.backend.feed(stream, &feed);
+            }
+            stt.backend.end(stream);
         }
-        stt.backend.end(stream);
+        let still_ending = {
+            let inner = lock(&self.inner);
+            inner.ending && inner.stream_id == stream
+        };
+        if still_ending {
+            let weak = lock(&self.self_ref).clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(STOP_TIMEOUT);
+                if let Some(engine) = weak.upgrade() {
+                    engine.handle_stop_timeout(stream);
+                }
+            });
+        }
+    }
+
+    fn handle_stop_timeout(&self, stream: u64) {
+        let events = {
+            let mut inner = lock(&self.inner);
+            if inner.closed
+                || inner.state != SessionState::Recording
+                || !inner.ending
+                || inner.stream_id != stream
+            {
+                return;
+            }
+            let message = "stt final timed out".to_string();
+            inner.stt_error = Some(message.clone());
+            inner.ending = false;
+            inner.capturing = false;
+            inner.feed_buffer.clear();
+            inner.state = SessionState::Idle;
+            let at = inner.sample;
+            let committed = inner.raw_fed.clone();
+            vec![
+                EngineEvent::Error {
+                    message: message.clone(),
+                    source: ErrorSource::Stt,
+                },
+                EngineEvent::Tokens {
+                    committed,
+                    tentative: String::new(),
+                    timings: Vec::new(),
+                },
+                EngineEvent::Level {
+                    level: 0.0,
+                    at_sample: at,
+                },
+                EngineEvent::SessionState {
+                    state: SessionState::Error,
+                    reason: Some(message.clone()),
+                },
+                EngineEvent::SessionState {
+                    state: SessionState::Idle,
+                    reason: Some(message),
+                },
+            ]
+        };
+        (self.log)("error: stt final timed out");
+        self.emit_events(events);
     }
 
     /// Compatibility entry point for the toolkit adapter.
@@ -912,6 +1022,10 @@ mod tests {
             self.state.lock().unwrap().calls.clone()
         }
 
+        fn samples(&self, stream: u64) -> usize {
+            *self.state.lock().unwrap().samples.get(&stream).unwrap_or(&0)
+        }
+
         fn callbacks(&self) -> SttCallbacks {
             self.state
                 .lock()
@@ -922,13 +1036,26 @@ mod tests {
         }
 
         fn update(&self, committed: &str, tentative: &str, tokens: Vec<SttToken>) {
-            let stream = 0;
+            self.update_stream(0, committed, tentative, tokens);
+        }
+
+        fn update_stream(
+            &self,
+            stream: u64,
+            committed: &str,
+            tentative: &str,
+            tokens: Vec<SttToken>,
+        ) {
             (self.callbacks().on_update)(
                 stream,
                 committed.to_string(),
                 tentative.to_string(),
                 tokens,
             );
+        }
+
+        fn final_stream(&self, stream: u64, text: &str, tokens: Vec<SttToken>) {
+            (self.callbacks().on_final)(stream, text.to_string(), tokens);
         }
 
         fn error(&self, message: &str) {
@@ -990,6 +1117,13 @@ mod tests {
     where
         F: FnOnce(&FakeCapture, &FakeStt),
     {
+        harness_with_feed(0, configure)
+    }
+
+    fn harness_with_feed<F>(feed_ms: i64, configure: F) -> Harness
+    where
+        F: FnOnce(&FakeCapture, &FakeStt),
+    {
         let capture = FakeCapture::new();
         let stt = FakeStt::new();
         configure(&capture, &stt);
@@ -997,7 +1131,7 @@ mod tests {
         let log: LogFn = Arc::new(|_| {});
         let config = EngineConfig {
             stream: serde_json::json!({"mode": "buffered"}),
-            feed_ms: 0,
+            feed_ms,
         };
         let stt_clone = stt.clone();
         let factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send> =
@@ -1226,5 +1360,170 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn closed_engine_rejects_ensure_stt_and_start_session_without_respawning() {
+        let capture = FakeCapture::new();
+        let stt = FakeStt::new();
+        let created: Arc<Mutex<Vec<FakeStt>>> = Arc::new(Mutex::new(Vec::new()));
+        let created_factory = created.clone();
+        let factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send> = Box::new(move || {
+            let fresh = FakeStt::new();
+            created_factory.lock().unwrap().push(fresh.clone());
+            Box::new(fresh)
+        });
+        let sink = RecordingSink::new();
+        let log: LogFn = Arc::new(|_| {});
+        let engine = CoreEngine::new(
+            EngineConfig {
+                stream: serde_json::json!({}),
+                feed_ms: 0,
+            },
+            Box::new(capture),
+            Box::new(stt.clone()),
+            factory,
+            sink,
+            log,
+        );
+        engine.ensure_stt().unwrap();
+        stt.error("worker died");
+        engine.close();
+        let calls_after_close = stt.calls().len();
+
+        let error = engine.ensure_stt().unwrap_err();
+        assert_eq!(error, CLOSED_ERROR);
+        let error = engine.start_session().unwrap_err();
+        assert_eq!(error.message, CLOSED_ERROR);
+        assert_eq!(error.source, ErrorSource::Stt);
+        assert!(created.lock().unwrap().is_empty());
+        assert_eq!(stt.calls().len(), calls_after_close);
+    }
+
+    #[test]
+    fn stale_stream_updates_and_finals_from_previous_stream_are_ignored() {
+        let h = harness_with(|_, stt| stt.final_on_end("first"));
+        h.engine.start_session().unwrap();
+        h.capture.emit_samples(0.0, 1280);
+        h.stt.update("first ", "", vec![]);
+        h.engine.stop_session();
+        assert_eq!(h.engine.session_state(), SessionState::Idle);
+
+        h.engine.start_session().unwrap();
+        assert!(h.stt.calls().iter().any(|call| call.starts_with("begin:1:")));
+        h.capture.emit_samples(0.0, 1280);
+        let before = h.sink.events().len();
+        h.stt.update_stream(0, "stale ", "", vec![]);
+        h.stt.final_stream(0, "stale", vec![]);
+        assert_eq!(h.sink.events().len(), before);
+        assert_eq!(h.engine.session_state(), SessionState::Recording);
+
+        h.stt.update_stream(1, "fresh", "", vec![]);
+        let events = h.sink.events();
+        assert!(events.iter().skip(before).any(|event| matches!(
+            event,
+            EngineEvent::Tokens { committed, .. } if committed == "fresh"
+        )));
+        h.engine.stop_session();
+        h.stt.final_stream(1, "fresh.", vec![]);
+        assert_eq!(h.engine.session_state(), SessionState::Idle);
+    }
+
+    #[test]
+    fn stop_session_times_out_and_returns_to_idle_when_final_never_arrives() {
+        let h = harness();
+        h.engine.start_session().unwrap();
+        h.capture.emit_samples(0.0, 1280);
+        h.stt.update("partial ", "", vec![]);
+        let before_stop = h.sink.events().len();
+        h.engine.stop_session();
+        assert_eq!(h.engine.session_state(), SessionState::Recording);
+
+        let deadline = std::time::Instant::now() + STOP_TIMEOUT + Duration::from_secs(2);
+        while h.engine.session_state() != SessionState::Idle
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(h.engine.session_state(), SessionState::Idle);
+        let events = h.sink.events();
+        let terminal = &events[before_stop..];
+        assert!(terminal.iter().any(|event| matches!(
+            event,
+            EngineEvent::Error { message, source: ErrorSource::Stt }
+                if message.contains("timed out")
+        )));
+        assert!(terminal.iter().any(|event| matches!(
+            event,
+            EngineEvent::Tokens { committed, .. } if committed == "partial "
+        )));
+        assert!(matches!(
+            terminal.last(),
+            Some(EngineEvent::SessionState {
+                state: SessionState::Idle,
+                ..
+            })
+        ));
+
+        h.engine.start_session().unwrap();
+        assert_eq!(h.engine.session_state(), SessionState::Recording);
+        h.engine.close();
+    }
+
+    #[test]
+    fn worker_error_restart_recreates_worker_and_clears_stt_error() {
+        let capture = FakeCapture::new();
+        let first = FakeStt::new();
+        let created: Arc<Mutex<Vec<FakeStt>>> = Arc::new(Mutex::new(Vec::new()));
+        let created_factory = created.clone();
+        let factory: Box<dyn Fn() -> Box<dyn SttBackend> + Send> = Box::new(move || {
+            let fresh = FakeStt::new();
+            created_factory.lock().unwrap().push(fresh.clone());
+            Box::new(fresh)
+        });
+        let sink = RecordingSink::new();
+        let log: LogFn = Arc::new(|_| {});
+        let engine = CoreEngine::new(
+            EngineConfig {
+                stream: serde_json::json!({}),
+                feed_ms: 0,
+            },
+            Box::new(capture.clone()),
+            Box::new(first.clone()),
+            factory,
+            sink,
+            log,
+        );
+        engine.start_session().unwrap();
+        capture.emit_samples(0.0, 1280);
+        first.error("worker died");
+        assert_eq!(engine.session_state(), SessionState::Idle);
+        assert!(created.lock().unwrap().is_empty());
+
+        engine.start_session().unwrap();
+        let created_fakes = created.lock().unwrap().clone();
+        assert_eq!(created_fakes.len(), 1);
+        assert!(first.calls().iter().any(|call| call == "close"));
+        assert!(created_fakes[0]
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("begin:1:")));
+
+        engine.ensure_stt().unwrap();
+        assert_eq!(created.lock().unwrap().len(), 1);
+        engine.close();
+    }
+
+    #[test]
+    fn stop_session_flushes_buffered_audio_when_feed_ms_is_positive() {
+        let h = harness_with_feed(160, |_, stt| stt.final_on_end("x"));
+        h.engine.start_session().unwrap();
+        h.capture.emit_samples(0.0, 1280);
+        assert_eq!(h.stt.samples(0), 0);
+        h.engine.stop_session();
+        assert_eq!(h.stt.samples(0), 1280);
+        assert!(h.stt.calls().iter().any(|call| call == "feed:0"));
+        assert!(h.stt.calls().iter().any(|call| call == "end:0"));
+        assert_eq!(h.engine.session_state(), SessionState::Idle);
     }
 }
