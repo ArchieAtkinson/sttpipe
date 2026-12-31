@@ -146,6 +146,11 @@ fn is_plugin_key(name: &str) -> bool {
     if plugin.is_empty() || item.is_empty() || item.contains('.') {
         return false;
     }
+    // Match DisplayStore's per-segment identifier limit so selectors for items
+    // the store cannot publish are rejected/skipped consistently.
+    if plugin.len() > 64 || item.len() > 64 {
+        return false;
+    }
     plugin
         .chars()
         .chain(item.chars())
@@ -542,6 +547,28 @@ mod tests {
     }
 
     #[test]
+    fn overlay_oversized_plugin_selectors_are_skipped() {
+        let long_plugin = format!("{}.item", "p".repeat(65));
+        let long_item = format!("plugin.{}", "i".repeat(65));
+        let max_plugin = format!("{}.item", "p".repeat(64));
+        let max_item = format!("plugin.{}", "i".repeat(64));
+        let selected = parse_overlay_items(&[
+            long_plugin.clone(),
+            long_item.clone(),
+            max_plugin.clone(),
+            max_item.clone(),
+        ]);
+        assert_eq!(
+            selected.items,
+            vec![
+                OverlayItem::Plugin(max_plugin),
+                OverlayItem::Plugin(max_item),
+            ]
+        );
+        assert_eq!(selected.skipped, vec![long_plugin, long_item]);
+    }
+
+    #[test]
     fn overlay_renders_plugin_display_primitives() {
         let snapshot = snapshot_from_reply(&json!({
             "ok": true,
@@ -734,6 +761,39 @@ mod tests {
         server.join().unwrap();
         assert!(snapshot.connected);
         assert_eq!(snapshot.tag.as_deref(), Some("thought"));
+    }
+
+    #[test]
+    fn overlay_fetch_malformed_display_is_offline_then_reconnects() {
+        let dir = temp_dir("malformed-display");
+        let socket = dir.join("vb.sock");
+        let status = json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.4,
+            "display": {}
+        });
+        let malformed_display = json!({"ok": false, "error": "bad display reply"});
+        let server = serve_once(&socket, status.clone(), malformed_display);
+        let snapshot = crate::overlay::client::fetch_snapshot(&socket, Duration::from_secs(1));
+        server.join().unwrap();
+        assert_eq!(snapshot, OverlaySnapshot::offline());
+
+        // A later poll against a healthy daemon recovers.
+        fs::remove_file(&socket).unwrap();
+        let valid_display = json!({
+            "ok": true,
+            "items": {"cues.active": {"type": "badge", "text": "prose"}}
+        });
+        let server = serve_once(&socket, status, valid_display);
+        let snapshot = crate::overlay::client::fetch_snapshot(&socket, Duration::from_secs(1));
+        server.join().unwrap();
+        assert!(snapshot.connected);
+        assert_eq!(
+            snapshot.display.get("cues.active"),
+            Some(&DisplayPrimitive::Badge("prose".to_string()))
+        );
     }
 
     #[test]

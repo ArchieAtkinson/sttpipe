@@ -827,6 +827,16 @@ mod tests {
         serde_json::from_str(line.trim()).unwrap()
     }
 
+    fn assert_closed_without_reply(reader: &mut BufReader<UnixStream>) {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => {}
+            Ok(_) => panic!("expected closed connection, got reply: {line:?}"),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("unexpected read error: {error}"),
+        }
+    }
+
     #[test]
     fn roundtrip_control_and_queries() {
         let state = Arc::new(Mutex::new(FakeState::new()));
@@ -1246,10 +1256,160 @@ mod tests {
                 reply["error"],
                 json!("request line exceeds maximum size")
             );
+            assert_closed_without_reply(&mut reader);
         }
         assert_eq!(
             send(running.sock(), "status", Map::new())["state"],
             json!("idle")
         );
+    }
+
+    struct ChunkReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk: usize,
+    }
+
+    impl Read for ChunkReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let count = available.len().min(buf.len());
+            buf[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+
+    impl BufRead for ChunkReader<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let end = (self.pos + self.chunk).min(self.data.len());
+            Ok(&self.data[self.pos..end])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.pos = (self.pos + amount).min(self.data.len());
+        }
+    }
+
+    #[test]
+    fn read_bounded_line_boundaries_and_chunks() {
+        // Exact fit including newline is accepted even when split across chunks.
+        let mut reader = ChunkReader {
+            data: b"abcdefg\n",
+            pos: 0,
+            chunk: 3,
+        };
+        match read_bounded_line(&mut reader, 8).unwrap() {
+            LineRead::Line(line) => assert_eq!(line, b"abcdefg\n"),
+            _ => panic!("expected exact-fit line"),
+        }
+        assert!(matches!(
+            read_bounded_line(&mut reader, 8).unwrap(),
+            LineRead::Eof
+        ));
+
+        // One byte over the including-newline limit is rejected.
+        let mut reader = ChunkReader {
+            data: b"abcdefgh\n",
+            pos: 0,
+            chunk: 3,
+        };
+        assert!(matches!(
+            read_bounded_line(&mut reader, 8).unwrap(),
+            LineRead::TooLong
+        ));
+
+        // Without a newline, max-1 bytes is accepted at EOF; max bytes is too long.
+        let mut reader = ChunkReader {
+            data: b"abcd",
+            pos: 0,
+            chunk: 2,
+        };
+        match read_bounded_line(&mut reader, 5).unwrap() {
+            LineRead::Line(line) => assert_eq!(line, b"abcd"),
+            _ => panic!("expected partial line at EOF"),
+        }
+        let mut reader = ChunkReader {
+            data: b"abcde",
+            pos: 0,
+            chunk: 2,
+        };
+        assert!(matches!(
+            read_bounded_line(&mut reader, 5).unwrap(),
+            LineRead::TooLong
+        ));
+
+        // Overflow triggered mid-chunk consumes that chunk and leaves the
+        // remaining bytes for the next read.
+        let mut reader = ChunkReader {
+            data: b"123456\nok\n",
+            pos: 0,
+            chunk: 2,
+        };
+        assert!(matches!(
+            read_bounded_line(&mut reader, 5).unwrap(),
+            LineRead::TooLong
+        ));
+        match read_bounded_line(&mut reader, 5).unwrap() {
+            LineRead::Line(line) => assert_eq!(line, b"\n"),
+            _ => panic!("expected leftover newline line"),
+        }
+        match read_bounded_line(&mut reader, 5).unwrap() {
+            LineRead::Line(line) => assert_eq!(line, b"ok\n"),
+            _ => panic!("expected following line"),
+        }
+    }
+
+    #[test]
+    fn connection_cap_rejects_extra_and_recovers() {
+        let state = Arc::new(Mutex::new(FakeState::new()));
+        let running = Running::start(fake_handler(state));
+        let mut clients = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let mut client = UnixStream::connect(running.sock()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            client.write_all(b"{\"cmd\":\"status\"}\n").unwrap();
+            {
+                let mut reader = BufReader::new(client.try_clone().unwrap());
+                assert_eq!(read_line(&mut reader)["state"], json!("idle"));
+            }
+            clients.push(client);
+        }
+
+        // One more connection is accepted then closed without a reply.
+        let mut extra = UnixStream::connect(running.sock()).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _ = extra.write_all(b"{\"cmd\":\"status\"}\n");
+        let mut extra_reader = BufReader::new(extra.try_clone().unwrap());
+        assert_closed_without_reply(&mut extra_reader);
+        drop(extra_reader);
+        drop(extra);
+
+        // Existing connections remain usable.
+        {
+            let mut reader = BufReader::new(clients[0].try_clone().unwrap());
+            clients[0].write_all(b"{\"cmd\":\"status\"}\n").unwrap();
+            assert_eq!(read_line(&mut reader)["state"], json!("idle"));
+        }
+
+        // After closing existing connections, a new one is accepted.
+        drop(clients);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut recovered = false;
+        while Instant::now() < deadline {
+            if let Ok(reply) =
+                send_command(running.sock(), "status", Duration::from_millis(500), Map::new())
+            {
+                assert_eq!(reply["state"], json!("idle"));
+                recovered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(recovered, "connection slot should free after clients close");
     }
 }

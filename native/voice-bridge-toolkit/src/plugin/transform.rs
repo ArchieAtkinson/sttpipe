@@ -978,6 +978,38 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_event_name_is_rejected() {
+        let dir = temp_dir("whitespace-event");
+        let (log, logs) = capture_logs();
+        let plugin = plugin_from_source(
+            &dir,
+            "whitespace_event",
+            r#"
+            return {
+              feed = function(token)
+                return {
+                  tokens = { token },
+                  actions = { { op = "event", name = " \t " } },
+                }
+              end,
+            }
+            "#,
+            log,
+        );
+        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+        let result = transformer.feed(tok("a")).unwrap();
+        assert_eq!(result.tokens.len(), 1);
+        assert_eq!(result.tokens[0].text, "a");
+        assert!(result.actions.is_empty());
+        assert!(transformer.is_disabled());
+        assert!(logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("action field 'name' must not be empty")));
+    }
+
+    #[test]
     fn empty_event_name_is_rejected() {
         let dir = temp_dir("empty-event");
         let (log, logs) = capture_logs();

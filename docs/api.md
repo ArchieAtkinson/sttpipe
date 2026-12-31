@@ -153,7 +153,7 @@ The toolkit's output ledger keeps formatter output prefix-monotonic and never de
 
 ## Tokens
 
-Tokens exchanged with transformers have `text` (string), `segment` (non-negative integer), `tag` (non-empty string or `nil`), and optional `t0_sample` / `t1_sample` (16 kHz integer samples). Invalid token fields from a transformer disable that transformer. Tags are opaque non-empty strings; the toolkit sets no default tag. The bundled `dictation` plugin sets `prose` on session start, returns to `prose` after stop or an idle error, and defines the `end-paragraph` command (paragraph boundary continuing in `prose`); the toolkit itself resets nothing.
+Tokens exchanged with transformers have `text` (string), `segment` (non-negative integer), `tag` (non-empty string or `nil`), and optional `t0_sample` / `t1_sample` (16 kHz integer samples). Invalid token fields from a transformer disable that transformer. Tags are opaque non-empty strings; the toolkit sets no default tag. The bundled `dictation` plugin sets `prose` on session start unless a tag was explicitly selected while idle before the session, returns to `prose` after stop or an idle error, and defines the `end-paragraph` command (paragraph boundary continuing in `prose`); the toolkit itself resets nothing.
 
 ## Hooks
 

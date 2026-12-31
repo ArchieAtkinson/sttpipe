@@ -294,7 +294,16 @@ fn idle_error_clears_stopping_and_pending_marker() {
     let harness = Harness::new(&dir);
     harness.event("session_start", "recording", "prose", JsonMap::new());
     assert!(harness.dispatcher.drain(Duration::from_secs(2)));
-    let _ = harness.command("marker");
+    let initial = harness.command("marker");
+    assert!(!initial.is_empty());
+    // Enter the stopping state via a session_toggle stop event, then confirm
+    // markers are ignored while stopping and that the idle error clears it.
+    let mut stop = JsonMap::new();
+    stop.insert("action".to_string(), json!("stop"));
+    harness.event("session_toggle", "recording", "prose", stop);
+    assert!(harness.dispatcher.drain(Duration::from_secs(2)));
+    let while_stopping = harness.command("marker");
+    assert_eq!(while_stopping.len(), initial.len());
     harness.event("error", "idle", "prose", JsonMap::new());
     assert!(harness.dispatcher.drain(Duration::from_secs(2)));
 

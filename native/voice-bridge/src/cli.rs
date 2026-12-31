@@ -1187,9 +1187,19 @@ mod tests {
             dispatch_request(&daemon, serde_json::json!({"cmd": "tag", "tag": 3})),
             serde_json::json!({"ok": false, "error": "tag must be a string"})
         );
+        let set_tag = dispatch_request(
+            &daemon,
+            serde_json::json!({"cmd": "tag", "tag": "thought"}),
+        );
+        assert_eq!(set_tag["ok"], serde_json::json!(true));
+        let before_empty = dispatch_request(&daemon, serde_json::json!({"cmd": "status"}));
+        assert_eq!(before_empty["state"], serde_json::json!("idle"));
+        assert_eq!(before_empty["tag"], serde_json::json!("thought"));
         let empty_tag = dispatch_request(&daemon, serde_json::json!({"cmd": "tag", "tag": ""}));
         assert_eq!(empty_tag["ok"], serde_json::json!(false));
         assert_eq!(empty_tag["error"], serde_json::json!("tag must not be empty"));
+        assert_eq!(empty_tag["state"], before_empty["state"]);
+        assert_eq!(empty_tag["tag"], before_empty["tag"]);
         let empty_command_tag = dispatch_request(
             &daemon,
             serde_json::json!({"cmd": "command", "name": "tag", "args": {"name": ""}}),
@@ -1199,5 +1209,7 @@ mod tests {
             empty_command_tag["error"],
             serde_json::json!("tag must not be empty")
         );
+        assert_eq!(empty_command_tag["state"], before_empty["state"]);
+        assert_eq!(empty_command_tag["tag"], before_empty["tag"]);
     }
 }
