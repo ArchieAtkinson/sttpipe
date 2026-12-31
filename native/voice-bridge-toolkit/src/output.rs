@@ -48,6 +48,11 @@ impl SegmentOutput {
         }
     }
 
+    /// Relabels the segment before any text has been formatted.
+    pub fn set_tag(&mut self, tag: Option<Tag>) {
+        self.tag = tag;
+    }
+
     pub fn raw(&self) -> &str {
         &self.raw
     }

@@ -165,6 +165,10 @@ struct Inner {
     pending_controls: VecDeque<Control>,
     buffering: bool,
     pending_output: Option<(u64, String)>,
+    session_generation: u64,
+    last_event_sample: i64,
+    startup_pending: bool,
+    deferred_events: VecDeque<EngineEvent>,
 }
 
 struct DaemonSink {
@@ -258,6 +262,10 @@ impl Daemon {
             pending_controls: VecDeque::new(),
             buffering: false,
             pending_output: None,
+            session_generation: 0,
+            last_event_sample: 0,
+            startup_pending: false,
+            deferred_events: VecDeque::new(),
         };
         let daemon = Arc::new(Daemon {
             inner: Mutex::new(inner),
@@ -291,9 +299,23 @@ impl Daemon {
     }
 
     fn handle_engine_event(&self, event: EngineEvent) {
+        self.handle_engine_event_mode(event, false);
+    }
+
+    fn handle_engine_event_mode(&self, event: EngineEvent, draining: bool) {
         let (controls, cancel_engine): (Vec<Control>, bool) = {
             let mut inner = self.lock();
             if inner.closed {
+                return;
+            }
+            if inner.startup_pending
+                && !draining
+                && matches!(
+                    &event,
+                    EngineEvent::Tokens { .. } | EngineEvent::Level { .. }
+                )
+            {
+                inner.deferred_events.push_back(event);
                 return;
             }
             let result = match event {
@@ -344,6 +366,24 @@ impl Daemon {
                 Control::SessionToggle => {
                     self.session_toggle();
                 }
+            }
+        }
+    }
+
+    fn finish_session_start(&self) {
+        loop {
+            let next = {
+                let mut inner = self.lock();
+                if let Some(event) = inner.deferred_events.pop_front() {
+                    Some(event)
+                } else {
+                    inner.startup_pending = false;
+                    None
+                }
+            };
+            match next {
+                Some(event) => self.handle_engine_event_mode(event, true),
+                None => break,
             }
         }
     }
@@ -434,10 +474,24 @@ impl Daemon {
         match plan {
             Plan::Start => {
                 let result = self.engine().start_session();
-                let inner = self.lock();
                 match result {
-                    Ok(()) => inner.reply(true, None, Map::new()),
-                    Err(error) => inner.reply(false, Some(&error.message), Map::new()),
+                    Ok(()) => {
+                        let sink = {
+                            let inner = self.lock();
+                            inner.sink.clone()
+                        };
+                        if !sink.flush_plugin_events() {
+                            let inner = self.lock();
+                            (inner.log)("plugin session-start actions timed out");
+                        }
+                        self.finish_session_start();
+                        let inner = self.lock();
+                        inner.reply(true, None, Map::new())
+                    }
+                    Err(error) => {
+                        let inner = self.lock();
+                        inner.reply(false, Some(&error.message), Map::new())
+                    }
                 }
             }
             Plan::Stop => {
@@ -494,10 +548,24 @@ impl Daemon {
     }
 
     pub fn apply_actions(&self, actions: Vec<Action>) {
+        self.apply_actions_with_session(None, actions);
+    }
+
+    /// Applies plugin actions only when they belong to the current session.
+    pub fn apply_actions_for_session(&self, session: u64, actions: Vec<Action>) {
+        self.apply_actions_with_session(Some(session), actions);
+    }
+
+    fn apply_actions_with_session(&self, session: Option<u64>, actions: Vec<Action>) {
         let controls: Vec<Control> = {
             let mut inner = self.lock();
             if inner.closed {
                 return;
+            }
+            if let Some(session) = session {
+                if session != inner.session_generation {
+                    return;
+                }
             }
             if let Err((message, source)) = inner.apply_actions_inner(actions) {
                 inner.fail_inner(&message, source, true);
@@ -560,7 +628,7 @@ impl Inner {
             timeline.event(name, at_sample, data.clone());
             timeline.payload()
         };
-        let event = Event::lifecycle(
+        let mut event = Event::lifecycle(
             name,
             at_sample,
             self.state.clone(),
@@ -568,6 +636,8 @@ impl Inner {
             data,
             timeline,
         );
+        event.session = self.session_generation;
+        self.last_event_sample = self.last_event_sample.max(at_sample);
         self.sink.event(event);
     }
 
@@ -737,8 +807,26 @@ impl Inner {
                 data,
                 at_sample,
             } => {
-                let at = at_sample.unwrap_or(self.sample);
-                self.emit_event(&name, at, data);
+                if let Some(at) = at_sample {
+                    if self.state == IDLE {
+                        (self.log)(&format!(
+                            "plugin event {:?} ignored: no active session",
+                            name
+                        ));
+                        return Ok(());
+                    }
+                    if at < self.last_event_sample {
+                        (self.log)(&format!(
+                            "plugin event {:?} ignored: stale sample {}",
+                            name, at
+                        ));
+                        return Ok(());
+                    }
+                    self.emit_event(&name, at, data);
+                } else {
+                    let at = self.sample;
+                    self.emit_event(&name, at, data);
+                }
             }
             Action::Boundary {
                 paragraph_end,
@@ -855,9 +943,15 @@ impl Inner {
         self.input_level = 0.0;
         self.buffering = false;
         self.pending_output = None;
+        self.startup_pending = false;
+        self.deferred_events.clear();
     }
 
     fn on_recording(&mut self) {
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.last_event_sample = 0;
+        self.startup_pending = true;
+        self.deferred_events.clear();
         self.state = RECORDING.to_string();
         self.stopping = false;
         self.stop_at = None;
@@ -1126,6 +1220,10 @@ impl Inner {
             self.input_level = 0.0;
             self.buffering = false;
             self.pending_output = None;
+            self.session_generation = self.session_generation.wrapping_add(1);
+            self.last_event_sample = 0;
+            self.startup_pending = false;
+            self.deferred_events.clear();
             self.display.clear_all();
             self.publish_status();
             let data = value_map(vec![("tag", tag_value(&seg_tag))]);
@@ -1203,6 +1301,10 @@ impl Inner {
         self.stopping = false;
         self.state = IDLE.to_string();
         self.input_level = 0.0;
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.last_event_sample = 0;
+        self.startup_pending = false;
+        self.deferred_events.clear();
         self.display.clear_all();
         self.publish_status();
         if log_error {
@@ -1232,8 +1334,28 @@ impl Inner {
             return Ok(self.reply(true, None, Map::new()));
         }
         let at = self.sample;
+        let clean_initial = at == 0
+            && self.boundaries.is_empty()
+            && self
+                .segment
+                .as_ref()
+                .map(|segment| {
+                    segment.start_sample == 0
+                        && segment.output.raw().is_empty()
+                        && segment.buffered.is_empty()
+                })
+                .unwrap_or(false);
         self.tag = Some(new_tag.clone());
         self.publish_status();
+        if clean_initial {
+            if let Some(segment) = self.segment.as_mut() {
+                segment.tag = Some(new_tag.clone());
+                segment.output.set_tag(Some(new_tag));
+            }
+            let data = value_map(vec![("name", json!(name))]);
+            self.emit_event("tag", at, data);
+            return Ok(self.reply(true, None, Map::new()));
+        }
         let data = value_map(vec![("name", json!(name))]);
         self.emit_event("tag", at, data);
         if self.segment.is_some() {
@@ -3323,4 +3445,404 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn stale_session_silence_actions_are_dropped_after_stop() {
+        let h = make();
+        h.start();
+        h.capture.emit(1280);
+        let session = h
+            .events()
+            .into_iter()
+            .find(|event| event.name == "session_start")
+            .unwrap()
+            .session;
+        h.daemon.session_toggle();
+        h.stt.final_text("bye");
+        assert_eq!(h.daemon.status()["state"], json!("idle"));
+
+        h.daemon.apply_actions_for_session(
+            session,
+            vec![
+                Action::Event {
+                    name: "silence_start".to_string(),
+                    data: Map::new(),
+                    at_sample: Some(0),
+                },
+                Action::Event {
+                    name: "silence_tick".to_string(),
+                    data: value_map(vec![("silent_ms", json!(250.0))]),
+                    at_sample: Some(4000),
+                },
+                Action::Event {
+                    name: "silence_end".to_string(),
+                    data: value_map(vec![
+                        ("silent_ms", json!(250.0)),
+                        ("reason", json!("session_stop")),
+                    ]),
+                    at_sample: Some(4000),
+                },
+            ],
+        );
+        let payload = h.timeline_payload();
+        let events = payload["events"].as_array().unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event["name"].as_str().unwrap_or("").starts_with("silence")));
+        assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert_eq!(h.daemon.status()["tag"], Value::Null);
+
+        // Even in a new session, stale actions from the previous generation
+        // are rejected.
+        h.start();
+        h.daemon.apply_actions_for_session(
+            session,
+            vec![Action::Event {
+                name: "silence_tick".to_string(),
+                data: Map::new(),
+                at_sample: Some(0),
+            }],
+        );
+        let payload = h.timeline_payload();
+        assert!(!payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["name"] == "silence_tick"));
+    }
+
+    #[test]
+    fn stopping_session_accepts_current_session_silence_end_before_stop_event() {
+        let h = make();
+        h.start();
+        h.capture.emit(1280);
+        let session = h
+            .events()
+            .into_iter()
+            .find(|event| event.name == "session_start")
+            .unwrap()
+            .session;
+        h.daemon.session_toggle();
+        h.daemon.apply_actions_for_session(
+            session,
+            vec![Action::Event {
+                name: "silence_end".to_string(),
+                data: value_map(vec![
+                    ("silent_ms", json!(80.0)),
+                    ("reason", json!("session_stop")),
+                ]),
+                at_sample: Some(1280),
+            }],
+        );
+        h.stt.final_text("bye");
+        let payload = h.timeline_payload();
+        let events = payload["events"].as_array().unwrap();
+        let silence_index = events
+            .iter()
+            .position(|event| event["name"] == "silence_end")
+            .expect("silence_end recorded while stopping");
+        let stop_index = events
+            .iter()
+            .position(|event| event["name"] == "session_stop")
+            .expect("session_stop recorded");
+        assert!(silence_index < stop_index, "{events:?}");
+        assert_eq!(events[silence_index]["at_sample"], json!(1280));
+    }
+
+    #[test]
+    fn explicit_plugin_event_with_older_sample_is_dropped() {
+        let h = make();
+        h.start();
+        h.capture.emit(8000);
+        h.daemon.tag("comment");
+        let session = h
+            .events()
+            .into_iter()
+            .find(|event| event.name == "session_start")
+            .unwrap()
+            .session;
+        h.daemon.apply_actions_for_session(
+            session,
+            vec![Action::Event {
+                name: "silence_tick".to_string(),
+                data: value_map(vec![("silent_ms", json!(250.0))]),
+                at_sample: Some(4000),
+            }],
+        );
+        let payload = h.timeline_payload();
+        assert!(!payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["name"] == "silence_tick"));
+        assert!(h.log_contains("plugin event \"silence_tick\" ignored: stale sample 4000"));
+    }
+
+    struct PluginActions {
+        daemon: Mutex<Option<Weak<Daemon>>>,
+    }
+
+    impl PluginActions {
+        fn new() -> Self {
+            Self {
+                daemon: Mutex::new(None),
+            }
+        }
+
+        fn attach(&self, daemon: &Arc<Daemon>) {
+            *self.daemon.lock().unwrap() = Some(Arc::downgrade(daemon));
+        }
+
+        fn upgrade(&self) -> Option<Arc<Daemon>> {
+            self.daemon.lock().unwrap().as_ref().and_then(Weak::upgrade)
+        }
+    }
+
+    impl crate::plugin::dispatch::ActionSink for PluginActions {
+        fn apply(&self, actions: Vec<Action>) {
+            if let Some(daemon) = self.upgrade() {
+                daemon.apply_actions(actions);
+            }
+        }
+
+        fn apply_for_session(&self, session: u64, actions: Vec<Action>) {
+            if let Some(daemon) = self.upgrade() {
+                daemon.apply_actions_for_session(session, actions);
+            }
+        }
+
+        fn fatal(&self, message: String) {
+            if let Some(daemon) = self.upgrade() {
+                daemon.fatal_plugin_failure(message);
+            }
+        }
+    }
+
+    fn write_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn default_plugins_real_recording_session_is_prose_without_empty_segments() {
+        use crate::config::{load_config, Env};
+        use crate::formatting::FormatterChain;
+        use crate::plugin::dispatch::{Dispatcher, LuaConsumer};
+        use crate::plugin::format::LuaFormatter;
+        use crate::plugin::loader::load_plugins;
+        use crate::plugin::transform::LuaTransformer;
+
+        let root = std::env::temp_dir().join(format!(
+            "voice-bridge-default-flow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        let wtype_log = root.join("wtype.log");
+        let player_log = root.join("player.log");
+        let wtype = root.join("wtype");
+        write_script(
+            &wtype,
+            &format!(
+                "#!/bin/sh\nlog='{}'\nsep=$(printf '\\037')\n{{\n  for arg in \"$@\"; do printf '%s%s' \"$sep\" \"$arg\"; done\n  printf '\\n'\n}} >> \"$log\"\n",
+                wtype_log.display()
+            ),
+        );
+        let player = root.join("player");
+        write_script(
+            &player,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", player_log.display()),
+        );
+        let home = root.join("home").to_string_lossy().into_owned();
+        let runtime = root.join("run").to_string_lossy().into_owned();
+        let state = root.join("state").to_string_lossy().into_owned();
+        let cache = root.join("cache").to_string_lossy().into_owned();
+        let env = Env::from_pairs(&[
+            ("HOME", home.as_str()),
+            ("XDG_RUNTIME_DIR", runtime.as_str()),
+            ("XDG_STATE_HOME", state.as_str()),
+            ("XDG_CACHE_HOME", cache.as_str()),
+        ]);
+        let mut config = load_config(Some(&root.join("missing.toml")), &env).unwrap();
+        config.wtype_bin = wtype.to_string_lossy().into_owned();
+        config.player_cmd = vec![player.to_string_lossy().into_owned()];
+        config.cue_dir = root.join("cues");
+        config.markers_path = root.join("markers.md");
+        config.plugin_dir = root.join("plugins");
+        config.key_delay_ms = 0;
+        let view = config.config_view(&env);
+
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_capture = logs.clone();
+        let log: LogFn = Arc::new(move |line: &str| {
+            logs_capture.lock().unwrap().push(line.to_string());
+        });
+        let loaded = load_plugins(&view, log.clone()).unwrap();
+        let display = Arc::new(DisplayStore::new());
+        let actions = Arc::new(PluginActions::new());
+        let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
+        let mut formatters: Vec<Arc<dyn Formatter>> = Vec::new();
+        let mut consumers: Vec<LuaConsumer> = Vec::new();
+        for plugin in loaded {
+            plugin.host.set_display_store(Arc::clone(&display));
+            if plugin.roles.transformer {
+                transformers.push(Box::new(LuaTransformer::from_plugin(&plugin).unwrap()));
+            } else if plugin.roles.formatter {
+                formatters.push(Arc::new(LuaFormatter::from_plugin(&plugin).unwrap()));
+            } else if plugin.roles.consumer {
+                consumers.push(LuaConsumer::from_plugin(plugin));
+            }
+        }
+        let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
+        let capture = FakeCapture::new();
+        let stt = FakeStt::new();
+        let factory_stts: Arc<Mutex<Vec<FakeStt>>> = Arc::new(Mutex::new(Vec::new()));
+        let factory_capture = factory_stts.clone();
+        let stt_factory = Box::new(move || -> Box<dyn SttBackend> {
+            let fresh = FakeStt::new();
+            factory_capture.lock().unwrap().push(fresh.clone());
+            Box::new(fresh)
+        });
+        let core_config = CoreConfig {
+            socket_path: root.join("unused.sock"),
+            capture_bin: "pw-record".to_string(),
+            capture_target: None,
+            stt_worker_bin: "stt-worker".to_string(),
+            model_path: root.join("model"),
+            stt_stream_mode: SttStreamMode::CacheAware,
+            stt_att_right: 6,
+            stt_feed_ms: 20,
+            stt_left_ms: 5600,
+            stt_chunk_ms: 1040,
+            stt_right_ms: 1040,
+            stt_backend: "auto".to_string(),
+            stt_perf_log: false,
+            stream_output: true,
+        };
+        let pipeline = TextPipeline::new(transformers, log.clone());
+        let formatter: Arc<dyn Formatter> =
+            Arc::new(FormatterChain::new(formatters));
+        let daemon = Daemon::build(
+            core_config,
+            display,
+            Box::new(capture.clone()),
+            Box::new(stt.clone()),
+            stt_factory,
+            pipeline,
+            formatter,
+            dispatcher.clone(),
+            log.clone(),
+        );
+        actions.attach(&daemon);
+
+        assert_eq!(daemon.session_toggle()["ok"], json!(true));
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        assert_eq!(daemon.status()["state"], json!("recording"));
+        assert_eq!(daemon.status()["tag"], json!("prose"));
+        let payload = daemon.timeline();
+        let events = payload["events"].as_array().unwrap();
+        assert!(!events.iter().any(|event| event["name"] == "segment_final"));
+        assert!(events
+            .iter()
+            .any(|event| event["name"] == "tag" && event["data"]["name"] == json!("prose")));
+
+        capture.emit(8000);
+        stt.update("hello");
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        let payload = daemon.timeline();
+        let events = payload["events"].as_array().unwrap();
+        assert!(!events.iter().any(|event| event["name"] == "segment_final"));
+        let token = payload["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|token| token["text"].as_str().unwrap_or("").trim() == "hello")
+            .expect("first token recorded");
+        assert_eq!(token["tag"], json!("prose"));
+        assert!(std::fs::read_to_string(&wtype_log)
+            .unwrap_or_default()
+            .contains("hello"));
+
+        assert_eq!(daemon.command("end-paragraph", Map::new())["ok"], json!(true));
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        capture.emit(1280);
+        stt.update("hello world");
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        let payload = daemon.timeline();
+        let events = payload["events"].as_array().unwrap();
+        let finals: Vec<_> = events
+            .iter()
+            .filter(|event| event["name"] == "segment_final")
+            .collect();
+        assert_eq!(finals.len(), 1, "{events:?}");
+        assert_eq!(finals[0]["at_sample"], json!(8000));
+        assert_eq!(finals[0]["data"]["tag"], json!("prose"));
+        assert_eq!(finals[0]["data"]["text"], json!("hello"));
+        assert_eq!(finals[0]["data"]["paragraph_end"], json!(true));
+        assert_eq!(finals[0]["data"]["next_tag"], json!("prose"));
+
+        // Switch tag mid-session, speak, then stop: reset returns to prose
+        // without playing another prose cue.
+        assert_eq!(daemon.tag("thought")["ok"], json!(true));
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        capture.emit(1280);
+        stt.update("hello world aside");
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        assert_eq!(daemon.session_toggle()["ok"], json!(true));
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        stt.final_text("hello world aside");
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        assert_eq!(daemon.status()["state"], json!("idle"));
+        assert_eq!(daemon.status()["tag"], json!("prose"));
+        let payload = daemon.timeline();
+        let events = payload["events"].as_array().unwrap();
+        let finals: Vec<_> = events
+            .iter()
+            .filter(|event| event["name"] == "segment_final")
+            .collect();
+        assert!(finals.iter().all(|event| event["data"]["tag"] == json!("prose")
+            || event["data"]["tag"] == json!("thought")));
+        assert!(finals.iter().all(|event| {
+            event["data"]["text"].as_str().unwrap_or("").trim() != ""
+                || event["data"]["tag"] != Value::Null
+        }));
+
+        let calls = std::fs::read_to_string(&player_log).unwrap_or_default();
+        let prose_cues = calls
+            .lines()
+            .filter(|line| line.ends_with("/prose.wav"))
+            .count();
+        assert_eq!(prose_cues, 1, "player calls: {calls:?}");
+        let thought_cues = calls
+            .lines()
+            .filter(|line| line.ends_with("/thought.wav"))
+            .count();
+        assert_eq!(thought_cues, 1, "player calls: {calls:?}");
+        let paragraph_cues = calls
+            .lines()
+            .filter(|line| line.ends_with("/paragraph.wav"))
+            .count();
+        assert_eq!(paragraph_cues, 1, "player calls: {calls:?}");
+
+        // Marker command still logs and types with the default plugin set.
+        assert_eq!(daemon.command("marker", Map::new())["ok"], json!(true));
+        assert!(dispatcher.drain(Duration::from_secs(5)));
+        let markers = std::fs::read_to_string(&config.markers_path).unwrap_or_default();
+        assert!(
+            markers.lines().any(|line| {
+                line.starts_with("- [M1] ") && line.ends_with(" [prose] \u{2014} (no utterance)")
+            }),
+            "markers: {markers:?}"
+        );
+
+        daemon.close();
+        dispatcher.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

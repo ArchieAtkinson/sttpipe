@@ -287,3 +287,80 @@ fn silence_invalid_config_aborts_startup() {
         assert!(err.contains(expected), "expected {expected:?}, got {err:?}");
     }
 }
+
+#[test]
+fn silence_resets_across_multiple_sessions_and_ignores_recording_errors() {
+    let harness = Harness::new(None);
+    harness.send(session_start());
+    harness.level(0.0, 1280);
+    harness.sink.actions.lock().unwrap().clear();
+
+    let mut stop_data = JsonMap::new();
+    stop_data.insert("action".to_string(), json!("stop"));
+    harness.send(event("session_toggle", 1280, "recording", stop_data));
+    assert_eq!(
+        harness.sink.actions(),
+        vec![event_action(
+            "silence_end",
+            [
+                ("silent_ms".to_string(), json!(80.0)),
+                ("reason".to_string(), json!("session_stop")),
+            ]
+            .into_iter()
+            .collect(),
+            1280
+        )]
+    );
+    harness.sink.actions.lock().unwrap().clear();
+    harness.send(event("session_stop", 1280, "idle", JsonMap::new()));
+
+    // New session starts fresh at sample 0.
+    harness.send(session_start());
+    harness.level(0.0, 1280);
+    assert_eq!(
+        harness.sink.actions(),
+        vec![event_action("silence_start", JsonMap::new(), 0)]
+    );
+    harness.sink.actions.lock().unwrap().clear();
+
+    // A stt-final error while recording does not end silence detection.
+    harness.send(event(
+        "error",
+        1280,
+        "recording",
+        [("source".to_string(), json!("stt-final"))]
+            .into_iter()
+            .collect(),
+    ));
+    harness.level(0.0, 5120);
+    assert_eq!(
+        harness.sink.actions(),
+        vec![event_action(
+            "silence_tick",
+            [("silent_ms".to_string(), json!(250.0))]
+                .into_iter()
+                .collect(),
+            4000
+        )]
+    );
+    harness.sink.actions.lock().unwrap().clear();
+
+    // A fatal idle error clears the active stretch without emitting end.
+    harness.send(event("error", 5120, "idle", JsonMap::new()));
+    assert!(harness.sink.actions().is_empty());
+    harness.level(0.0, 6400);
+    assert!(harness.sink.actions().is_empty());
+}
+
+#[test]
+fn silence_ignores_levels_before_session_start_event_on_restart() {
+    let harness = Harness::new(None);
+    harness.level(0.0, 1280);
+    assert!(harness.sink.actions().is_empty());
+    harness.send(session_start());
+    harness.level(0.0, 1280);
+    assert_eq!(
+        harness.sink.actions(),
+        vec![event_action("silence_start", JsonMap::new(), 0)]
+    );
+}

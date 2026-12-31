@@ -136,7 +136,7 @@ local function flush_text(steps, pending)
   end
 end
 
-local function handle_command_steps(steps, name, args)
+local function handle_command_steps(steps, name, args, log_unknown)
   if name == "jumplist" then
     add_jumplist_steps(steps)
     return true
@@ -145,7 +145,9 @@ local function handle_command_steps(steps, name, args)
     add_marker_steps(steps, args and args.number)
     return true
   end
-  vb.log("unsupported plugin command: " .. tostring(name))
+  if log_unknown then
+    vb.log("unsupported plugin command: " .. tostring(name))
+  end
   return false
 end
 
@@ -179,7 +181,9 @@ local function on_ops(ops)
       end
     elseif kind == "command" then
       flush_text(steps, pending)
-      handle_command_steps(steps, op.name, op.args)
+      -- Generic plugin commands pass through every consumer's on_ops; ignore
+      -- ones this plugin does not act on instead of logging noise.
+      handle_command_steps(steps, op.name, op.args, false)
     else
       vb.log("unsupported output op: " .. tostring(kind))
     end
@@ -192,7 +196,7 @@ local function on_command(name, args)
   if name == "jumplist" or name == "type_marker" then
     if not failed then
       local steps = {}
-      handle_command_steps(steps, name, args)
+      handle_command_steps(steps, name, args, true)
       execute(steps)
     end
     return true

@@ -106,6 +106,7 @@ fn detect_roles(table: &Table) -> mlua::Result<PluginRoles> {
     let has_formatter = table_has_function(table, "format")?;
     let has_consumer = table_has_function(table, "on_ops")?
         || table_has_function(table, "on_event")?
+        || table_has_function(table, "on_level")?
         || table_has_function(table, "on_command")?
         || table_has_function(table, "on_job")?
         || table_has_function(table, "on_message")?;
@@ -655,5 +656,25 @@ mod tests {
         assert!(loaded[1].roles.consumer);
         assert!(embedded_source("dictation").is_some());
         assert!(embedded_source("silence").is_some());
+    }
+
+    #[test]
+    fn on_level_only_plugin_is_detected_as_consumer() {
+        let dir = temp_dir("on-level-role");
+        let (log, _) = capture_logs();
+        write_plugin(
+            &dir,
+            "level_only",
+            r#"
+            return {
+              on_level = function(level, at_sample) end,
+            }
+            "#,
+        );
+        let loaded = load_plugins(&config_for(&dir, &["level_only"]), log).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].roles.consumer);
+        assert!(!loaded[0].roles.transformer);
+        assert!(!loaded[0].roles.formatter);
     }
 }

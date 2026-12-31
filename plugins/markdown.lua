@@ -138,6 +138,8 @@ local function on_event(event)
   local kind = event.event
   if kind == "session_start" then
     stopping = false
+  elseif kind == "session_stop" then
+    stopping = false
   elseif kind == "session_toggle" then
     local action = event.data and event.data.action
     if action == "start" then

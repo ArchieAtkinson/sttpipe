@@ -51,6 +51,8 @@ pub struct Event {
     pub tag: Option<Tag>,
     pub data: Map<String, Value>,
     pub timeline: Value,
+    /// Toolkit session generation; used to drop stale plugin actions.
+    pub session: u64,
 }
 
 impl Event {
@@ -69,6 +71,7 @@ impl Event {
             tag: tag.into(),
             data,
             timeline,
+            session: 0,
         }
     }
 
@@ -134,6 +137,11 @@ pub trait CoreSink: Send + Sync {
     /// Raw audio level updates while recording, delivered to consumer plugins
     /// that opt in with `on_level(level, at_sample)`.
     fn level(&self, _level: f32, _at_sample: i64) {}
+    /// Waits for plugins to apply session-start event actions. Default sinks
+    /// (tests and synchronous embedders) complete immediately.
+    fn flush_plugin_events(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

@@ -127,7 +127,7 @@ local function on_event(event)
     end
     return nil
   end
-  if kind == "session_stop" or kind == "error" then
+  if kind == "session_stop" or (kind == "error" and event.state == "idle") then
     reset()
   end
   return nil

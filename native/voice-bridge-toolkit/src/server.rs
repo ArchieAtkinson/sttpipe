@@ -383,6 +383,10 @@ impl CoreSink for BroadcastSink {
     fn level(&self, level: f32, at_sample: i64) {
         self.inner.level(level, at_sample);
     }
+
+    fn flush_plugin_events(&self) -> bool {
+        self.inner.flush_plugin_events()
+    }
 }
 
 pub struct Server {

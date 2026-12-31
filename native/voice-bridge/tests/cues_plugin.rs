@@ -137,6 +137,15 @@ fn event(name: &str, tag: Tag, data: JsonMap<String, JsonValue>) -> Event {
     Event::lifecycle(name, 0, "recording", tag, data, json!({}))
 }
 
+fn event_with_state(
+    name: &str,
+    state: &str,
+    tag: Tag,
+    data: JsonMap<String, JsonValue>,
+) -> Event {
+    Event::lifecycle(name, 0, state, tag, data, json!({}))
+}
+
 fn parse_wav(bytes: &[u8]) -> (u16, u16, u32, u16, u16, usize, i32) {
     assert!(bytes.len() >= 44, "wav too short: {}", bytes.len());
     assert_eq!(&bytes[0..4], b"RIFF");
@@ -441,4 +450,35 @@ fn cues_ignores_legacy_top_level_tag_cues() {
     dispatcher.close();
     assert!(!cue_dir.join("note.wav").exists());
     assert!(player_calls(&player_log).is_empty());
+}
+
+#[test]
+fn cues_ignores_idle_tag_events_for_silent_resets() {
+    let dir = temp_dir("idle-tag");
+    let harness = Harness::with_fake_player(&dir);
+    let mut data = JsonMap::new();
+    data.insert("name".to_string(), json!("prose"));
+    harness.send(event("tag", Tag::prose(), data.clone()));
+    assert_eq!(harness.calls().len(), 1, "recording tag cue still plays");
+
+    let mut stop = JsonMap::new();
+    stop.insert("action".to_string(), json!("stop"));
+    harness.send(event_with_state(
+        "session_toggle",
+        "recording",
+        Tag::prose(),
+        stop,
+    ));
+    harness.send(event_with_state(
+        "session_stop",
+        "idle",
+        Tag::prose(),
+        JsonMap::new(),
+    ));
+    harness.send(event_with_state("tag", "idle", Tag::prose(), data));
+    assert_eq!(
+        harness.calls().len(),
+        1,
+        "idle tag reset must not play another cue"
+    );
 }

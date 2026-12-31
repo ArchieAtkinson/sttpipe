@@ -376,6 +376,12 @@ impl ActionSink for DaemonActions {
         }
     }
 
+    fn apply_for_session(&self, session: u64, actions: Vec<Action>) {
+        if let Some(daemon) = self.upgrade() {
+            daemon.apply_actions_for_session(session, actions);
+        }
+    }
+
     fn fatal(&self, message: String) {
         if let Some(daemon) = self.upgrade() {
             // A transformer callback runs while the daemon lock is held, so

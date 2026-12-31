@@ -218,7 +218,7 @@ local function on_event(event)
     end
   elseif kind == "tag" then
     local name = event.data and event.data.name
-    if type(name) == "string" and TONE_SPECS[name] ~= nil then
+    if state ~= "idle" and type(name) == "string" and TONE_SPECS[name] ~= nil then
       play(name)
     end
   elseif kind == "error" then

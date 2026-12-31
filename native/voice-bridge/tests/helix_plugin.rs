@@ -405,3 +405,31 @@ fn helix_wtype_failure_marks_fatal() {
         strs(&[&["--", "one"], &["-k", "Return"]])
     );
 }
+
+#[test]
+fn helix_silently_ignores_generic_commands_in_ops() {
+    let dir = temp_dir("generic-ops-commands");
+    let (script, log_path) = write_fake_wtype(&dir, None);
+    let (log, logs) = capture_logs();
+    let config = config_for(&dir, &script, 0);
+    let plugin = load_plugin(&config, "helix", log).unwrap();
+    let lua = plugin.host.lua();
+    let on_ops: mlua::Function = plugin.table.get("on_ops").unwrap();
+    let ops: mlua::Value = lua
+        .to_value(&json!([
+            {"op": "command", "name": "marker", "args": {}},
+            {"op": "command", "name": "end-paragraph", "args": {}},
+            {"op": "append", "segment": 0, "text": "typed"},
+        ]))
+        .unwrap();
+    on_ops.call::<()>(ops).unwrap();
+    assert_eq!(
+        argv(&read_calls(&log_path)),
+        strs(&[&["--", "typed"]])
+    );
+    let logs = logs.lock().unwrap();
+    assert!(
+        !logs.iter().any(|line| line.contains("unsupported plugin command")),
+        "logs: {logs:?}"
+    );
+}

@@ -16,15 +16,22 @@ use crate::stream::{Action, CoreSink, Event, OutputOp};
 pub enum Message {
     Ops(Vec<OutputOp>),
     Event(Event),
-    Level { level: f32, at_sample: i64 },
+    Level { level: f32, at_sample: i64, session: u64 },
     Command { name: String, args: JsonValue },
     JobDone { job: Job, result: JobResult },
     PluginMessage { from: String, message: JsonValue },
+    Barrier { signal: Arc<BarrierSignal> },
     Shutdown,
 }
 
 pub trait ActionSink: Send + Sync {
     fn apply(&self, actions: Vec<Action>);
+    /// Applies actions returned while handling a message from `session`.
+    /// Transports that track session generations override this to drop stale
+    /// actions; simple test sinks can keep the default.
+    fn apply_for_session(&self, _session: u64, actions: Vec<Action>) {
+        self.apply(actions);
+    }
     fn fatal(&self, message: String);
 }
 
@@ -148,6 +155,40 @@ impl WorkerQueue {
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
+pub struct BarrierSignal {
+    remaining: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl BarrierSignal {
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: Mutex::new(count),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn arrive(&self) {
+        let mut remaining = self.remaining.lock().unwrap();
+        *remaining = remaining.saturating_sub(1);
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut remaining = self.remaining.lock().unwrap();
+        while *remaining > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self.cv.wait_timeout(remaining, deadline - now).unwrap();
+            remaining = guard;
+        }
+        true
+    }
+}
+
 struct FinishSignal {
     done: Mutex<bool>,
     cv: Condvar,
@@ -269,10 +310,13 @@ impl ConsumerWorker {
                         }
                         other => other,
                     };
-                    let result = if ctx.disabled {
-                        Ok(())
-                    } else {
-                        ctx.process_message(message)
+                    let result = match &message {
+                        Message::Barrier { signal } => {
+                            signal.arrive();
+                            Ok(())
+                        }
+                        _ if ctx.disabled => Ok(()),
+                        _ => ctx.process_message(message),
                     };
                     if let Err(err) = result {
                         if !ctx.disabled {
@@ -331,7 +375,7 @@ struct WorkerCtx {
 impl WorkerCtx {
     fn process_message(&mut self, message: Message) -> Result<(), String> {
         match message {
-            Message::Shutdown => Ok(()),
+            Message::Shutdown | Message::Barrier { .. } => Ok(()),
             Message::Ops(ops) => {
                 let Some(callback) = self.on_ops.clone() else {
                     return Ok(());
@@ -348,15 +392,20 @@ impl WorkerCtx {
                 let Some(callback) = self.on_event.clone() else {
                     return Ok(());
                 };
+                let session = event.session;
                 let lua_event = event_to_lua(&self.lua, &event).map_err(|e| e.to_string())?;
                 self.budget.reset();
                 let value = callback
                     .call::<Value>(Value::Table(lua_event))
                     .map_err(|e| e.to_string())?;
-                self.apply_returned_actions(value)?;
+                self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())
             }
-            Message::Level { level, at_sample } => {
+            Message::Level {
+                level,
+                at_sample,
+                session,
+            } => {
                 let Some(callback) = self.on_level.clone() else {
                     return Ok(());
                 };
@@ -364,7 +413,7 @@ impl WorkerCtx {
                 let value = callback
                     .call::<Value>((level as f64, at_sample))
                     .map_err(|e| e.to_string())?;
-                self.apply_returned_actions(value)?;
+                self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())
             }
             Message::Command { name, args } => {
@@ -412,9 +461,20 @@ impl WorkerCtx {
     }
 
     fn apply_returned_actions(&self, value: Value) -> Result<(), String> {
+        self.apply_returned_actions_for_session(value, None)
+    }
+
+    fn apply_returned_actions_for_session(
+        &self,
+        value: Value,
+        session: Option<u64>,
+    ) -> Result<(), String> {
         let actions = parse_actions(&self.lua, value)?;
         if !actions.is_empty() {
-            self.actions.apply(actions);
+            match session {
+                Some(session) => self.actions.apply_for_session(session, actions),
+                None => self.actions.apply(actions),
+            }
         }
         Ok(())
     }
@@ -478,6 +538,7 @@ fn event_to_lua(lua: &Lua, event: &Event) -> mlua::Result<Table> {
 
 pub struct Dispatcher {
     workers: Vec<ConsumerWorker>,
+    session: std::sync::atomic::AtomicU64,
 }
 
 impl Dispatcher {
@@ -486,7 +547,10 @@ impl Dispatcher {
             .into_iter()
             .map(|consumer| ConsumerWorker::spawn(consumer, actions.clone(), log.clone()))
             .collect();
-        Self { workers }
+        Self {
+            workers,
+            session: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     pub fn command(&self, name: &str, args: JsonValue) {
@@ -513,6 +577,21 @@ impl Dispatcher {
             }
         }
         true
+    }
+
+    /// Waits until every consumer worker has processed messages queued before
+    /// this call, including any stdout actions they returned.
+    pub fn flush_plugin_events(&self) -> bool {
+        if self.workers.is_empty() {
+            return true;
+        }
+        let signal = Arc::new(BarrierSignal::new(self.workers.len()));
+        for worker in &self.workers {
+            worker
+                .queue
+                .enqueue(Message::Barrier { signal: Arc::clone(&signal) });
+        }
+        signal.wait(CLOSE_WAIT)
     }
 
     pub fn close(&self) {
@@ -561,17 +640,31 @@ impl CoreSink for Dispatcher {
     }
 
     fn event(&self, event: Event) {
+        use std::sync::atomic::Ordering;
+        self.session.store(event.session, Ordering::SeqCst);
         for worker in &self.workers {
             worker.queue.enqueue(Message::Event(event.clone()));
         }
     }
 
     fn level(&self, level: f32, at_sample: i64) {
+        use std::sync::atomic::Ordering;
+        let session = self.session.load(Ordering::SeqCst);
         for worker in &self.workers {
             if worker.accepts_level() {
-                worker.queue.enqueue(Message::Level { level, at_sample });
+                worker
+                    .queue
+                    .enqueue(Message::Level {
+                        level,
+                        at_sample,
+                        session,
+                    });
             }
         }
+    }
+
+    fn flush_plugin_events(&self) -> bool {
+        Dispatcher::flush_plugin_events(self)
     }
 }
 
