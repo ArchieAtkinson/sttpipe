@@ -2,13 +2,13 @@ local vb = require("voice_bridge")
 
 local config = vb.config
 
-local DEFAULT_GUARD = "zulu"
+local DEFAULT_GUARD = "vex"
 local DEFAULT_PHRASES = {
-  marker = "marker",
-  paragraph = "paragraph",
-  prose = "prose",
-  comment = "comment",
-  thought = "thought",
+  marker = { "mark", "marker" },
+  paragraph = { "blank", "paragraph", "para" },
+  prose = { "norm", "text", "prose", "pros" },
+  comment = { "note", "comment" },
+  thought = { "thought", "think" },
 }
 
 local ALLOWED_PHRASE_KEYS = {
@@ -77,8 +77,12 @@ end
 local function parse_config(raw)
   local guard = DEFAULT_GUARD
   local phrases = {}
-  for action, phrase in pairs(DEFAULT_PHRASES) do
-    phrases[action] = { phrase_words(phrase) }
+  for action, defaults in pairs(DEFAULT_PHRASES) do
+    local sequences = {}
+    for _, phrase in ipairs(defaults) do
+      sequences[#sequences + 1] = phrase_words(phrase)
+    end
+    phrases[action] = sequences
   end
 
   if raw ~= nil then

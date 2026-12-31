@@ -314,7 +314,7 @@ mod tests {
         assert!(loaded[0].roles.transformer);
         assert!(!loaded[0].roles.consumer);
         assert!(!loaded[0].roles.formatter);
-        assert!(embedded_source("commands").unwrap().contains("zulu"));
+        assert!(embedded_source("commands").unwrap().contains("vex"));
     }
 
     #[test]

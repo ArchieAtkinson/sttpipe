@@ -2,7 +2,7 @@
 
 A local streaming voice layer for tagged dictation into Helix, shipped as a single Rust binary with Lua plugins. During a voice-bridge session the daemon captures the microphone, runs **Nemotron Speech Streaming English 0.6B** through transcribe.cpp, types committed text as you speak, and inserts **prose**, **thought**, **comment** and numbered markers. Nemotron is cache-aware, so every chunk processes only new audio instead of re-encoding a long left window. Parakeet Unified remains available as a buffered mode.
 
-No cloud service, no LLM, and no spoken command mode by default. The optional bundled `commands` plugin adds deterministic spoken commands such as "zulu marker" and "zulu paragraph" (see [Spoken commands](#spoken-commands)).
+No cloud service, no LLM, and no spoken command mode by default. The optional bundled `commands` plugin adds deterministic spoken commands such as "vex mark" and "vex blank" (see [Spoken commands](#spoken-commands)).
 
 ## How it works
 
@@ -272,27 +272,31 @@ Default vocabulary (case and surrounding punctuation ignored):
 
 | Spoken tokens | Action |
 |---|---|
-| `zulu marker` | runs the `marker` custom command; `markdown` allocates `[Mn]`, logs it and Helix types it |
-| `zulu paragraph` | `end-paragraph` (blank line, back to prose) |
-| `zulu prose` / `zulu comment` / `zulu thought` | `tag <name>` |
+| `vex mark` / `vex marker` | runs the `marker` custom command; `markdown` allocates `[Mn]`, logs it and Helix types it |
+| `vex blank` / `vex paragraph` / `vex para` | `end-paragraph` (blank line, back to prose) |
+| `vex norm` / `vex text` / `vex prose` / `vex pros` | `tag prose` |
+| `vex note` / `vex comment` | `tag comment` |
+| `vex thought` / `vex think` | `tag thought` |
+
+The short one-syllable words are the defaults; the longer alternatives are kept as aliases so `prose`/`pros`, `marker`, `paragraph` and `comment` still work.
 
 The guard word may appear anywhere; only `guard + phrase` is consumed. Ordinary sentences pass through unchanged ("Put a new paragraph over there."). The guard is held until the next token; on a phrase mismatch all held tokens are released in order. `flush` (segment end) releases held tokens without triggering.
 
 ```toml
 [commands]
-guard = "zulu"
+guard = "vex"
 
 [commands.phrases]
-marker = ["marker"]
-paragraph = ["paragraph"]
-prose = ["prose"]
-comment = ["comment"]
-thought = ["thought"]
+marker = ["mark", "marker"]
+paragraph = ["blank", "paragraph", "para"]
+prose = ["norm", "text", "prose", "pros"]
+comment = ["note", "comment"]
+thought = ["thought", "think"]
 ```
 
 Phrases are lists of alternatives; multi-word phrases are allowed (for example `paragraph = ["new paragraph"]`), and unspecified keys keep their defaults. One command phrase may not be a prefix of another; ambiguous phrases, an empty guard, empty phrase lists and unknown keys abort startup through the plugin's `validate(config)`.
 
-**Boundary timing and held words.** A spoken command is recognised when its final word is committed by streaming STT, roughly 0.5-1 s after speech. The resulting action applies at the current capture sample, not retroactively at the token timestamp, so the boundary can land after you have already started the next words. Tokens committed after the command in the old segment are held by the plugin and released into the next segment once it starts (or when that segment finishes, if you stop talking). So text spoken after `zulu marker`, `zulu paragraph` or `zulu thought` is typed after the marker, after the paragraph break or under the new tag. `zulu marker` is routed through the `markdown` consumer worker, so its boundary is asynchronous; the held tokens also keep later words from racing ahead of it. No pause is required; the cue tone is the confirmation. If a tag command names the tag already active, no boundary is created and following text is not held. Sample-accurate triggers would still need a core change (token-timestamp boundaries plus audio lookback) and are not implemented.
+**Boundary timing and held words.** A spoken command is recognised when its final word is committed by streaming STT, roughly 0.5-1 s after speech. The resulting action applies at the current capture sample, not retroactively at the token timestamp, so the boundary can land after you have already started the next words. Tokens committed after the command in the old segment are held by the plugin and released into the next segment once it starts (or when that segment finishes, if you stop talking). So text spoken after `vex mark`, `vex blank` or `vex think` is typed after the marker, after the paragraph break or under the new tag. `vex mark` is routed through the `markdown` consumer worker, so its boundary is asynchronous; the held tokens also keep later words from racing ahead of it. No pause is required; the cue tone is the confirmation. If a tag command names the tag already active, no boundary is created and following text is not held. Sample-accurate triggers would still need a core change (token-timestamp boundaries plus audio lookback) and are not implemented.
 
 Caveats: timeline events and hooks still record the raw STT tokens in the segment they arrived in, and marker log text comes from the raw `segment_final` text, so spoken command words (and words moved into the next segment) remain in those records even though typed text is placed differently. The parser's `command` action does not emit the `command` lifecycle event; the cue is the acknowledgement.
 
@@ -311,7 +315,7 @@ Caveats: timeline events and hooks still record the raw STT tokens in the segmen
 - Session: talk key starts capture, speak and watch committed text appear when `live_typing = true`, then talk key ends the paragraph and goes idle.
 - Mixed paragraph: prose → thought key → speak → `prose` key → speak → `end-paragraph` produces `prose *thought* prose` on one line with a blank line after, without stopping capture.
 - Marker: while recording, `Mod+Alt+M` finishes prior text, types `[M1] `, saves the spot in Helix's jumplist (`Space j`), logs the segment text and continues under the same tag; while idle it writes `[M1] ` immediately.
-- Spoken commands (with `commands` enabled): say `zulu marker` (continue talking if you like) and hear the marker tone; already-started following words appear after `[Mn] `. Same for `zulu paragraph` and `zulu thought`; ordinary sentences containing those words type unchanged.
+- Spoken commands (with `commands` enabled): say `vex mark` (continue talking if you like) and hear the marker tone; already-started following words appear after `[Mn] `. Same for `vex blank` and `vex think`; ordinary sentences containing those words type unchanged.
 - Cues for prose/comment/thought/marker/error are distinct. A worker/capture failure shows the error tone and returns to idle.
 - Overlay: starts offline without the daemon, reconnects when it appears, follows recording/idle and tag changes, shows a moving input meter only while recording, and leaves keyboard focus and clicks with Helix.
 
