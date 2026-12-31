@@ -15,8 +15,8 @@ if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$
 fi
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-versions=$(cargo metadata --no-deps --manifest-path "$root/native/Cargo.toml" --format-version 1 \
-  | jq -r '.packages[].version' | sort -u)
+versions=$(cargo metadata --locked --manifest-path "$root/native/Cargo.toml" --format-version 1 \
+  | jq -r '.packages[] | select(.source == null) | .version' | sort -u)
 count=$(printf '%s\n' "$versions" | sed '/^$/d' | wc -l | tr -d ' ')
 expected=${tag#v}
 if [ "$count" -ne 1 ]; then

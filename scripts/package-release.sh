@@ -41,6 +41,7 @@ cp -R "$root/plugins" "$main/plugins"
 vulkan="$work/$vulkan_name"
 mkdir -p "$vulkan/bin"
 cp "$vulkan_worker" "$vulkan/bin/voice-bridge-stt-worker"
+cp "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$vulkan/"
 
 tar -C "$work" -czf "$outdir/$main_name.tar.gz" "$main_name"
 tar -C "$work" -czf "$outdir/$vulkan_name.tar.gz" "$vulkan_name"

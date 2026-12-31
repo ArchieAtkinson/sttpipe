@@ -311,7 +311,7 @@ Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by e
 Pushing a tag `vX.Y.Z` whose version matches `[workspace.package] version` in `native/Cargo.toml` runs the release workflow and publishes a GitHub Release with:
 
 - `voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`: `bin/voice-bridge`, `bin/voice-bridge-stt-worker` (CPU worker), the bundled `plugins/*.lua`, README, docs, and both license files.
-- `voice-bridge-stt-worker-vX.Y.Z-x86_64-unknown-linux-gnu-vulkan.tar.gz`: the Vulkan worker as `bin/voice-bridge-stt-worker`; install it next to `voice-bridge` in place of the CPU worker, or point `stt_worker_bin` at it.
+- `voice-bridge-stt-worker-vX.Y.Z-x86_64-unknown-linux-gnu-vulkan.tar.gz`: the Vulkan worker as `bin/voice-bridge-stt-worker`, plus README and license files; install it next to `voice-bridge` in place of the CPU worker, or point `stt_worker_bin` at it.
 - `SHA256SUMS`.
 
 ```sh
@@ -323,12 +323,18 @@ install -Dm755 voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu/bin/voice-bridge-stt
 
 The release binaries are built on Ubuntu 24.04 x86_64 and require glibc 2.39 or newer, plus the runtime tools listed under Requirements (PipeWire, `wtype`, and Wayland). The bundled plugins are embedded in the binary; the tarball's `plugins/` directory is there if you want to copy them into `plugin_dir` to customise. Nix users can build the flake instead (`nix build .#voice-bridge`), which supports `x86_64-linux` and `aarch64-linux`.
 
-To cut a release, bump `[workspace.package] version` in `native/Cargo.toml`, commit, then tag and push:
+To cut a release, bump `[workspace.package] version` in `native/Cargo.toml`, refresh `native/Cargo.lock`, commit both, then tag and push:
 
 ```sh
+cargo metadata --manifest-path native/Cargo.toml --format-version 1 >/dev/null
+git add native/Cargo.toml native/Cargo.lock
+git commit -m "release: vX.Y.Z"
 git tag -a vX.Y.Z -m "voice-bridge vX.Y.Z"
+git push
 git push origin vX.Y.Z
 ```
+
+The release `verify` job fails if the tag, workspace version, and `native/Cargo.lock` disagree.
 
 CI (`.github/workflows/ci.yml`) runs formatting, clippy, workspace tests, and `nix flake check --no-build` on pull requests and `main`. `just ci` runs the same Rust checks locally; `.venv/bin/pytest tests/integration -m integration` is local-only and not run in CI. `just release-check vX.Y.Z` verifies a tag against the workspace version before you push it.
 
