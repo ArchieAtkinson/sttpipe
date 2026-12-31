@@ -1,6 +1,6 @@
 # voice-bridge socket protocol (v2)
 
-This is the wire reference for the toolkit's local Unix socket. It matches plugin API version 2: control and query requests return one reply, and `subscribe` turns a connection into a best-effort stream of events, tokens and output operations.
+This is the wire reference for the toolkit's local Unix socket. It matches plugin API version 2: control and query requests return one reply, and `subscribe` turns a connection into a best-effort stream of events, tokens and output operations. Limits: 64 KiB request lines, 64 concurrent connections, a 256-message per-subscriber queue and a 250 ms subscriber write timeout.
 
 ## Transport and framing
 
@@ -31,18 +31,18 @@ A status reply has:
   "tag": "prose",
   "input_level": 0.123,
   "display": {
-    "cues.active": {"type": "badge", "text": "prose"}
+    "myplugin.mode": {"type": "badge", "text": "prose"}
   }
 }
 ```
 
-`state` is `"idle"` or `"recording"`. `tag` is the active opaque tag string or `null` when no tag is active. `input_level` is the current raw input level rounded to three decimals (0 while idle). `display` is the same map as the `display` reply's `items`.
+`state` is `"idle"` or `"recording"` (errors stop the session and report `idle` with an `error` event). `tag` is the active opaque tag string or `null` when no tag is active. `input_level` is the current smoothed input level (0–1) rounded to three decimals, and is 0 while idle. `display` is the same map as the `display` reply's `items`.
 
 ### Display items
 
-Plugins publish named items through the Lua host (`voice_bridge.display(name, item)`). The toolkit namespaces each key as `<plugin>.<name>`; plugin and item names are 1 to 64 ASCII letters, digits, `_` or `-` and cannot contain `.`. Publishing the same name replaces the item; publishing `nil` removes it. Only the owning plugin can write or clear its namespace.
+Plugins publish named items through the Lua host (`voice_bridge.display(name, item)`). The toolkit namespaces each key as `<plugin>.<name>`; plugin and item names are 1 to 64 ASCII letters, digits, `_` or `-` and cannot contain `.`. Publishing the same name replaces the item; publishing `nil` removes it. Only the owning plugin can write or clear its namespace. Invalid names and item shapes are rejected with a Lua error (which disables the calling plugin role if raised from a callback).
 
-Supported item primitives:
+Supported item primitives (extra fields are rejected):
 
 | `type` | Additional fields | Meaning |
 |---|---|---|
@@ -63,7 +63,7 @@ Request `{"cmd":"subscribe"}` for all streams, or pass `"topics"` containing any
 {"ok":true,"topics":["events","tokens","output"]}
 ```
 
-After the acknowledgement the server sends selected messages as they occur until the client disconnects. There is no replay and no resubscribe on the same connection; reconnect and re-query `status`/`timeline`/`display` for current state. A subscribe connection must stay open in both directions: the server detects disconnect by reading from its end, so a client that half-closes its write side (for example `shutdown(SHUT_WR)`) after sending `subscribe` is treated as disconnected and the subscription ends.
+After the acknowledgement the server sends selected messages as they occur until the client disconnects. Further request lines sent on that connection are read and ignored; there is no replay and no resubscribe on the same connection. Reconnect and re-query `status`/`timeline`/`display` for current state. A subscribe connection must stay open in both directions: the server detects disconnect by reading from its end, so a client that half-closes its write side (for example `shutdown(SHUT_WR)`) after sending `subscribe` is treated as disconnected and the subscription ends.
 
 ### Stream messages
 
@@ -116,7 +116,7 @@ Every stream message has a `"type"` field selecting its shape.
 
 Subscription delivery is best-effort and must never delay dictation, capture, STT or plugin workers. A publish constructs one `Value` message, shares it by reference count (`Arc`) across selected subscribers, and takes the broadcaster's subscriber-list lock briefly plus each selected subscriber's queue lock briefly to enqueue a handle. It never performs socket I/O or waits on a client; JSON serialization and socket writes happen on the subscriber's own connection thread.
 
-Each subscriber has a bounded outbound queue (default capacity 256 messages). Events, tokens and outputs are enqueued when selected by the subscriber's topics. If a subscriber's queue is full because it is not reading, the toolkit clears and drops that subscriber and closes its connection; publishing continues immediately for everyone else. A subscription socket write that stalls longer than 250 ms is also treated as a failed client and closed. There is no infinite buffering, no blocking write on publish, and no per-subscriber replay.
+Each subscriber has a bounded outbound queue (default capacity 256 messages). Events, tokens and outputs are enqueued when selected by the subscriber's topics. If a subscriber's queue is full because it is not reading, the toolkit clears and drops that subscriber and closes its connection; publishing continues immediately for everyone else. A subscription socket write that stalls longer than 250 ms is also treated as a failed client and closed. There is no infinite buffering, no blocking write on publish, and no per-subscriber replay. The broadcaster never waits on a subscriber's socket or queue, so a slow or stalled client cannot delay dictation, capture, STT or plugin workers.
 
 ## Example session
 
