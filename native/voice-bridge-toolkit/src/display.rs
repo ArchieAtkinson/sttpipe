@@ -152,6 +152,11 @@ impl DisplayStore {
     }
 }
 
+/// Validates a plugin name against the same identifier rules used for display namespaces.
+pub fn validate_plugin_name(value: &str) -> Result<(), String> {
+    validate_identifier("plugin name", value).map(|_| ())
+}
+
 fn validate_identifier(kind: &str, value: &str) -> Result<String, String> {
     if value.is_empty() || value.len() > 64 {
         return Err(format!("{kind} must be 1..=64 characters"));

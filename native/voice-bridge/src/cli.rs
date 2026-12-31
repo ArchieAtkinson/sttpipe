@@ -287,7 +287,12 @@ pub fn run(argv: Vec<String>, env: &Env) -> i32 {
             }
         },
         Command::SessionToggle => send_simple(&config, "session-toggle", Map::new()),
-        Command::EndParagraph => send_simple(&config, "end-paragraph", Map::new()),
+        Command::EndParagraph => {
+            let mut fields = Map::new();
+            fields.insert("name".to_string(), Value::String("end-paragraph".to_string()));
+            fields.insert("args".to_string(), Value::Object(Map::new()));
+            send_simple(&config, "command", fields)
+        }
         Command::Status => send_simple(&config, "status", Map::new()),
         Command::Tag(name) => {
             let mut fields = Map::new();
@@ -634,7 +639,6 @@ fn dispatch_request(daemon: &Daemon, request: Value) -> Value {
             daemon.tag(&name)
         }
         "session-toggle" => daemon.session_toggle(),
-        "end-paragraph" => daemon.command("end-paragraph", Map::new()),
         "status" => daemon.status(),
         "timeline" => daemon.timeline(),
         "display" => daemon.display(),
@@ -1027,6 +1031,136 @@ mod tests {
                 name: "marker".to_string(),
                 args: expected_args,
             }
+        );
+    }
+
+    struct NullCapture;
+
+    impl Capture for NullCapture {
+        fn start(
+            &mut self,
+            _on_frame: Box<dyn Fn(AudioFrame) + Send>,
+            _on_error: Box<dyn Fn(String) + Send>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    struct NullSink;
+
+    impl CoreSink for NullSink {
+        fn output(&self, _op: voice_bridge_toolkit::stream::OutputOp) {}
+
+        fn event(&self, _event: voice_bridge_toolkit::stream::Event) {}
+    }
+
+    fn test_daemon() -> (Arc<Daemon>, Arc<DisplayStore>) {
+        let log: LogFn = Arc::new(|_| {});
+        let display = Arc::new(DisplayStore::new());
+        let config = voice_bridge_toolkit::dictation::CoreConfig {
+            socket_path: PathBuf::from("/tmp/unused-voice-bridge.sock"),
+            capture_bin: "pw-record".to_string(),
+            capture_target: None,
+            stt_worker_bin: "stt-worker".to_string(),
+            model_path: PathBuf::from("/tmp/model"),
+            stt_stream_mode: voice_bridge_toolkit::dictation::SttStreamMode::CacheAware,
+            stt_att_right: 6,
+            stt_feed_ms: 20,
+            stt_left_ms: 5600,
+            stt_chunk_ms: 1040,
+            stt_right_ms: 1040,
+            stt_backend: "auto".to_string(),
+            stt_perf_log: false,
+            stream_output: true,
+            silence_threshold: 0.05,
+            silence_tick_ms: 250,
+        };
+        let pipeline = TextPipeline::new(Vec::new(), log.clone());
+        let formatter: Arc<dyn Formatter> = Arc::new(FormatterChain::plain());
+        let stt_log = log.clone();
+        let stt = SttProcess::new(vec!["/bin/false".to_string()], stt_log);
+        let factory_log = log.clone();
+        let factory: Box<dyn Fn() -> SttProcess + Send> =
+            Box::new(move || SttProcess::new(vec!["/bin/false".to_string()], factory_log.clone()));
+        let daemon = Daemon::new(
+            config,
+            Arc::clone(&display),
+            Box::new(NullCapture),
+            stt,
+            factory,
+            pipeline,
+            formatter,
+            Arc::new(NullSink),
+            log,
+        );
+        (daemon, display)
+    }
+
+    #[test]
+    fn dispatch_request_queries_commands_and_validation_errors() {
+        let (daemon, display) = test_daemon();
+        display
+            .publish(
+                "demo",
+                "mode",
+                Some(&serde_json::json!({"type": "badge", "text": "idle"})),
+            )
+            .unwrap();
+
+        let status = dispatch_request(&daemon, serde_json::json!({"cmd": "status"}));
+        assert_eq!(status["ok"], serde_json::json!(true));
+        assert_eq!(
+            status["display"]["demo.mode"],
+            serde_json::json!({"type": "badge", "text": "idle"})
+        );
+        let display_reply = dispatch_request(&daemon, serde_json::json!({"cmd": "display"}));
+        assert_eq!(
+            display_reply,
+            serde_json::json!({
+                "ok": true,
+                "items": {"demo.mode": {"type": "badge", "text": "idle"}}
+            })
+        );
+        let timeline = dispatch_request(&daemon, serde_json::json!({"cmd": "timeline"}));
+        assert_eq!(timeline["ok"], serde_json::json!(true));
+        assert!(timeline["events"].is_array());
+        assert!(timeline["tokens"].is_array());
+
+        assert_eq!(
+            dispatch_request(&daemon, serde_json::json!({"cmd": "command"})),
+            serde_json::json!({"ok": false, "error": "command requires a name"})
+        );
+        assert_eq!(
+            dispatch_request(&daemon, serde_json::json!({"cmd": "command", "name": ""})),
+            serde_json::json!({"ok": false, "error": "command name must not be empty"})
+        );
+        assert_eq!(
+            dispatch_request(
+                &daemon,
+                serde_json::json!({"cmd": "command", "name": "x", "args": []})
+            ),
+            serde_json::json!({"ok": false, "error": "command args must be an object"})
+        );
+        let accepted = dispatch_request(
+            &daemon,
+            serde_json::json!({"cmd": "command", "name": "x", "args": null}),
+        );
+        assert_eq!(accepted["ok"], serde_json::json!(true));
+        let timeline = daemon.timeline();
+        let command_event = timeline["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["name"] == "command")
+            .expect("generic command event");
+        assert_eq!(command_event["data"]["name"], serde_json::json!("x"));
+        assert_eq!(command_event["data"]["args"], serde_json::json!({}));
+
+        assert_eq!(
+            dispatch_request(&daemon, serde_json::json!({"cmd": "end-paragraph"})),
+            serde_json::json!({"ok": false, "error": "unknown command: end-paragraph"})
         );
     }
 }

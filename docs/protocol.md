@@ -6,18 +6,20 @@ This is the wire reference for the toolkit's local Unix socket. It matches plugi
 
 The toolkit listens on the configured `socket_path` Unix stream socket, created with mode `0600`. The wire format is newline-delimited UTF-8 JSON: every request, reply and stream message is one JSON object followed by `\n`. Clients may send more than one request on a connection; ordinary requests are handled one at a time and replies arrive in request order. A connection used for `subscribe` becomes a one-way stream until either side disconnects.
 
-Malformed JSON lines receive `{"ok":false,"error":"<parse error>"}`. Unknown commands receive `{"ok":false,"error":"unknown command: <name>"}`. A failed command or query replies with `"ok": false` and an `"error"` string. Error replies do not include `state` or other status fields unless a command failed after building a status reply.
+Request lines are capped at 64 KiB including the newline. A longer or unterminated oversized line gets `{"ok":false,"error":"request line exceeds maximum size"}` and the connection is closed. The server also caps concurrent connections (64); connections over the cap are closed without a reply. Malformed JSON on a normal request line gets `{"ok":false,"error":"<parse error>"}` and the connection stays usable for following lines. Unknown commands receive `{"ok":false,"error":"unknown command: <name>"}`.
+
+There are two error reply shapes. Protocol-level failures (malformed JSON, unknown command, invalid `subscribe` topics, command field validation before dispatch) return only `{"ok":false,"error":"..."}`. Daemon control failures (for example an empty tag, a closed daemon, or a failed session start) return a status-shaped error reply with `"ok":false`, `"error"`, and the current `state`, `tag`, `input_level` and `display` fields.
 
 ## Control and query requests
 
 | Request | Fields | Reply |
 |---|---|---|
 | `status` | `{"cmd":"status"}` | Status reply (below). |
-| `timeline` | `{"cmd":"timeline"}` | `{"ok":true,"events":[...],"tokens":[...]}` using the same shapes as the event/token stream messages. |
+| `timeline` | `{"cmd":"timeline"}` | `{"ok":true,"events":[...],"tokens":[...]}`. Timeline events have `{name, at_sample, at_ms, data}` (no `type`, `state` or `tag`). Timeline tokens have `{text, segment, tag, t0_sample, t1_sample, t0_ms, t1_ms}` (no `type`). |
 | `display` | `{"cmd":"display"}` | `{"ok":true,"items":{...}}`: plugin-published display items only. |
 | `session-toggle` | `{"cmd":"session-toggle"}` | Status reply. |
 | `tag` | `{"cmd":"tag","tag":"<name>"}` | Status reply. An empty tag is rejected. |
-| `command` | `{"cmd":"command","name":"<name>","args":{...}}` | Status reply. `name` is required and non-empty; `args` is optional and must be an object when present. Toolkit commands include `session-toggle` and `tag` (`args.name`); all other names are forwarded to plugins. |
+| `command` | `{"cmd":"command","name":"<name>","args":{...}}` | Status reply. `name` is required and non-empty; `args` is optional, `null` is accepted as `{}`, and any other non-object value is rejected. Toolkit commands include `session-toggle` and `tag` (`args.name`); all other names are forwarded to plugins. |
 | `subscribe` | `{"cmd":"subscribe","topics":["events","tokens","output"]}` | `{"ok":true,"topics":[...]}` acknowledgement, then stream messages. |
 
 A status reply has:
@@ -51,7 +53,7 @@ Supported item primitives:
 
 Example: `{"type":"meter","value":0.5}`.
 
-Lifecycle rules: plugin items are cleared for the owning plugin when that plugin role disables (callback error or action validation failure). All plugin items are also cleared on each session transition (start, stop, failure) before the corresponding lifecycle event is delivered, so a plugin may publish fresh items from its `session_start`, `session_stop` or `error` handler. Items are not persisted across daemon restarts.
+Lifecycle rules: plugin items are cleared for the owning plugin when that plugin role disables (callback error or action validation failure). All plugin items are also cleared on each session transition (start, stop, failure) before the corresponding lifecycle event is delivered, so a plugin may publish fresh items from its `session_start`, `session_stop` or `error` handler. Items are not persisted across daemon restarts. Plugin names are validated against the same identifier rules when plugins load, so an invalid plugin name fails loading instead of failing later at publish.
 
 ## Subscriptions
 
@@ -61,7 +63,7 @@ Request `{"cmd":"subscribe"}` for all streams, or pass `"topics"` containing any
 {"ok":true,"topics":["events","tokens","output"]}
 ```
 
-After the acknowledgement the server sends selected messages as they occur until the client disconnects. There is no replay and no resubscribe on the same connection; reconnect and re-query `status`/`timeline`/`display` for current state.
+After the acknowledgement the server sends selected messages as they occur until the client disconnects. There is no replay and no resubscribe on the same connection; reconnect and re-query `status`/`timeline`/`display` for current state. A subscribe connection must stay open in both directions: the server detects disconnect by reading from its end, so a client that half-closes its write side (for example `shutdown(SHUT_WR)`) after sending `subscribe` is treated as disconnected and the subscription ends.
 
 ### Stream messages
 
@@ -112,9 +114,9 @@ Every stream message has a `"type"` field selecting its shape.
 
 ## Backpressure and slow clients
 
-Subscription delivery is best-effort and must never delay dictation, capture, STT or plugin workers. Publishing takes only the subscriber's queue lock briefly and never performs socket I/O on the dictation path.
+Subscription delivery is best-effort and must never delay dictation, capture, STT or plugin workers. A publish constructs one `Value` message, shares it by reference count (`Arc`) across selected subscribers, and takes the broadcaster's subscriber-list lock briefly plus each selected subscriber's queue lock briefly to enqueue a handle. It never performs socket I/O or waits on a client; JSON serialization and socket writes happen on the subscriber's own connection thread.
 
-Each subscriber has a bounded outbound queue (default capacity 256 messages). Events, tokens and outputs are copied into the queue when selected by the subscriber's topics. If a subscriber's queue is full because it is not reading, the toolkit clears and drops that subscriber and closes its connection; publishing continues immediately for everyone else. A subscription socket write that stalls longer than 250 ms is also treated as a failed client and closed. There is no infinite buffering, no blocking write on publish, and no per-subscriber replay.
+Each subscriber has a bounded outbound queue (default capacity 256 messages). Events, tokens and outputs are enqueued when selected by the subscriber's topics. If a subscriber's queue is full because it is not reading, the toolkit clears and drops that subscriber and closes its connection; publishing continues immediately for everyone else. A subscription socket write that stalls longer than 250 ms is also treated as a failed client and closed. There is no infinite buffering, no blocking write on publish, and no per-subscriber replay.
 
 ## Example session
 

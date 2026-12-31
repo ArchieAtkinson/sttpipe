@@ -7,13 +7,17 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
 /// Default capacity of one subscriber's outbound queue, in stream messages.
 pub const SUBSCRIBER_QUEUE_CAPACITY: usize = 256;
+/// Maximum accepted length of one request line, including its newline.
+pub const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
+/// Maximum concurrent socket connections accepted before new ones are closed.
+pub const MAX_CONNECTIONS: usize = 64;
 const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub fn send_command(
@@ -133,7 +137,7 @@ fn parse_topics(value: Option<&Value>) -> Result<(SubscriptionFilter, Vec<String
 }
 
 struct SubscriberState {
-    queue: VecDeque<Value>,
+    queue: VecDeque<Arc<Value>>,
     closed: bool,
 }
 
@@ -157,7 +161,7 @@ impl Subscriber {
         }
     }
 
-    fn push(&self, message: Value, capacity: usize) -> bool {
+    fn push(&self, message: Arc<Value>, capacity: usize) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return false;
@@ -187,7 +191,7 @@ impl Subscriber {
             .closed
     }
 
-    fn next_message(&self) -> Option<Value> {
+    fn next_message(&self) -> Option<Arc<Value>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if state.closed {
@@ -267,6 +271,7 @@ impl Broadcaster {
     }
 
     fn publish(&self, topic: Topic, message: Value) {
+        let message = Arc::new(message);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let capacity = self.capacity;
         state.subscribers.retain(|subscriber| {
@@ -276,7 +281,7 @@ impl Broadcaster {
             if !subscriber.filter.accepts(topic) {
                 return true;
             }
-            subscriber.push(message.clone(), capacity)
+            subscriber.push(Arc::clone(&message), capacity)
         });
     }
 
@@ -383,6 +388,7 @@ pub struct Server {
     lock: Arc<Mutex<()>>,
     stop: Arc<AtomicBool>,
     broadcaster: Arc<Broadcaster>,
+    connections: Arc<AtomicUsize>,
 }
 
 impl Server {
@@ -413,6 +419,7 @@ impl Server {
             lock: Arc::new(Mutex::new(())),
             stop: Arc::new(AtomicBool::new(false)),
             broadcaster,
+            connections: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -434,10 +441,19 @@ impl Server {
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
+                    if self.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                        self.connections.fetch_sub(1, Ordering::SeqCst);
+                        drop(stream);
+                        continue;
+                    }
                     let handler = Arc::clone(&self.handler);
                     let lock = Arc::clone(&self.lock);
                     let broadcaster = Arc::clone(&self.broadcaster);
-                    thread::spawn(move || handle_connection(stream, handler, lock, broadcaster));
+                    let connections = Arc::clone(&self.connections);
+                    thread::spawn(move || {
+                        let _guard = ConnectionGuard(connections);
+                        handle_connection(stream, handler, lock, broadcaster);
+                    });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
@@ -451,6 +467,56 @@ impl Server {
                 }
             }
         }
+    }
+}
+
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+enum LineRead {
+    Line(Vec<u8>),
+    TooLong,
+    Eof,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max: usize) -> io::Result<LineRead> {
+    let mut line = Vec::new();
+    loop {
+        let available = loop {
+            match reader.fill_buf() {
+                Ok(available) => break available,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        if available.is_empty() {
+            return Ok(if line.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Line(line)
+            });
+        }
+        if let Some(position) = available.iter().position(|&byte| byte == b'\n') {
+            if line.len() + position + 1 > max {
+                reader.consume(position + 1);
+                return Ok(LineRead::TooLong);
+            }
+            line.extend_from_slice(&available[..=position]);
+            reader.consume(position + 1);
+            return Ok(LineRead::Line(line));
+        }
+        let length = available.len();
+        if line.len() + length >= max {
+            reader.consume(length);
+            return Ok(LineRead::TooLong);
+        }
+        line.extend_from_slice(available);
+        reader.consume(length);
     }
 }
 
@@ -481,12 +547,19 @@ fn handle_connection(
     };
     let mut reader = BufReader::new(reader_stream);
     loop {
-        let mut line = Vec::new();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => return,
-            Ok(_) => {}
+        let line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
+            Ok(LineRead::Line(line)) => line,
+            Ok(LineRead::Eof) => return,
+            Ok(LineRead::TooLong) => {
+                let _ = stream.set_write_timeout(Some(SUBSCRIBER_WRITE_TIMEOUT));
+                let _ = write_line(
+                    &mut stream,
+                    &error_reply("request line exceeds maximum size".to_string()),
+                );
+                return;
+            }
             Err(_) => return,
-        }
+        };
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
@@ -515,7 +588,14 @@ fn handle_connection(
                 broadcaster.unregister(id);
                 return;
             }
-            let _ = stream.set_write_timeout(Some(SUBSCRIBER_WRITE_TIMEOUT));
+            if stream
+                .set_write_timeout(Some(SUBSCRIBER_WRITE_TIMEOUT))
+                .is_err()
+            {
+                subscriber.close();
+                broadcaster.unregister(id);
+                return;
+            }
             let monitor_subscriber = Arc::clone(&subscriber);
             thread::spawn(move || {
                 let mut buffer = [0u8; 64];
@@ -543,10 +623,7 @@ fn handle_connection(
             let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             handler(request)
         };
-        if let Err(error) = write_line(&mut stream, &reply) {
-            if error.kind() == io::ErrorKind::BrokenPipe {
-                return;
-            }
+        if write_line(&mut stream, &reply).is_err() {
             return;
         }
     }
@@ -1085,5 +1162,86 @@ mod tests {
         assert_eq!(mode, 0o600);
         drop(server);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_json_reply_keeps_connection_usable() {
+        let state = Arc::new(Mutex::new(FakeState::new()));
+        let running = Running::start(fake_handler(state));
+        let mut client = UnixStream::connect(running.sock()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"not json\n{\"cmd\":\"status\"}\n")
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let error = read_line(&mut reader);
+        assert_eq!(error["ok"], json!(false));
+        assert!(error["error"].as_str().unwrap().contains("expected"));
+        let status = read_line(&mut reader);
+        assert_eq!(status["ok"], json!(true));
+        assert_eq!(status["state"], json!("idle"));
+    }
+
+    #[test]
+    fn subscribe_rejects_non_array_and_non_string_topics() {
+        let state = Arc::new(Mutex::new(FakeState::new()));
+        let running = Running::start(fake_handler(state));
+        let mut client = UnixStream::connect(running.sock()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(
+                b"{\"cmd\":\"subscribe\",\"topics\":\"events\"}\n\
+                  {\"cmd\":\"subscribe\",\"topics\":[\"events\",7]}\n\
+                  {\"cmd\":\"status\"}\n",
+            )
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        for _ in 0..2 {
+            let reply = read_line(&mut reader);
+            assert_eq!(reply["ok"], json!(false));
+            assert_eq!(
+                reply["error"],
+                json!("subscribe topics must be a list of strings")
+            );
+        }
+        assert_eq!(read_line(&mut reader)["state"], json!("idle"));
+    }
+
+    #[test]
+    fn oversized_request_line_errors_and_server_remains_usable() {
+        let state = Arc::new(Mutex::new(FakeState::new()));
+        let running = Running::start(fake_handler(state));
+        for terminate in [true, false] {
+            let mut client = UnixStream::connect(running.sock()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut payload = format!(
+                "{{\"cmd\":\"status\",\"pad\":\"{}\"",
+                "x".repeat(MAX_REQUEST_LINE_BYTES + 1024)
+            );
+            if terminate {
+                payload.push_str("}\n");
+            }
+            let _ = client.write_all(payload.as_bytes());
+            let mut reader = BufReader::new(client);
+            let reply = read_line(&mut reader);
+            assert_eq!(reply["ok"], json!(false));
+            assert_eq!(
+                reply["error"],
+                json!("request line exceeds maximum size")
+            );
+        }
+        assert_eq!(
+            send(running.sock(), "status", Map::new())["state"],
+            json!("idle")
+        );
     }
 }

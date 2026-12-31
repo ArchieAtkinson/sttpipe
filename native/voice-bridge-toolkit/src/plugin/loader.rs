@@ -1,3 +1,4 @@
+use crate::display::validate_plugin_name;
 use crate::plugin::host::{
     LuaHost, LogFn, MessageBus, ROLE_CONSUMER, ROLE_FORMATTER, ROLE_TRANSFORMER,
 };
@@ -168,6 +169,7 @@ fn evaluate_plugin(
     name: &str,
     log: LogFn,
 ) -> Result<EvaluatedPlugin, LoadError> {
+    validate_plugin_name(name).map_err(LoadError::Plugin)?;
     let host = LuaHost::new(config.clone(), log).map_err(LoadError::Plugin)?;
     host.set_plugin_name(name);
     let source = resolve_source(host.plugin_dir(), name).map_err(LoadError::Plugin)?;
@@ -564,6 +566,19 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert!(loaded[0].roles.consumer);
         assert!(!loaded[0].roles.transformer);
+    }
+
+    #[test]
+    fn invalid_plugin_name_fails_loading_clearly() {
+        let dir = temp_dir("bad-name");
+        let (log, _) = capture_logs();
+        write_plugin(&dir, "bad.name", "return { on_event = function() end }");
+        let err = match load_plugin(&config_for(&dir, &["bad.name"]), "bad.name", log) {
+            Ok(_) => panic!("invalid plugin name should fail loading"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("plugin name"), "{err}");
+        assert!(matches!(err, LoadError::Plugin(_)));
     }
 
     #[test]

@@ -115,3 +115,64 @@ impl Formatter for LuaFormatter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::DisplayStore;
+    use crate::plugin::loader::load_plugin;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "voice-bridge-format-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn formatter_disable_clears_published_display_items() {
+        let dir = temp_dir("display-clear");
+        let log: LogFn = Arc::new(|_| {});
+        std::fs::write(
+            dir.join("formatter.lua"),
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              format = function(tag, raw, final_)
+                vb.display("wrapper", { type = "badge", text = tag })
+                if raw == "boom" then
+                  error("boom")
+                end
+                return raw
+              end,
+            }
+            "#,
+        )
+        .unwrap();
+        let config = json!({
+            "plugin_dir": dir.to_string_lossy(),
+            "state_dir": dir.to_string_lossy(),
+            "plugins": ["formatter"],
+        });
+        let plugin = load_plugin(&config, "formatter", log).unwrap();
+        let store = Arc::new(DisplayStore::new());
+        plugin.host.set_display_store(Arc::clone(&store));
+        let formatter = LuaFormatter::from_plugin(&plugin).unwrap();
+        assert_eq!(formatter.format("prose", "ok", false).as_deref(), Some("ok"));
+        assert_eq!(
+            serde_json::Value::Object(store.payload()),
+            json!({"formatter.wrapper": {"type": "badge", "text": "prose"}})
+        );
+        assert_eq!(formatter.format("prose", "boom", false), None);
+        assert!(store.is_empty());
+    }
+}

@@ -75,7 +75,14 @@ fn start_fake_server(socket: &Path) -> (TestServer, Arc<Mutex<FakeState>>) {
                     "idle".to_string()
                 };
             }
-            "end-paragraph" => guard.calls.push("end-paragraph".to_string()),
+            "command" => {
+                let name = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                guard.calls.push(format!("command:{name}"));
+            }
             "marker" => {
                 guard.calls.push("marker".to_string());
                 extra.insert("marker".to_string(), json!(1));
