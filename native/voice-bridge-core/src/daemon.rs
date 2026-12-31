@@ -2061,6 +2061,64 @@ mod tests {
     }
 
     #[test]
+    fn default_prose_tag_is_plain_and_resets_after_stop() {
+        let h = make();
+        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+        h.start();
+        let start = h
+            .events()
+            .into_iter()
+            .find(|e| e.name == "session_start")
+            .unwrap();
+        assert_eq!(start.data["tag"], json!("prose"));
+        h.capture.emit(8000);
+        h.stt.update("hello");
+        assert_eq!(h.rendered(), "hello");
+        h.daemon.tag("thought");
+        h.capture.emit(1280);
+        h.stt.final_text("hello");
+        assert_eq!(h.rendered(), "hello ");
+        h.stt.update("aside");
+        assert_eq!(h.rendered(), "hello *aside");
+        h.daemon.session_toggle();
+        h.stt.final_text("aside");
+        assert_eq!(h.rendered(), "hello *aside*\n\n");
+        assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+    }
+
+    #[test]
+    fn end_paragraph_resets_next_segment_to_plain_prose() {
+        let h = make();
+        h.daemon.tag("thought");
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("one");
+        h.daemon.end_paragraph();
+        h.stt.final_text("one");
+        assert_eq!(h.rendered(), "*one*\n\n");
+        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+        h.capture.emit(1280);
+        h.stt.update_for(1, "two", Vec::new());
+        assert_eq!(h.rendered(), "*one*\n\ntwo");
+        h.daemon.session_toggle();
+        h.stt.final_text("two");
+        assert_eq!(h.rendered(), "*one*\n\ntwo\n\n");
+        assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert_eq!(h.daemon.status()["tag"], json!("prose"));
+    }
+
+    #[test]
+    fn end_paragraph_while_idle_leaves_tag_unchanged() {
+        let h = make();
+        h.daemon.tag("thought");
+        let before = h.events().len();
+        assert_eq!(h.daemon.end_paragraph()["ok"], json!(true));
+        assert_eq!(h.daemon.status()["tag"], json!("thought"));
+        assert_eq!(h.events().len(), before);
+    }
+
+    #[test]
     fn boundary_after_action_runs_after_text_then_continues() {
         let h = make();
         h.start();
