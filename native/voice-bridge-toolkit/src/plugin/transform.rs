@@ -255,7 +255,7 @@ pub struct LuaTransformer {
 }
 
 impl LuaTransformer {
-    pub fn new(
+    pub(crate) fn new(
         name: &str,
         lua: &Lua,
         table: &Table,
