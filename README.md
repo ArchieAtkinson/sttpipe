@@ -306,6 +306,32 @@ Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by e
 - **Cues are silent.** Ensure `player_cmd` exists (default `pw-play`) and `cue_dir` is writable; generated WAVs are cached there.
 - **Hooks or spoken commands not reacting.** Check `plugins` includes `hooks` / `commands`, the event name matches exactly, hook stdout is a JSON list, and the hook exits zero within `hook_timeout_ms`. Spoken commands need an exact guard+phrase phrase match and are applied only when the final word is committed. Misconfigured `commands` or plugin settings abort startup with a validation error.
 
+## Releases
+
+Pushing a tag `vX.Y.Z` whose version matches `[workspace.package] version` in `native/Cargo.toml` runs the release workflow and publishes a GitHub Release with:
+
+- `voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`: `bin/voice-bridge`, `bin/voice-bridge-stt-worker` (CPU worker), the bundled `plugins/*.lua`, README, docs, and both license files.
+- `voice-bridge-stt-worker-vX.Y.Z-x86_64-unknown-linux-gnu-vulkan.tar.gz`: the Vulkan worker as `bin/voice-bridge-stt-worker`; install it next to `voice-bridge` in place of the CPU worker, or point `stt_worker_bin` at it.
+- `SHA256SUMS`.
+
+```sh
+sha256sum -c SHA256SUMS
+tar xzf voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu/bin/voice-bridge ~/.local/bin/voice-bridge
+install -Dm755 voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu/bin/voice-bridge-stt-worker ~/.local/bin/voice-bridge-stt-worker
+```
+
+The release binaries are built on Ubuntu 24.04 x86_64 and require glibc 2.39 or newer, plus the runtime tools listed under Requirements (PipeWire, `wtype`, and Wayland). The bundled plugins are embedded in the binary; the tarball's `plugins/` directory is there if you want to copy them into `plugin_dir` to customise. Nix users can build the flake instead (`nix build .#voice-bridge`), which supports `x86_64-linux` and `aarch64-linux`.
+
+To cut a release, bump `[workspace.package] version` in `native/Cargo.toml`, commit, then tag and push:
+
+```sh
+git tag -a vX.Y.Z -m "voice-bridge vX.Y.Z"
+git push origin vX.Y.Z
+```
+
+CI (`.github/workflows/ci.yml`) runs formatting, clippy, workspace tests, and `nix flake check --no-build` on pull requests and `main`. `just ci` runs the same Rust checks locally; `.venv/bin/pytest tests/integration -m integration` is local-only and not run in CI. `just release-check vX.Y.Z` verifies a tag against the workspace version before you push it.
+
 ## Development and docs
 
 ```sh
@@ -314,7 +340,7 @@ cargo build --release -p voice-bridge --manifest-path native/Cargo.toml
 .venv/bin/pytest tests/integration -m integration       # real-Helix PTY test; skips without hx
 ```
 
-Set `VOICE_BRIDGE_BIN` to test another build for the integration test. Install the test-only Python dependencies separately (`python3 -m venv .venv && .venv/bin/pip install pytest pexpect`) since there is no Python project file. `just test`, `just test-integration` and `just check` wrap the common commands.
+Set `VOICE_BRIDGE_BIN` to test another build for the integration test. Install the test-only Python dependencies separately (`python3 -m venv .venv && .venv/bin/pip install pytest pexpect`) since there is no Python project file. `just test`, `just test-integration`, `just check`, `just ci` and `just release-check` wrap the common commands.
 
 - [docs/architecture.md](docs/architecture.md): layers, crate map, data flow and extension surfaces.
 - [docs/api.md](docs/api.md): Lua plugin API v2, actions, events, commands, display items, jobs and failure semantics.
@@ -322,3 +348,7 @@ Set `VOICE_BRIDGE_BIN` to test another build for the integration test. Install t
 - [docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md](docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md) and [docs/superpowers/plans/2026-12-31-toolkit-architecture.md](docs/superpowers/plans/2026-12-31-toolkit-architecture.md): architecture design and implementation plan.
 
 The native worker lives in `native/stt-worker/`. Its protocol is newline-delimited JSON: commands `begin`, `audio` (base64 f32le), `end`, `cancel`, `shutdown`; events `ready`, `update(committed, tentative)`, `final`, `error`.
+
+## License
+
+Licensed under MIT OR Apache-2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.
