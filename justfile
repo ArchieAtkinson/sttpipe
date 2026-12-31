@@ -64,13 +64,13 @@ status: build
 session-toggle: build
     {{bin}} session-toggle
 
-# End the current paragraph and continue in prose.
+# End the current paragraph and continue in prose (plugin command).
 end-paragraph: build
-    {{bin}} end-paragraph
+    {{bin}} command end-paragraph
 
-# Insert a marker and save the jumplist position.
+# Insert a marker and save the jumplist position (plugin command).
 marker: build
-    {{bin}} marker
+    {{bin}} command marker
 
 # Type-check the workspace without building release artifacts.
 check:

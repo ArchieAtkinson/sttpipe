@@ -36,7 +36,7 @@ A status reply has:
 }
 ```
 
-`state` is `"idle"` or `"recording"` (errors stop the session and report `idle` with an `error` event). `tag` is the active opaque tag string or `null` when no tag is active. `input_level` is the current smoothed input level (0–1) rounded to three decimals, and is 0 while idle. `display` is the same map as the `display` reply's `items`.
+`state` is `"idle"` or `"recording"`. Capture, STT or plugin failures stop an active session and report `idle` with an `error` event; an `stt-final` text-divergence error emits the `error` event while the session stays `recording`. `tag` is the active opaque tag string or `null` when no tag is active. `input_level` is the current smoothed input level (0–1) rounded to three decimals, and is 0 while idle. `display` is the same map as the `display` reply's `items`.
 
 ### Display items
 

@@ -1,6 +1,6 @@
 # voice-bridge
 
-Local streaming dictation for Wayland, shipped as a single Rust binary with Lua plugins. During a session the daemon captures the microphone, runs **Nemotron Speech Streaming English 0.6B** through transcribe.cpp, and types committed text into the focused window (typically Helix in insert mode). The bundled plugins add tagged prose/thought/comment formatting, numbered markers with a marker log, cue tones, optional hooks, silence events, optional spoken commands and optional pause detection.
+Local streaming dictation for Wayland, shipped as a Rust daemon (`voice-bridge`) with a separate STT worker and Lua plugins. During a session the daemon captures the microphone, runs **Nemotron Speech Streaming English 0.6B** through transcribe.cpp, and types committed text into the focused window (typically Helix in insert mode). The bundled plugins add tagged prose/thought/comment formatting, numbered markers with a marker log, cue tones, optional hooks, silence events, optional spoken commands and optional pause detection.
 
 No cloud service, no LLM, and no spoken commands by default. Everything runs locally.
 
@@ -296,7 +296,7 @@ Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by e
 ## Troubleshooting and caveats
 
 - **Daemon status.** `voice-bridge serve` logs to stderr; `voice-bridge status` prints the current state and tag over the socket. Check the configured `socket_path` and that `serve` is actually running.
-- **Worker or model errors.** Look for `worker model ready: ...` on startup. Wrong model path or the wrong GGUF conversion produces a worker error and an error event/tone. Switching model path or rebuilding does not require restarting `serve`, but the next session starts a fresh worker process (reloading the model).
+- **Worker or model errors.** Look for `worker model ready: ...` on startup. Wrong model path or the wrong GGUF conversion produces a worker error and an error event/tone. `config.toml` (including `model_path`) is loaded once at `serve` startup; restart `serve` after changing it or after rebuilding. A healthy worker is reused across sessions and is restarted (reloading the model) only after a worker failure or stop timeout.
 - **No text is typed.** Check that `helix` is in `plugins`, `wtype` is on `PATH` (or `wtype_bin`), Helix is focused in insert mode at the caret, and `stream_output` matches what you expect. A `wtype` failure calls `vb.fail`, which ends the session with a plugin error.
 - **Streaming text is irreversible.** With `stream_output = true`, only the append-only committed prefix is typed. If the final segment text revises that prefix, voice-bridge does not repair Helix: it keeps already typed text, logs the divergence, emits an `stt-final` error event and plays the error tone. Set `stream_output = false` if your backend/preset revises final text; then the final text is typed once at segment end.
 - **English-only and accuracy.** The cache-aware live engine is English-only and has slightly lower accuracy than Parakeet Unified. Its committed text is final in Helix; it is not replaced by a later Parakeet pass.
