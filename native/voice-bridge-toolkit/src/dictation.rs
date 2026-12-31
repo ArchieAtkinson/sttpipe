@@ -114,13 +114,36 @@ enum Control {
     SessionToggle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlAction {
+    Start,
+    Stop,
+}
+
+struct ControlQueue {
+    sender: Mutex<Option<std::sync::mpsc::Sender<ControlAction>>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ControlQueue {
+    fn enqueue(&self, action: ControlAction) -> Result<(), String> {
+        let sender = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        match sender.as_ref() {
+            Some(sender) => sender
+                .send(action)
+                .map_err(|_| "control queue is closed".to_string()),
+            None => Err("control queue is closed".to_string()),
+        }
+    }
+}
+
 pub struct Daemon {
     inner: Mutex<Inner>,
     timeline: Arc<Mutex<Timeline>>,
     status: Arc<RwLock<StatusSnapshot>>,
     display: Arc<DisplayStore>,
     engine: OnceLock<Arc<CoreEngine>>,
-    self_ref: OnceLock<Weak<Daemon>>,
+    control: OnceLock<ControlQueue>,
 }
 
 fn stream_spec(config: &CoreConfig) -> Value {
@@ -274,9 +297,17 @@ impl Daemon {
             status: status_snapshot,
             display,
             engine: OnceLock::new(),
-            self_ref: OnceLock::new(),
+            control: OnceLock::new(),
         });
-        let _ = daemon.self_ref.set(Arc::downgrade(&daemon));
+        let control_log = log.clone();
+        match Self::spawn_control_queue(Arc::downgrade(&daemon)) {
+            Ok(queue) => {
+                let _ = daemon.control.set(queue);
+            }
+            Err(error) => {
+                control_log(&format!("failed to spawn control thread: {error}"));
+            }
+        }
         let weak = Arc::downgrade(&daemon);
         let engine = CoreEngine::new(
             engine_config,
@@ -288,6 +319,31 @@ impl Daemon {
         );
         let _ = daemon.engine.set(engine);
         daemon
+    }
+
+    fn spawn_control_queue(weak: Weak<Daemon>) -> std::io::Result<ControlQueue> {
+        let (sender, receiver) = std::sync::mpsc::channel::<ControlAction>();
+        let handle = std::thread::Builder::new()
+            .name("voice-bridge-control".to_string())
+            .spawn(move || {
+                while let Ok(action) = receiver.recv() {
+                    let Some(daemon) = weak.upgrade() else {
+                        break;
+                    };
+                    match action {
+                        ControlAction::Start => {
+                            daemon.start_session_if_idle();
+                        }
+                        ControlAction::Stop => {
+                            daemon.stop_session_if_recording();
+                        }
+                    }
+                }
+            })?;
+        Ok(ControlQueue {
+            sender: Mutex::new(Some(sender)),
+            handle: Mutex::new(Some(handle)),
+        })
     }
 
     fn engine(&self) -> Arc<CoreEngine> {
@@ -306,7 +362,7 @@ impl Daemon {
     }
 
     fn handle_engine_event_mode(&self, event: EngineEvent, draining: bool) {
-        let (controls, cancel_engine): (Vec<Control>, bool) = {
+        let (controls, cancel_engine): (Vec<ControlAction>, bool) = {
             let mut inner = self.lock();
             if inner.closed {
                 return;
@@ -363,42 +419,38 @@ impl Daemon {
                 cancel_engine = inner.state == RECORDING;
                 inner.fail_inner(&message, source, true);
             }
-            let controls: Vec<Control> = inner.pending_controls.drain(..).collect();
+            let controls = inner.take_control_actions();
             (controls, cancel_engine || false)
         };
         if cancel_engine {
             self.engine().cancel_session();
         }
         for control in controls {
-            self.schedule_control(control);
+            self.dispatch_control_action(control);
         }
     }
 
-    fn schedule_control(&self, control: Control) {
-        match control {
-            Control::SessionToggle => {
-                let is_idle = {
+    fn dispatch_control_action(&self, action: ControlAction) {
+        match action {
+            ControlAction::Stop => {
+                // Stopping does not wait on plugin workers, so it runs
+                // synchronously on the returning worker.
+                self.stop_session_if_recording();
+            }
+            ControlAction::Start => {
+                let Some(queue) = self.control.get() else {
                     let inner = self.lock();
-                    inner.state == IDLE
-                };
-                if !is_idle {
-                    // Stopping does not wait on plugin workers, so it can run
-                    // synchronously on the returning worker.
-                    self.session_toggle();
+                    (inner.log)(
+                        "plugin session-toggle start ignored: control queue is not available",
+                    );
                     return;
+                };
+                if let Err(error) = queue.enqueue(ControlAction::Start) {
+                    let inner = self.lock();
+                    (inner.log)(&format!(
+                        "plugin session-toggle start ignored: {error}"
+                    ));
                 }
-                let Some(daemon) = self
-                    .self_ref
-                    .get()
-                    .and_then(Weak::upgrade)
-                else {
-                    return;
-                };
-                let _ = std::thread::Builder::new()
-                    .name("voice-bridge-control".to_string())
-                    .spawn(move || {
-                        daemon.session_toggle();
-                    });
             }
         }
     }
@@ -407,7 +459,11 @@ impl Daemon {
         loop {
             let next = {
                 let mut inner = self.lock();
-                if let Some(event) = inner.deferred_events.pop_front() {
+                if inner.closed {
+                    inner.startup_pending = false;
+                    inner.deferred_events.clear();
+                    None
+                } else if let Some(event) = inner.deferred_events.pop_front() {
                     Some(event)
                 } else {
                     inner.startup_pending = false;
@@ -433,8 +489,31 @@ impl Daemon {
         let engine = {
             let mut inner = self.lock();
             inner.closed = true;
+            inner.startup_pending = false;
+            inner.deferred_events.clear();
+            inner.pending_controls.clear();
             self.engine()
         };
+        if let Some(queue) = self.control.get() {
+            let sender = queue
+                .sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            drop(sender);
+            let is_control_thread =
+                std::thread::current().name() == Some("voice-bridge-control");
+            if !is_control_thread {
+                let handle = queue
+                    .handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(handle) = handle {
+                    let _ = handle.join();
+                }
+            }
+        }
         engine.close();
     }
 
@@ -505,38 +584,107 @@ impl Daemon {
             }
         };
         match plan {
-            Plan::Start => {
-                let result = self.engine().start_session();
-                match result {
-                    Ok(()) => {
-                        let sink = {
-                            let inner = self.lock();
-                            inner.sink.clone()
-                        };
-                        if !sink.flush_plugin_events() {
-                            let inner = self.lock();
-                            (inner.log)("plugin session-start actions timed out");
-                        }
-                        self.finish_session_start();
-                        let inner = self.lock();
-                        inner.reply(true, None, Map::new())
-                    }
-                    Err(error) => {
-                        let inner = self.lock();
-                        inner.reply(false, Some(&error.message), Map::new())
-                    }
-                }
-            }
-            Plan::Stop => {
-                self.engine().stop_session();
-                let inner = self.lock();
-                inner.reply(true, None, Map::new())
-            }
+            Plan::Start => self.do_start_session(),
+            Plan::Stop => self.do_stop_session(),
             Plan::Reply => {
                 let inner = self.lock();
                 inner.reply(true, None, Map::new())
             }
         }
+    }
+
+    fn start_session_if_idle(&self) -> Value {
+        let should_start = {
+            let mut inner = self.lock();
+            if inner.closed {
+                return inner.reply(false, Some("daemon is closed"), Map::new());
+            }
+            if inner.state != IDLE {
+                return inner.reply(true, None, Map::new());
+            }
+            inner.prepare_start();
+            true
+        };
+        if should_start {
+            self.do_start_session()
+        } else {
+            let inner = self.lock();
+            inner.reply(true, None, Map::new())
+        }
+    }
+
+    fn stop_session_if_recording(&self) -> Value {
+        let should_stop = {
+            let mut inner = self.lock();
+            if inner.closed {
+                return inner.reply(false, Some("daemon is closed"), Map::new());
+            }
+            if inner.state != RECORDING || inner.stopping {
+                return inner.reply(true, None, Map::new());
+            }
+            inner.begin_stopping();
+            true
+        };
+        if should_stop {
+            self.do_stop_session()
+        } else {
+            let inner = self.lock();
+            inner.reply(true, None, Map::new())
+        }
+    }
+
+    fn do_start_session(&self) -> Value {
+        let result = self.engine().start_session();
+        match result {
+            Ok(()) => {
+                let closed = {
+                    let inner = self.lock();
+                    inner.closed
+                };
+                if closed {
+                    self.engine().cancel_session();
+                    let mut inner = self.lock();
+                    inner.startup_pending = false;
+                    inner.deferred_events.clear();
+                    return inner.reply(false, Some("daemon is closed"), Map::new());
+                }
+                let sink = {
+                    let inner = self.lock();
+                    inner.sink.clone()
+                };
+                if !sink.flush_plugin_events() {
+                    let inner = self.lock();
+                    (inner.log)("plugin session-start actions timed out");
+                }
+                let closed = {
+                    let inner = self.lock();
+                    inner.closed
+                };
+                if closed {
+                    let mut inner = self.lock();
+                    inner.startup_pending = false;
+                    inner.deferred_events.clear();
+                    return inner.reply(false, Some("daemon is closed"), Map::new());
+                }
+                self.finish_session_start();
+                let inner = self.lock();
+                if inner.closed {
+                    inner.reply(false, Some("daemon is closed"), Map::new())
+                } else {
+                    inner.reply(true, None, Map::new())
+                }
+            }
+            Err(error) => {
+                let inner = self.lock();
+                inner.reply(false, Some(&error.message), Map::new())
+            }
+        }
+    }
+
+    fn do_stop_session(&self) -> Value {
+        self.engine().stop_session();
+        let inner = self.lock();
+        inner.reply(true, None, Map::new())
     }
 
     pub fn tag(&self, name: &str) -> Value {
@@ -590,7 +738,7 @@ impl Daemon {
     }
 
     fn apply_actions_with_session(&self, session: Option<u64>, actions: Vec<Action>) {
-        let controls: Vec<Control> = {
+        let controls: Vec<ControlAction> = {
             let mut inner = self.lock();
             if inner.closed {
                 return;
@@ -603,10 +751,10 @@ impl Daemon {
             if let Err((message, source)) = inner.apply_actions_inner(actions) {
                 inner.fail_inner(&message, source, true);
             }
-            inner.pending_controls.drain(..).collect()
+            inner.take_control_actions()
         };
         for control in controls {
-            self.schedule_control(control);
+            self.dispatch_control_action(control);
         }
     }
 
@@ -1343,6 +1491,22 @@ impl Inner {
         let data = error_data(message, source);
         self.emit_event("error", at, data);
         self.reply(false, Some(message), Map::new())
+    }
+
+    fn take_control_actions(&mut self) -> Vec<ControlAction> {
+        let action = if self.state == IDLE {
+            Some(ControlAction::Start)
+        } else if self.state == RECORDING && !self.stopping {
+            Some(ControlAction::Stop)
+        } else {
+            None
+        };
+        let count = self.pending_controls.len();
+        self.pending_controls.clear();
+        match action {
+            Some(action) => vec![action; count],
+            None => Vec::new(),
+        }
     }
 
     fn tag_inner(&mut self, name: &str) -> Result<Value, (String, ErrorSource)> {
@@ -3801,7 +3965,11 @@ mod tests {
                 return {
                   on_event = function(event)
                     if event.event == "command" and event.data.name == "go" then
-                      return { { op = "trigger", command = "session-toggle", args = {} } }
+                      -- Duplicate triggers in one callback must still start once.
+                      return {
+                        { op = "trigger", command = "session-toggle", args = {} },
+                        { op = "trigger", command = "session-toggle", args = {} },
+                      }
                     end
                     if event.event == "session_start" and event.tag ~= "prose" then
                       return { { op = "trigger", command = "tag", args = { name = "prose" } } }
@@ -3822,13 +3990,96 @@ mod tests {
         }
         assert_eq!(flow.daemon.status()["state"], json!("recording"));
         assert_eq!(flow.daemon.status()["tag"], json!("prose"));
+        flow.capture.emit(8000);
+        flow.stt.update("hello");
         assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        // Duplicate triggers must not stop the freshly started session.
+        assert_eq!(flow.daemon.status()["state"], json!("recording"));
+        let payload = flow.daemon.timeline();
+        let token = payload["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|token| token["text"].as_str().unwrap_or("").trim() == "hello")
+            .expect("token after plugin-triggered start");
+        assert_eq!(token["tag"], json!("prose"));
         assert!(!flow
             .logs
             .lock()
             .unwrap()
             .iter()
             .any(|line| line.contains("session-start actions timed out")));
+    }
+
+    #[test]
+    fn queued_background_start_racing_user_start_is_a_noop() {
+        let flow = make_plugin_flow(&[("noop", "return {}")], |_| {});
+        assert_eq!(flow.daemon.session_toggle()["ok"], json!(true));
+        assert_eq!(flow.daemon.status()["state"], json!("recording"));
+        // Captured Start action from an idle trigger executes after the user
+        // already started a session; it must not toggle the session back off.
+        flow.daemon.dispatch_control_action(ControlAction::Start);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if flow.daemon.status()["state"] == json!("recording") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(flow.daemon.status()["state"], json!("recording"));
+        flow.daemon.dispatch_control_action(ControlAction::Stop);
+        assert_eq!(flow.daemon.status()["state"], json!("recording"));
+        flow.stt.final_text("bye");
+        assert_eq!(flow.daemon.status()["state"], json!("idle"));
+        // A duplicate captured Stop after idle is also a no-op.
+        flow.daemon.dispatch_control_action(ControlAction::Stop);
+        assert_eq!(flow.daemon.status()["state"], json!("idle"));
+    }
+
+    #[test]
+    fn close_while_background_start_in_flight_cancels_finish() {
+        let flow = make_plugin_flow(
+            &[(
+                "slow",
+                r#"
+                local vb = require("voice_bridge")
+                return {
+                  on_event = function(event)
+                    if event.event == "command" and event.data.name == "go" then
+                      return { { op = "trigger", command = "session-toggle", args = {} } }
+                    end
+                    if event.event == "session_start" then
+                      vb.sleep(0.15)
+                    end
+                  end,
+                }
+                "#,
+            )],
+            |_| {},
+        );
+        assert_eq!(flow.daemon.command("go", Map::new())["ok"], json!(true));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if flow.daemon.status()["state"] == json!("recording") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        flow.capture.emit(8000);
+        flow.stt.update("hello");
+        let started = Instant::now();
+        flow.daemon.close();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Deferred startup events must not be applied after close.
+        let payload = flow.daemon.timeline();
+        assert!(!payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["name"] == "segment_final"));
+        let reply = flow.daemon.session_toggle();
+        assert_eq!(reply["ok"], json!(false));
+        assert!(reply["error"].as_str().unwrap_or("").contains("closed"));
     }
 
     #[test]

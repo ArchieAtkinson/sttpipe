@@ -247,7 +247,6 @@ impl ConsumerWorker {
         consumer: LuaConsumer,
         actions: Arc<dyn ActionSink>,
         log: LogFn,
-        session: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         let worker_name = consumer.name.clone();
         let queue = Arc::new(WorkerQueue::new());
@@ -256,15 +255,13 @@ impl ConsumerWorker {
         let on_level = consumer.on_level;
         if let Some(bus) = shared.message_bus() {
             let deliver_queue = queue.clone();
-            let deliver_session = session.clone();
             bus.set_deliverer(
                 ROLE_CONSUMER,
-                Arc::new(move |from, _session, message| {
-                    use std::sync::atomic::Ordering;
+                Arc::new(move |from, sender_session, message| {
                     deliver_queue.enqueue(Message::PluginMessage {
                         from,
                         message,
-                        session: deliver_session.load(Ordering::SeqCst),
+                        session: sender_session,
                     });
                     true
                 }),
@@ -572,14 +569,7 @@ impl Dispatcher {
         let session = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let workers = workers
             .into_iter()
-            .map(|consumer| {
-                ConsumerWorker::spawn(
-                    consumer,
-                    actions.clone(),
-                    log.clone(),
-                    Arc::clone(&session),
-                )
-            })
+            .map(|consumer| ConsumerWorker::spawn(consumer, actions.clone(), log.clone()))
             .collect();
         Self { workers, session }
     }
@@ -1792,6 +1782,201 @@ mod tests {
             "only on_level consumers receive levels: {captured:?}"
         );
         drop(captured);
+        dispatcher.close();
+    }
+
+
+    #[test]
+    fn stale_ops_action_is_dropped_via_apply_for_session() {
+        let dir = temp_dir("stale-ops-session");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "ops",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.log("ops-start")
+                vb.sleep(0.1)
+                return { { op = "append", text = "stale-ops" } }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(SessionSink::new(1));
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+        let mut event = Event::lifecycle(
+            "session_start",
+            0,
+            "recording",
+            Tag::prose(),
+            JsonMap::new(),
+            json!({}),
+        );
+        event.session = 1;
+        dispatcher.event(event);
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "x".to_string(),
+        });
+        assert!(wait_log(&logs, "ops-start", Duration::from_secs(2)));
+        sink.current.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert!(sink.applied.lock().unwrap().is_empty());
+        let dropped = sink.dropped.lock().unwrap();
+        assert_eq!(dropped.len(), 1, "dropped: {dropped:?}");
+        assert_eq!(dropped[0].0, 1);
+        assert!(matches!(&dropped[0].1, Action::Append { text } if text == "stale-ops"));
+        drop(dropped);
+        dispatcher.close();
+    }
+
+    #[test]
+    fn stale_command_action_is_dropped_via_apply_for_session() {
+        let dir = temp_dir("stale-command-session");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "commander",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              commands = { "go" },
+              on_command = function(name)
+                vb.log("command-start")
+                vb.sleep(0.1)
+                return { { op = "append", text = "stale-command" } }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(SessionSink::new(1));
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+        let mut event = Event::lifecycle(
+            "session_start",
+            0,
+            "recording",
+            Tag::prose(),
+            JsonMap::new(),
+            json!({}),
+        );
+        event.session = 1;
+        dispatcher.event(event);
+        dispatcher.command("go", json!({}));
+        assert!(wait_log(&logs, "command-start", Duration::from_secs(2)));
+        sink.current.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert!(sink.applied.lock().unwrap().is_empty());
+        let dropped = sink.dropped.lock().unwrap();
+        assert_eq!(dropped.len(), 1, "dropped: {dropped:?}");
+        assert_eq!(dropped[0].0, 1);
+        assert!(matches!(&dropped[0].1, Action::Append { text } if text == "stale-command"));
+        drop(dropped);
+        dispatcher.close();
+    }
+
+    #[test]
+    fn stale_job_action_is_dropped_via_apply_for_session() {
+        let dir = temp_dir("stale-job-session");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "jobber",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_ops = function(ops)
+                vb.spawn({"/bin/sh", "-c", "printf jobout"}, {})
+              end,
+              on_job = function(job, result)
+                vb.log("job-start")
+                vb.sleep(0.1)
+                return { { op = "append", text = "stale-job" } }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let sink = Arc::new(SessionSink::new(1));
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+        let mut event = Event::lifecycle(
+            "session_start",
+            0,
+            "recording",
+            Tag::prose(),
+            JsonMap::new(),
+            json!({}),
+        );
+        event.session = 1;
+        dispatcher.event(event);
+        dispatcher.output(OutputOp::Append {
+            segment: Some(0),
+            text: "x".to_string(),
+        });
+        assert!(wait_log(&logs, "job-start", Duration::from_secs(3)));
+        sink.current.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(dispatcher.drain(Duration::from_secs(3)));
+        assert!(sink.applied.lock().unwrap().is_empty());
+        let dropped = sink.dropped.lock().unwrap();
+        assert_eq!(dropped.len(), 1, "dropped: {dropped:?}");
+        assert_eq!(dropped[0].0, 1);
+        assert!(matches!(&dropped[0].1, Action::Append { text } if text == "stale-job"));
+        drop(dropped);
+        dispatcher.close();
+    }
+
+    #[test]
+    fn stale_plugin_message_action_uses_sender_session() {
+        let dir = temp_dir("stale-message-session");
+        let (log, logs) = capture_logs();
+        let consumer = load_consumer(
+            &dir,
+            "messenger",
+            r#"
+            local vb = require("voice_bridge")
+            return {
+              on_message = function(from, message)
+                vb.log("message-start")
+                vb.sleep(0.1)
+                return { { op = "append", text = "stale-message" } }
+              end,
+            }
+            "#,
+            log.clone(),
+        );
+        let bus = consumer
+            .host
+            .shared()
+            .message_bus()
+            .expect("loader installs a message bus");
+        let sink = Arc::new(SessionSink::new(2));
+        let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+        let mut event = Event::lifecycle(
+            "session_start",
+            0,
+            "recording",
+            Tag::prose(),
+            JsonMap::new(),
+            json!({}),
+        );
+        event.session = 2;
+        dispatcher.event(event);
+        // A sender from session 1 must not launder its message into the
+        // current session 2: the deliverer stamps the sender's generation.
+        assert!(bus
+            .send_with_session("transformer", "consumer", 1, json!({"n": 1}))
+            .unwrap());
+        assert!(wait_log(&logs, "message-start", Duration::from_secs(2)));
+        assert!(dispatcher.drain(Duration::from_secs(2)));
+        assert!(sink.applied.lock().unwrap().is_empty());
+        let dropped = sink.dropped.lock().unwrap();
+        assert_eq!(dropped.len(), 1, "dropped: {dropped:?}");
+        assert_eq!(dropped[0].0, 1);
+        assert!(matches!(&dropped[0].1, Action::Append { text } if text == "stale-message"));
+        drop(dropped);
         dispatcher.close();
     }
 

@@ -51,7 +51,7 @@ Per-plugin settings live in `config.plugin_config.<plugin>` (read from `[plugin_
 
 ### Message bus
 
-Messages are copies (serialized to JSON on send) and are fire-and-forget. Delivery is FIFO per sending-role to target-role pair; ordering between roles is not globally synchronized. Each non-consumer inbox holds at most 64 messages and a full inbox makes `send` return `false`. The bus is per plugin and process-lifetime; messages queued when a plugin disables or the daemon shuts down are dropped.
+Messages are copies (serialized to JSON on send) and are fire-and-forget. Delivery is FIFO per sending-role to target-role pair; ordering between roles is not globally synchronized. Each message carries the sending callback's session generation; consumer actions returned by `on_message` from a stale generation are dropped like other plugin actions. Each non-consumer inbox holds at most 64 messages and a full inbox makes `send` return `false`. The bus is per plugin and process-lifetime; messages queued when a plugin disables or the daemon shuts down are dropped.
 
 ## Events
 
@@ -81,6 +81,8 @@ Plugins return actions as a Lua list of tables; hooks return a JSON list.
 | `command` | `name`, `args` | Forwards a custom/plugin command to consumers, emitting a `command` lifecycle event. Bundled commands include `marker` (markdown) and `end-paragraph` (dictation). |
 | `boundary` | `paragraph_end` (bool), optional `next_tag`, optional `after` action list | Closes the segment, emits its final text/separator, installs the next tag or idle state, then applies `after`. |
 | `event` | `name`, optional `data` object, optional `at_sample` non-negative integer | Records a generic named event at `at_sample` (or the current sample) for consumers, hooks, timeline and socket subscribers. |
+
+Plugin-triggered `trigger` `session-toggle` actions capture the intended action under the daemon lock (`start` while idle, `stop` while recording) and serialize start commands through one control queue thread. A plugin-triggered `start` is asynchronous: duplicate `session-toggle` actions returned by one callback coalesce to a single start, and a queued start that runs after a direct CLI/socket `session-toggle` or plugin stop has already changed the session state is a no-op instead of toggling the session back off. Plugin-triggered `stop` runs synchronously on the returning worker because stopping does not wait for plugin workers. Direct CLI/socket `session-toggle` requests remain synchronous and wait for session-start actions before replying. Observable ordering: after a plugin-triggered start, poll `status` (or drain the plugin workers) before assuming the session is `recording`; tokens and levels observed during startup are deferred until session-start actions have applied. Daemon shutdown drops queued starts, and an in-flight background start checks that the daemon is closed before finishing startup.
 
 Lua callback action lists accept all operations above. Hook JSON validates `append`, `remove`, `replace`, `trigger`, `command` and `event` (with optional `at_sample`).
 
