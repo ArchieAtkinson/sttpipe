@@ -1,0 +1,9 @@
+# Troubleshooting
+
+- **Daemon status.** `sttpipe serve` logs to stderr; `sttpipe status` prints state and tag over the socket. Check `socket_path` and that `serve` is running.
+- **Worker or model errors.** Look for `worker model ready: ...` at startup. A wrong model path or GGUF conversion causes a worker error and an error event/tone.
+- **No text is typed.** Check that `helix` is in `plugins`, `wtype` is available (`wtype_bin`), Helix is focused in insert mode, and `output_mode` is not `"draft"` (switch back with `sttpipe output-mode stream`). A `wtype` failure ends the session with a plugin error.
+- **Streaming text is irreversible.** With `output_mode = "stream"`, only the append-only committed prefix is typed. If final text revises that prefix, sttpipe does not repair Helix: it logs the divergence, emits an `stt-final` error event and plays the error tone. Use `"segment"` if your backend revises final text, or `"draft"` to review before typing.
+- **Focused window and timing.** All typing targets the focused window; moving the caret mid-utterance moves subsequent text too. Do not use another dictation tool during a session. Boundaries land on 80 ms capture frames, so a sentence already in flight may cross a late key.
+- **Failure isolation.** A plugin error disables only that plugin (or role VM) and drops its state and items; capture, STT and other plugins continue. A capture, worker or `vb.fail` failure stops the session, closes the open wrapper, keeps typed text, logs an error, emits the error event and plays the error tone. Nothing is captured or typed while idle.
+- **Overlay, cues and hooks.** The overlay needs layer-shell and shows `OFF` when the daemon is down; run `sttpipe overlay` to see startup errors. Ensure `player_cmd` exists and `cue_dir` is writable for cues. For hooks and spoken commands, check `plugins`, exact event names, hook JSON output and `hook_timeout_ms`; spoken commands need an exact guard+phrase match.
