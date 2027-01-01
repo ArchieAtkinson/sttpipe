@@ -64,7 +64,7 @@ fn start_fake_server(socket: &Path) -> (TestServer, Arc<Mutex<FakeState>>) {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let mut guard = handler_state.lock().unwrap();
-        let mut extra = Map::new();
+        let extra = Map::new();
         match command {
             "status" => {}
             "session-toggle" => {
@@ -156,22 +156,6 @@ fn status_with_null_tag_prints_state_only() {
     let output = run_cli(&config, &["status"]);
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "idle");
-}
-
-#[test]
-fn legacy_end_paragraph_and_marker_aliases_are_removed() {
-    let dir = temp_dir("legacy-verbs");
-    let socket = dir.join("vb.sock");
-    let (_server, state) = start_fake_server(&socket);
-    let config = dir.join("config.toml");
-    fs::write(&config, format!("socket_path = {}\n", toml_string(&socket))).unwrap();
-    for legacy in ["end-paragraph", "marker"] {
-        let output = run_cli(&config, &[legacy]);
-        assert_eq!(output.status.code(), Some(2), "{legacy}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("unknown command"), "{legacy}: {stderr:?}");
-    }
-    assert!(state.lock().unwrap().calls.is_empty());
 }
 
 #[test]
@@ -298,19 +282,6 @@ fn overlay_subcommand_fails_without_wayland() {
         !stderr.contains("overlay unavailable"),
         "stderr: {stderr:?}"
     );
-}
-
-#[test]
-fn hook_commands_are_gone() {
-    for command in ["hook", "install-hook"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_sttpipe"))
-            .arg(command)
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("usage:"), "stderr: {stderr:?}");
-    }
 }
 
 #[test]

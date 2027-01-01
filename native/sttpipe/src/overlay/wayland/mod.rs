@@ -387,7 +387,6 @@ impl App {
             &self.fonts,
             &self.panel,
             draft.as_ref(),
-            self.form,
             &self.layout,
             scale_f,
             expansion,

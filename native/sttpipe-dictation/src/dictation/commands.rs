@@ -36,17 +36,13 @@ impl Daemon {
     /// the daemon lock is already held.
     pub fn plugin_status(&self) -> Value {
         let snapshot = self.status.read().unwrap_or_else(|e| e.into_inner());
-        let level = ((snapshot.input_level as f64) * 1000.0).round() / 1000.0;
-        let mut status = json!({
-            "state": snapshot.state,
-            "tag": tag_value(&snapshot.tag),
-            "input_level": level,
-            "display": Value::Object(self.display.payload()),
-        });
-        if let Some(error) = &snapshot.error {
-            status["error"] = Value::String(error.clone());
-        }
-        status
+        Value::Object(status_fields(
+            &snapshot.state,
+            &snapshot.tag,
+            snapshot.input_level,
+            &self.display,
+            snapshot.error.as_deref(),
+        ))
     }
 
     /// Timeline snapshot usable from plugin callbacks without the daemon lock.

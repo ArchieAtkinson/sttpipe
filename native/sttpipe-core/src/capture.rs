@@ -1,37 +1,10 @@
+use crate::process::{send_signal, wait_with_timeout, SIGKILL, SIGTERM};
 use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
-
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
-const SIGTERM: i32 = 15;
-const SIGKILL: i32 = 9;
-
-fn send_signal(child: &Child, signal: i32) {
-    unsafe {
-        kill(child.id() as i32, signal);
-    }
-}
-
-fn wait_with_timeout(child: &mut Child, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) => {}
-            Err(_) => return false,
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-}
+use std::time::Duration;
 
 pub const SAMPLE_RATE: u32 = 16000;
 pub const BYTES_PER_SAMPLE: usize = 4;
@@ -161,9 +134,9 @@ impl PwRecordCapture {
         if let Some(running) = self.running.take() {
             running.stop.store(true, Ordering::SeqCst);
             if let Ok(mut child) = running.child.lock() {
-                send_signal(&child, SIGTERM);
+                send_signal(child.id(), SIGTERM);
                 if !wait_with_timeout(&mut child, Duration::from_secs(2)) {
-                    send_signal(&child, SIGKILL);
+                    send_signal(child.id(), SIGKILL);
                     let _ = child.wait();
                 }
             }
@@ -248,16 +221,6 @@ fn pump(
     }
 }
 
-pub fn frame_samples(frame: &AudioFrame, start_sample: i64, end_sample: i64) -> Vec<u8> {
-    let total = frame.num_samples() as i64;
-    let start = (start_sample - frame.start_sample).clamp(0, total) as usize;
-    let end = (end_sample - frame.start_sample).clamp(0, total) as usize;
-    if end <= start {
-        return Vec::new();
-    }
-    frame.samples[start * BYTES_PER_SAMPLE..end * BYTES_PER_SAMPLE].to_vec()
-}
-
 pub fn frame_level(samples: &[u8]) -> f32 {
     let values: Vec<f32> = samples
         .chunks_exact(BYTES_PER_SAMPLE)
@@ -283,6 +246,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
+    use std::time::Instant;
 
     static FAKE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -475,27 +439,21 @@ mod tests {
     }
 
     #[test]
-    fn frame_samples_slices_on_sample_boundaries() {
+    fn audio_frame_sample_bounds() {
         let pcm: Vec<u8> = (0..10u8).flat_map(|i| [i, i, i, i]).collect();
         let frame = AudioFrame {
             start_sample: 100,
-            samples: pcm.clone(),
+            samples: pcm,
         };
         assert_eq!(frame.num_samples(), 10);
         assert_eq!(frame.end_sample(), 110);
-        assert_eq!(frame_samples(&frame, 102, 106), pcm[8..24].to_vec());
-        assert_eq!(frame_samples(&frame, 0, 105), pcm[..20].to_vec());
-        assert!(frame_samples(&frame, 0, 50).is_empty());
-        assert!(frame_samples(&frame, 120, 130).is_empty());
-        assert!(frame_samples(&frame, 104, 102).is_empty());
-        assert_eq!(frame_samples(&frame, 95, 102), pcm[..8].to_vec());
 
         let odd = AudioFrame {
             start_sample: 0,
             samples: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
         };
         assert_eq!(odd.num_samples(), 2);
-        assert_eq!(frame_samples(&odd, 0, 10), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(odd.end_sample(), 2);
     }
 
     #[test]

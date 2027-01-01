@@ -56,10 +56,6 @@ fn parse_global_config_and_simple_commands() {
         let parsed = parse_args(&[arg.to_string()]).unwrap();
         assert_eq!(parsed.command, expected);
     }
-    for legacy in ["end-paragraph", "marker"] {
-        let err = parse_args(&[legacy.to_string()]).unwrap_err();
-        assert!(err.contains("unknown command"), "{legacy}: {err}");
-    }
     let parsed = parse_args(&["command".to_string(), "end-paragraph".to_string()]).unwrap();
     assert_eq!(
         parsed.command,

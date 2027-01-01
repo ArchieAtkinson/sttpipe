@@ -25,7 +25,7 @@ pub struct RunOptions {
     pub env: Option<Vec<(String, String)>>,
 }
 
-pub(super) fn result_to_lua(lua: &Lua, result: &JobResult) -> mlua::Result<Table> {
+pub(crate) fn result_to_lua(lua: &Lua, result: &JobResult) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     table.set("stdout", result.stdout.as_str())?;
     table.set("stderr", result.stderr.as_str())?;
@@ -42,6 +42,3 @@ pub fn job_to_lua(lua: &Lua, job: &Job) -> mlua::Result<Table> {
     Ok(table)
 }
 
-pub fn result_to_lua_table(lua: &Lua, result: &JobResult) -> mlua::Result<Table> {
-    result_to_lua(lua, result)
-}

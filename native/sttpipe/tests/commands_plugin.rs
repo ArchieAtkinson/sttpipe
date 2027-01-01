@@ -238,7 +238,7 @@ fn tokens_after_command_are_held_until_the_next_segment() {
     assert!(feed(&mut parser, "next ", 0).tokens.is_empty());
     assert!(feed(&mut parser, "sentence.", 0).tokens.is_empty());
 
-    // The old segment flush must not release post-command words before the marker.
+    // A segment flush must not release post-command words before the marker.
     let old_flush = parser.flush().unwrap();
     assert!(old_flush.tokens.is_empty());
     assert!(old_flush.actions.is_empty());
@@ -281,7 +281,7 @@ fn held_post_command_tokens_release_on_the_next_segment_flush() {
 fn same_tag_command_does_not_hold_following_text() {
     let dir = temp_dir("same-tag");
     let mut parser = transformer(&dir, json!({}));
-    let mut thought = |text: &str| {
+    let thought = |text: &str| {
         let mut token = tok(text, 0);
         token.tag = Some(Tag::new("thought"));
         token

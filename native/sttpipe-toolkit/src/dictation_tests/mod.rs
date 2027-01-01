@@ -1,3 +1,7 @@
+// Test harness shared across the toolkit dictation tests; some helpers are only
+// needed by a subset of the test files, so dead_code is expected here.
+#![allow(dead_code)]
+
 use std::collections::HashMap;
 use std::io;
 use std::io::{BufRead, BufReader, Write};

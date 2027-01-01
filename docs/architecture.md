@@ -1,6 +1,6 @@
 # sttpipe architecture
 
-sttpipe is split into a narrow native **core**, a **dictation** model crate, a **plugin** host crate, a thin **toolkit** server/wiring crate, a pure **overlay** crate, a wire **protocol** crate, bundled **Lua plugins**, and the **clients** in the binary. Core turns microphone audio into live text samples and errors; dictation owns the stateful model; plugins supply policy; the toolkit wires them to the socket server; clients drive and observe the daemon over that socket. The design record is [docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md](superpowers/specs/2026-12-31-toolkit-architecture-design.md).
+sttpipe is split into a narrow native **core**, a **dictation** model crate, a **plugin** host crate, a thin **toolkit** server/wiring crate, a pure **overlay** crate, a wire **protocol** crate, bundled **Lua plugins**, and the **clients** in the binary. Core turns microphone audio into live text samples and errors; dictation owns the stateful model; plugins supply policy; the toolkit wires them to the socket server; clients drive and observe the daemon over that socket. See [docs/design.md](design.md) for the design rationale behind these choices.
 
 ## Layers
 

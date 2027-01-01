@@ -31,7 +31,6 @@ pub enum SessionState {
 pub enum ErrorSource {
     Stt,
     Capture,
-    SttFinal,
 }
 
 #[derive(Debug, Clone, PartialEq)]

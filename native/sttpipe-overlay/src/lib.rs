@@ -8,4 +8,7 @@ pub mod model;
 pub mod position;
 pub mod snapshot;
 
+#[cfg(test)]
+mod test_support;
+
 pub const MAX_BUFFER_SCALE: u32 = 4;

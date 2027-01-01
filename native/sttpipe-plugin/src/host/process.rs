@@ -17,12 +17,6 @@ fn terminate_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// Runs an external process, capturing stdout/stderr with an optional timeout.
-#[allow(dead_code)]
-pub fn run_process(argv: &[String], opts: &RunOptions) -> JobResult {
-    run_process_cancellable(argv, opts, None)
-}
-
 pub(crate) fn run_process_cancellable(
     argv: &[String],
     opts: &RunOptions,

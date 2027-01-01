@@ -22,12 +22,6 @@ pub enum OutputOp {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionCommand {
-    Tag(String),
-    SessionToggle,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ErrorSource {
@@ -35,12 +29,6 @@ pub enum ErrorSource {
     Capture,
     Plugin,
     SttFinal,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ErrorEvent {
-    pub message: String,
-    pub source: ErrorSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,17 +61,6 @@ impl Event {
             timeline,
             session: 0,
         }
-    }
-
-    pub fn input(
-        name: impl Into<String>,
-        at_sample: i64,
-        state: impl Into<String>,
-        tag: impl Into<Option<Tag>>,
-        data: Map<String, Value>,
-        timeline: Value,
-    ) -> Self {
-        Self::lifecycle(name, at_sample, state, tag, data, timeline)
     }
 }
 
@@ -222,7 +199,7 @@ mod tests {
         let mut data = serde_json::Map::new();
         data.insert("action".to_string(), json!("start"));
         let timeline = json!({"events": [], "tokens": []});
-        let event = Event::input(
+        let event = Event::lifecycle(
             "session_toggle",
             16,
             "recording",

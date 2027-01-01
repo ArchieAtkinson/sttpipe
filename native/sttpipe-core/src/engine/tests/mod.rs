@@ -82,19 +82,10 @@ impl FakeCapture {
         for _ in 0..samples {
             data.extend_from_slice(&value.to_le_bytes());
         }
-        self.deliver(AudioFrame::new(start, data));
+        self.emit_frame(AudioFrame::new(start, data));
     }
 
     fn emit_frame(&self, frame: AudioFrame) {
-        let callbacks = self.callbacks.lock().unwrap();
-        if let Some(on_frame) = &callbacks.on_frame {
-            on_frame(frame);
-        } else {
-            panic!("capture has no on_frame");
-        }
-    }
-
-    fn deliver(&self, frame: AudioFrame) {
         let callbacks = self.callbacks.lock().unwrap();
         if let Some(on_frame) = &callbacks.on_frame {
             on_frame(frame);

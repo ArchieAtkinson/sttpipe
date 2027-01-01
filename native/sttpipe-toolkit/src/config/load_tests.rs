@@ -506,19 +506,6 @@
     }
 
     #[test]
-    fn legacy_output_keys_are_rejected_with_migration_hint() {
-        let root = temp_dir("legacy-output");
-        let env = fixture(&root);
-        for legacy in ["live_typing = false\n", "stream_output = false\n"] {
-            let path = write_config(&root, legacy);
-            let err = load_config(Some(&path), &env).unwrap_err();
-            let key = legacy.split(' ').next().unwrap();
-            assert!(err.0.contains(key), "{err}");
-            assert!(err.0.contains("output_mode"), "{err}");
-        }
-    }
-
-    #[test]
     fn invalid_output_mode_rejected() {
         let root = temp_dir("output-mode-invalid");
         let env = fixture(&root);

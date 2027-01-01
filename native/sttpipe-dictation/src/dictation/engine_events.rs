@@ -10,7 +10,6 @@ fn map_core_source(source: CoreErrorSource) -> ErrorSource {
     match source {
         CoreErrorSource::Stt => ErrorSource::Stt,
         CoreErrorSource::Capture => ErrorSource::Capture,
-        CoreErrorSource::SttFinal => ErrorSource::SttFinal,
     }
 }
 

@@ -70,10 +70,6 @@ impl MessageBus {
         }
     }
 
-    pub fn roles(&self) -> &[String] {
-        &self.roles
-    }
-
     pub fn set_deliverer(&self, role: &str, deliverer: DeliverFn) {
         if self.roles.iter().any(|candidate| candidate == role) {
             self.deliverers
@@ -81,10 +77,6 @@ impl MessageBus {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(role.to_string(), deliverer);
         }
-    }
-
-    pub fn send(&self, from: &str, to: &str, value: JsonValue) -> Result<bool, String> {
-        self.send_with_session(from, to, 0, value)
     }
 
     pub fn send_with_session(
@@ -129,16 +121,8 @@ impl InstructionBudget {
         }
     }
 
-    pub fn limit(&self) -> u64 {
-        self.limit
-    }
-
     pub fn reset(&self) {
         self.inner.store(0, Ordering::SeqCst);
-    }
-
-    pub fn used(&self) -> u64 {
-        self.inner.load(Ordering::SeqCst)
     }
 
     /// Charge `instructions` against the budget; returns true when exceeded.
@@ -152,7 +136,7 @@ impl InstructionBudget {
 ///
 /// The async `spawn` completion seam is [`HostShared::set_job_handler`]: the
 /// background process thread calls the installed handler with the owning
-/// plugin's `job` and `result`. The Task 6 dispatcher installs a handler that
+/// plugin's `job` and `result`. The dispatcher installs a handler that
 /// forwards `(job, result)` to that plugin's worker inbox, which invokes the
 /// plugin's `on_job(job, result)`.
 pub struct HostShared {
@@ -459,11 +443,11 @@ mod tests {
         host.set_message_bus(Arc::clone(&bus));
         for _ in 0..MESSAGE_QUEUE_CAP {
             assert!(bus
-                .send(ROLE_TRANSFORMER, ROLE_CONSUMER, json!(1))
+                .send_with_session(ROLE_TRANSFORMER, ROLE_CONSUMER, 0, json!(1))
                 .unwrap());
         }
         assert!(!bus
-            .send(ROLE_TRANSFORMER, ROLE_CONSUMER, json!(1))
+            .send_with_session(ROLE_TRANSFORMER, ROLE_CONSUMER, 0, json!(1))
             .unwrap());
     }
 }

@@ -219,7 +219,7 @@ fn speaking_light_tracks_voice_activity() {
     assert_eq!(speaking_on(&harness), Some(true));
 
     harness.send(event("session_stop", at, "idle", JsonMap::new()));
-    assert!(harness.display.is_empty());
+    assert!(harness.display.payload().is_empty());
     assert!(harness.sink.fatals().is_empty());
 }
 

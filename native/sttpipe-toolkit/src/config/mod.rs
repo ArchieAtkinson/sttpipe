@@ -4,7 +4,9 @@ mod paths;
 
 pub use env::{state_dir, Env};
 pub use load::load_config;
-pub use paths::{resolve_worker_bin, WORKER_RELATIVE_PATH};
+pub use paths::resolve_worker_bin;
+#[cfg(test)]
+pub(crate) use paths::WORKER_RELATIVE_PATH;
 
 use crate::dictation::OutputMode;
 use serde_json::Value as JsonValue;

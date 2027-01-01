@@ -317,8 +317,6 @@ pub fn build_panel(snapshot: &OverlaySnapshot, items: &[OverlayItem]) -> PanelMo
     }
 }
 
-/// Resolves the `keybinds` item from the Niri config, falling back to the
-/// bundled default binds when no matching bind is found.
 #[cfg(test)]
 #[path = "model_tests.rs"]
 mod tests;

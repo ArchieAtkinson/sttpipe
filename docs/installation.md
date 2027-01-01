@@ -82,13 +82,3 @@ spawn-at-startup "sh" "-c" "systemctl --user import-environment WAYLAND_DISPLAY 
 
 This is a fallback for setups without a usable `graphical-session.target`; the default is the normal Home Manager systemd user integration.
 
-## Migrating from voice-bridge
-
-This project was previously named `voice-bridge`. To migrate an existing installation:
-
-1. Stop and disable the old units: `systemctl --user disable --now voice-bridge.service voice-bridge-overlay.service`.
-2. In Home Manager, rename `services.voice-bridge` to `services.sttpipe` and update the flake input to `inputs.sttpipe` with `homeModules.default` (or `homeModules.sttpipe`).
-3. If config or state was not Home Manager-managed, move the old directories by hand: `~/.config/voice-bridge` to `~/.config/sttpipe`, and `~/.local/state/voice-bridge` (or `$XDG_STATE_HOME/voice-bridge`) to `sttpipe` under the same parent. Move the `voice-bridge` cues directory under `$XDG_CACHE_HOME` as well if you keep the cue cache.
-4. Update Niri bind and startup commands to invoke `sttpipe` instead of `voice-bridge`.
-5. Remove any stale old socket: `$XDG_RUNTIME_DIR/voice-bridge.sock` or `/tmp/voice-bridge-<uid>.sock`.
-6. Rebuild, switch Home Manager, and start `sttpipe.service` and `sttpipe-overlay.service`.

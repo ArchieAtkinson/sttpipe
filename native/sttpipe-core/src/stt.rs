@@ -1,3 +1,4 @@
+use crate::process::{send_signal, wait_with_timeout, SIGKILL, SIGTERM};
 use crate::tokens::SttToken;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -10,34 +11,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
-const SIGTERM: i32 = 15;
-const SIGKILL: i32 = 9;
-
-fn send_signal(pid: u32, signal: i32) {
-    unsafe {
-        kill(pid as i32, signal);
-    }
-}
-
-fn wait_with_timeout(proc: &mut Child, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match proc.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) => {}
-            Err(_) => return false,
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
+#[derive(Clone)]
 pub struct SttCallbacks {
     pub on_update: Arc<dyn Fn(u64, String, String, Vec<SttToken>) + Send + Sync>,
     pub on_final: Arc<dyn Fn(u64, String, Vec<SttToken>) + Send + Sync>,
@@ -52,38 +26,6 @@ pub trait SttBackend: Send {
     fn end(&self, stream: u64);
     fn cancel(&self, stream: u64);
     fn close(&mut self);
-}
-
-impl SttBackend for SttProcess {
-    fn start(&mut self, callbacks: SttCallbacks) -> io::Result<()> {
-        SttProcess::start(self, callbacks)
-    }
-    fn begin(&self, stream: u64, spec: Value) {
-        SttProcess::begin(self, stream, spec)
-    }
-    fn feed(&self, stream: u64, samples: &[u8]) {
-        SttProcess::feed(self, stream, samples)
-    }
-    fn end(&self, stream: u64) {
-        SttProcess::end(self, stream)
-    }
-    fn cancel(&self, stream: u64) {
-        SttProcess::cancel(self, stream)
-    }
-    fn close(&mut self) {
-        SttProcess::close(self)
-    }
-}
-
-impl Clone for SttCallbacks {
-    fn clone(&self) -> Self {
-        Self {
-            on_update: Arc::clone(&self.on_update),
-            on_final: Arc::clone(&self.on_final),
-            on_error: Arc::clone(&self.on_error),
-            on_ready: self.on_ready.as_ref().map(Arc::clone),
-        }
-    }
 }
 
 enum Outgoing {
@@ -122,7 +64,18 @@ impl SttProcess {
         self.proc.is_some()
     }
 
-    pub fn start(&mut self, callbacks: SttCallbacks) -> io::Result<()> {
+    fn send(&self, message: Value) {
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(Outgoing::Line(message));
+        }
+    }
+}
+
+impl SttBackend for SttProcess {
+    fn start(&mut self, callbacks: SttCallbacks) -> io::Result<()> {
         if self.proc.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -175,33 +128,24 @@ impl SttProcess {
         Ok(())
     }
 
-    fn send(&self, message: Value) {
-        if self.closing.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Some(sender) = &self.sender {
-            let _ = sender.send(Outgoing::Line(message));
-        }
-    }
-
-    pub fn begin(&self, segment: u64, stream: Value) {
+    fn begin(&self, segment: u64, stream: Value) {
         self.send(json!({"cmd": "begin", "segment": segment, "stream": stream}));
     }
 
-    pub fn feed(&self, segment: u64, samples: &[u8]) {
+    fn feed(&self, segment: u64, samples: &[u8]) {
         let pcm = STANDARD.encode(samples);
         self.send(json!({"cmd": "audio", "segment": segment, "pcm": pcm}));
     }
 
-    pub fn end(&self, segment: u64) {
+    fn end(&self, segment: u64) {
         self.send(json!({"cmd": "end", "segment": segment}));
     }
 
-    pub fn cancel(&self, segment: u64) {
+    fn cancel(&self, segment: u64) {
         self.send(json!({"cmd": "cancel", "segment": segment}));
     }
 
-    pub fn close(&mut self) {
+    fn close(&mut self) {
         self.closing.store(true, Ordering::SeqCst);
         if let Some(sender) = self.sender.take() {
             let _ = sender.send(Outgoing::Line(json!({"cmd": "shutdown"})));

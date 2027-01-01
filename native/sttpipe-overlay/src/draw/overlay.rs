@@ -7,7 +7,7 @@ use crate::metrics::{
     inline_row_width, inline_state_slot_center, text_baseline, text_width, DOT_DIAMETER,
     SIDE_PADDING,
 };
-use crate::model::{OverlayForm, PanelModel};
+use crate::model::PanelModel;
 use tiny_skia::Pixmap;
 
 const PILL_RADIUS: f32 = ROW_HEIGHT as f32 / 2.0;
@@ -18,7 +18,6 @@ pub fn render_overlay(
     fonts: &OverlayFonts,
     panel: &PanelModel,
     draft: Option<&DraftRender<'_>>,
-    _form: OverlayForm,
     layout: &OverlayLayout,
     scale: f32,
     expansion: f32,

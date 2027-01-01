@@ -51,6 +51,25 @@ fn error_data(message: &str, source: ErrorSource) -> Map<String, Value> {
     ])
 }
 
+fn status_fields(
+    state: &str,
+    tag: &Option<Tag>,
+    input_level: f32,
+    display: &DisplayStore,
+    error: Option<&str>,
+) -> Map<String, Value> {
+    let level = ((input_level as f64) * 1000.0).round() / 1000.0;
+    let mut status = Map::new();
+    status.insert("state".to_string(), Value::String(state.to_string()));
+    status.insert("tag".to_string(), tag_value(tag));
+    status.insert("input_level".to_string(), json!(level));
+    status.insert("display".to_string(), Value::Object(display.payload()));
+    if let Some(error) = error {
+        status.insert("error".to_string(), Value::String(error.to_string()));
+    }
+    status
+}
+
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub const IDLE: &str = "idle";
@@ -396,13 +415,14 @@ impl Inner {
     }
 
     fn reply(&self, ok: bool, error: Option<&str>, extra: Map<String, Value>) -> Value {
-        let mut reply = Map::new();
+        let mut reply = status_fields(
+            &self.state,
+            &self.tag,
+            self.input_level,
+            &self.display,
+            error.or(self.error.as_deref()),
+        );
         reply.insert("ok".to_string(), Value::Bool(ok));
-        reply.insert("state".to_string(), Value::String(self.state.clone()));
-        reply.insert("tag".to_string(), tag_value(&self.tag));
-        let level = ((self.input_level as f64) * 1000.0).round() / 1000.0;
-        reply.insert("input_level".to_string(), json!(level));
-        reply.insert("display".to_string(), Value::Object(self.display.payload()));
         if self.config.output_mode.is_draft() {
             let (preview, tentative) = self.draft_preview_parts();
             reply.insert(
@@ -413,11 +433,6 @@ impl Inner {
                     "tentative": tentative,
                 }),
             );
-        }
-        if let Some(error) = error {
-            reply.insert("error".to_string(), Value::String(error.to_string()));
-        } else if let Some(error) = &self.error {
-            reply.insert("error".to_string(), Value::String(error.clone()));
         }
         for (key, value) in extra {
             reply.insert(key, value);

@@ -177,6 +177,6 @@ mod tests {
             json!({"formatter.wrapper": {"type": "badge", "text": "prose"}})
         );
         assert_eq!(formatter.format("prose", "boom", false), None);
-        assert!(store.is_empty());
+        assert!(store.payload().is_empty());
     }
 }

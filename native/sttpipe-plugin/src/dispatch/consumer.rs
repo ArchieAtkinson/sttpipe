@@ -2,7 +2,7 @@ use super::convert::{event_to_lua, ops_to_lua};
 use super::queue::{FinishGuard, FinishSignal, WorkerQueue};
 use super::{ActionSink, Message};
 use crate::host::{
-    job_to_lua, json_to_lua, result_to_lua_table, HostShared, InstructionBudget, LogFn, LuaHost,
+    job_to_lua, json_to_lua, result_to_lua, HostShared, InstructionBudget, LogFn, LuaHost,
     ROLE_CONSUMER,
 };
 use crate::loader::LoadedPlugin;
@@ -37,9 +37,6 @@ impl LuaConsumer {
         }
     }
 
-    pub fn name(&self) -> &str {
-        &self.name
-    }
 }
 
 /// Serial consumer worker: owns one consumer's queue and thread.
@@ -117,7 +114,6 @@ impl ConsumerWorker {
                     on_job,
                     on_message,
                     budget,
-                    log: log.clone(),
                     display,
                     actions,
                     disabled: false,
@@ -188,7 +184,6 @@ struct WorkerCtx {
     on_job: Option<Function>,
     on_message: Option<Function>,
     budget: InstructionBudget,
-    log: LogFn,
     display: Option<Arc<DisplayStore>>,
     actions: Arc<dyn ActionSink>,
     disabled: bool,
@@ -269,7 +264,7 @@ impl WorkerCtx {
                 self._host.shared().set_callback_session(session);
                 let lua_job = job_to_lua(&self.lua, &job).map_err(|e| e.to_string())?;
                 let lua_result =
-                    result_to_lua_table(&self.lua, &result).map_err(|e| e.to_string())?;
+                    result_to_lua(&self.lua, &result).map_err(|e| e.to_string())?;
                 self.budget.reset();
                 let value = callback
                     .call::<Value>((lua_job, lua_result))

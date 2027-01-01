@@ -950,7 +950,9 @@
             .expect("loader installs a message bus");
         let sink = Arc::new(RecordingSink::new());
         let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
-        assert!(bus.send("transformer", "consumer", json!({"n": 3})).unwrap());
+        assert!(bus
+            .send_with_session("transformer", "consumer", 0, json!({"n": 3}))
+            .unwrap());
         assert!(dispatcher.drain(Duration::from_secs(2)));
         assert_eq!(
             sink.actions(),
@@ -1016,7 +1018,7 @@
             text: "a".to_string(),
         });
         assert!(wait_log(&logs, "plugin displayer disabled:", Duration::from_secs(2)));
-        assert!(store.is_empty());
+        assert!(store.payload().is_empty());
         dispatcher.close();
     }
 

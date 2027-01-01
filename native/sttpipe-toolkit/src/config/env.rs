@@ -14,22 +14,13 @@ impl Env {
         }
     }
 
-    pub fn new(vars: impl IntoIterator<Item = (String, String)>) -> Self {
-        Self {
-            vars: vars.into_iter().collect(),
-        }
-    }
-
     pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
-        Self::new(
-            pairs
+        Self {
+            vars: pairs
                 .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string())),
-        )
-    }
-
-    pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.vars.insert(key.into(), value.into());
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {

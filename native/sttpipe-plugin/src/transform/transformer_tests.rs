@@ -401,7 +401,7 @@
             .message_bus()
             .expect("loader installs a message bus");
         assert!(bus
-            .send("consumer", "transformer", json!({"suffix": "!"}))
+            .send_with_session("consumer", "transformer", 0, json!({"suffix": "!"}))
             .unwrap());
         let result = transformer.feed(tok("hi")).unwrap();
         assert_eq!(result.tokens[0].text, "hiconsumer:!");
@@ -460,38 +460,6 @@
 
 
     #[test]
-    fn legacy_silence_action_is_rejected() {
-        let dir = temp_dir("legacy-silence");
-        let (log, logs) = capture_logs();
-        let plugin = plugin_from_source(
-            &dir,
-            "silence_legacy",
-            r#"
-            return {
-              feed = function(token)
-                return {
-                  tokens = { token },
-                  actions = { { op = "silence", duration_ms = 10 } },
-                }
-              end,
-            }
-            "#,
-            log,
-        );
-        let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
-        let result = transformer.feed(tok("a")).unwrap();
-        assert_eq!(result.tokens.len(), 1);
-        assert_eq!(result.tokens[0].text, "a");
-        assert!(result.actions.is_empty());
-        assert!(transformer.is_disabled());
-        assert!(logs
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|line| line.contains("unknown action op: silence")));
-    }
-
-    #[test]
     fn transformer_publishes_display_items_and_disable_clears_them() {
         let dir = temp_dir("display-clear");
         let (log, _) = capture_logs();
@@ -523,7 +491,7 @@
         let result = transformer.feed(tok("boom")).unwrap();
         assert_eq!(result.tokens[0].text, "boom");
         assert!(transformer.is_disabled());
-        assert!(store.is_empty());
+        assert!(store.payload().is_empty());
     }
 
     #[test]

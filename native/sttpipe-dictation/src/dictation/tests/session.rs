@@ -329,7 +329,6 @@ fn status_error_holds_after_failed_start() {
     assert_eq!(reply["error"], json!("no mic"));
     assert_eq!(h.daemon.status()["state"], json!("idle"));
     assert_eq!(h.daemon.status()["error"], json!("no mic"));
-    assert_eq!(h.daemon.status()["error"], json!("no mic"));
     assert_eq!(h.daemon.plugin_status()["error"], json!("no mic"));
 }
 

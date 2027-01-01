@@ -150,13 +150,6 @@ pub fn form_handle_height(dot_height: f32, pill_height: f32, expansion: f32) -> 
     lerp(dot_height, pill_height, expansion.clamp(0.0, 1.0)).max(1.0)
 }
 
-/// Opacity for the pill row contents (state label, tag, display items) as the
-/// handle expands. Zero in the dot form, one at full pill.
-pub fn form_content_alpha(expansion: f32) -> f32 {
-    let progress = ((expansion.clamp(0.0, 1.0) - 0.25) / 0.75).clamp(0.0, 1.0);
-    progress * progress * (3.0 - 2.0 * progress)
-}
-
 /// Horizontal slide offset for fading row contents. Slides in from the right
 /// and lands at zero in the pill form.
 pub fn form_content_offset(expansion: f32) -> f32 {
@@ -358,14 +351,6 @@ mod tests {
         assert_eq!(widths.first(), Some(&24.0));
         assert_eq!(widths.last(), Some(&180.0));
         assert!(widths.windows(2).all(|pair| pair[1] > pair[0]));
-
-        let alphas: Vec<f32> = [0.0, 0.5, 1.0]
-            .into_iter()
-            .map(form_content_alpha)
-            .collect();
-        assert_eq!(alphas.first(), Some(&0.0));
-        assert_eq!(alphas.last(), Some(&1.0));
-        assert!(alphas[1] > 0.0 && alphas[1] < 1.0);
 
         let offsets: Vec<f32> = [0.0, 0.5, 1.0]
             .into_iter()

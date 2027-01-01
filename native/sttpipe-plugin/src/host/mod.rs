@@ -36,17 +36,15 @@ pub struct LuaHost {
     lua: Lua,
     shared: Arc<HostShared>,
     module: Table,
-    config: JsonValue,
     config_table: Table,
     plugin_dir: PathBuf,
-    state_dir: PathBuf,
 }
 
 impl LuaHost {
     /// Creates a Lua 5.4 VM with the `sttpipe` host module installed.
     ///
-    /// `config` is a generic JSON object supplied by the caller (Task 8 builds
-    /// it from `config.toml` with defaults applied). It must contain a string
+    /// `config` is a generic JSON object supplied by the caller (built from
+    /// `config.toml` with defaults applied). It must contain a string
     /// `plugin_dir`; `state_dir` defaults to `plugin_dir` when absent. Both are
     /// added to the read-only Lua config view.
     pub fn new(config: JsonValue, log: LogFn) -> Result<Self, String> {
@@ -124,15 +122,9 @@ impl LuaHost {
             lua,
             shared,
             module,
-            config: view,
             config_table,
             plugin_dir,
-            state_dir,
         })
-    }
-
-    pub fn config(&self) -> &JsonValue {
-        &self.config
     }
 
     pub fn config_table(&self) -> Table {
@@ -141,10 +133,6 @@ impl LuaHost {
 
     pub fn plugin_dir(&self) -> &Path {
         &self.plugin_dir
-    }
-
-    pub fn state_dir(&self) -> &Path {
-        &self.state_dir
     }
 
     pub fn lua(&self) -> &Lua {
@@ -208,12 +196,6 @@ impl LuaHost {
         let role = self.shared.role()?;
         let bus = self.shared.message_bus()?;
         bus.inbox(&role)
-    }
-
-    pub(crate) fn drain_messages(&self) -> Vec<(String, JsonValue)> {
-        self.message_inbox()
-            .map(|inbox| inbox.drain())
-            .unwrap_or_default()
     }
 
     pub fn is_fatal(&self) -> bool {

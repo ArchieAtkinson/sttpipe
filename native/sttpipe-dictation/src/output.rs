@@ -57,6 +57,7 @@ impl SegmentOutput {
         &self.raw
     }
 
+    #[cfg(test)]
     pub fn emitted(&self) -> &str {
         &self.emitted
     }
@@ -365,14 +366,6 @@ mod tests {
         assert_eq!(out.emitted(), "<!-- a- -c");
         assert_eq!(out.finish(), " -->");
         assert_eq!(out.emitted(), "<!-- a- -c -->");
-    }
-
-    #[test]
-    fn discard_pending_whitespace_trims_raw() {
-        let mut out = plain();
-        assert_eq!(out.feed("Hello "), "Hello");
-        out.discard_pending_whitespace();
-        assert_eq!(out.raw(), "Hello");
     }
 
     #[test]

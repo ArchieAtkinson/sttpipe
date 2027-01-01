@@ -164,9 +164,6 @@ fn serve_stream(
     let mut compute = Duration::ZERO;
     let mut frames = 0u64;
     let mut updates = 0u64;
-    let mut input_ms = 0i64;
-    let mut committed_ms = 0i64;
-    let mut buffered_ms = 0i64;
     let mut last_log = Instant::now();
     loop {
         let mut line = String::new();
@@ -199,9 +196,9 @@ fn serve_stream(
                 let update = stream.feed(&samples).map_err(|e| e.to_string())?;
                 compute += started.elapsed();
                 frames += 1;
-                input_ms = update.input_received_ms;
-                committed_ms = update.audio_committed_ms;
-                buffered_ms = update.buffered_ms;
+                let input_ms = update.input_received_ms;
+                let committed_ms = update.audio_committed_ms;
+                let buffered_ms = update.buffered_ms;
                 if update.committed_changed || update.tentative_changed {
                     let text = stream.text();
                     let tokens = stream_tokens(stream);

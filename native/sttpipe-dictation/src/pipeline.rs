@@ -22,6 +22,7 @@ impl TextPipeline {
         }
     }
 
+    #[cfg(test)]
     pub fn active_len(&self) -> usize {
         self.plugins.len()
     }
@@ -193,7 +194,7 @@ mod tests {
                 return Ok(TransformResult {
                     tokens: vec![],
                     actions: vec![Action::Trigger {
-                        command: "marker".to_string(),
+                        command: "session-toggle".to_string(),
                         args: Map::new(),
                     }],
                 });
@@ -257,7 +258,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![Action::Trigger {
-                command: "marker".to_string(),
+                command: "session-toggle".to_string(),
                 args: Map::new(),
             }]
         );

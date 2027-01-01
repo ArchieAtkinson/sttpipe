@@ -149,14 +149,6 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     let Some(data) = value.as_table() else {
         return Err(ConfigError("config root must be a table".to_string()));
     };
-    for legacy in ["live_typing", "stream_output"] {
-        if data.contains_key(legacy) {
-            return Err(ConfigError(format!(
-                "{legacy} was replaced by output_mode (\"stream\", \"segment\" or \"draft\"); use output_mode instead"
-            )));
-        }
-    }
-
     for key in [
         "socket_path",
         "cue_dir",

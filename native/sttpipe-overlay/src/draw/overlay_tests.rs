@@ -8,8 +8,9 @@
     };
     use crate::metrics::{inline_item_width, INLINE_GAP};
     use crate::model::{
-        build_panel, parse_overlay_items, snapshot_from_reply, InlineItem, PanelModel,
+        build_panel, parse_overlay_items, snapshot_from_reply, InlineItem, OverlayForm, PanelModel,
     };
+    use crate::test_support::test_layout;
     use serde_json::json;
     use std::time::{Duration, Instant};
     use sttpipe_protocol::display::DisplayPrimitive;
@@ -18,16 +19,6 @@
         let index = ((y * pixmap.width() + x) * 4) as usize;
         let data = pixmap.data();
         [data[index], data[index + 1], data[index + 2], data[index + 3]]
-    }
-
-    fn test_layout(row_width: f32, reserve_card: bool) -> OverlayLayout {
-        layout_overlay(
-            (100, 100),
-            (4000, 4000),
-            OverlayForm::Pill,
-            row_width,
-            reserve_card,
-        )
     }
 
     #[test]
@@ -58,7 +49,6 @@
             &fonts,
             &panel,
             None,
-            OverlayForm::Pill,
             &layout,
             scale,
             1.0,
@@ -123,7 +113,6 @@
             &fonts,
             &panel,
             None,
-            OverlayForm::Dot,
             &layout,
             1.0,
             0.0,
@@ -187,7 +176,6 @@
                 &fonts,
                 &panel,
                 None,
-                OverlayForm::Pill,
                 &layout,
                 scale,
                 expansion,
@@ -283,7 +271,6 @@
                 &fonts,
                 &panel,
                 None,
-                OverlayForm::Dot,
                 &layout,
                 scale,
                 0.0,
@@ -795,7 +782,6 @@
             &fonts,
             &panel,
             Some(&draft),
-            OverlayForm::Pill,
             &overlay_layout,
             1.0,
             1.0,
@@ -873,7 +859,6 @@
             &fonts,
             &panel,
             Some(&draft),
-            OverlayForm::Pill,
             &overlay_layout,
             1.0,
             1.0,
@@ -925,7 +910,6 @@
             &fonts,
             &panel,
             Some(&draft),
-            OverlayForm::Pill,
             &overlay_layout,
             1.0,
             1.0,

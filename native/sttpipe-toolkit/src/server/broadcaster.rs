@@ -166,12 +166,6 @@ pub struct Broadcaster {
     capacity: usize,
 }
 
-impl Default for Broadcaster {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Broadcaster {
     pub fn new() -> Self {
         Self::with_capacity(SUBSCRIBER_QUEUE_CAPACITY)
@@ -206,6 +200,7 @@ impl Broadcaster {
             .retain(|subscriber| subscriber.id != id);
     }
 
+    #[cfg(test)]
     pub fn subscriber_count(&self) -> usize {
         self.state
             .lock()
@@ -270,7 +265,7 @@ impl Broadcaster {
     }
 }
 
-pub fn token_message(token: &Token) -> Value {
+fn token_message(token: &Token) -> Value {
     let t0_ms = token.t0_sample.map(|s| s as f64 / 16.0);
     let t1_ms = token.t1_sample.map(|s| s as f64 / 16.0);
     let mut map = Map::new();

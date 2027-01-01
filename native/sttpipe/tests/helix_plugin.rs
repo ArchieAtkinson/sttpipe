@@ -122,14 +122,13 @@ fn config_for(dir: &Path, script: &Path, key_delay_ms: i64) -> JsonValue {
 struct Harness {
     dispatcher: Dispatcher,
     sink: Arc<RecordingSink>,
-    logs: Arc<Mutex<Vec<String>>>,
     log_path: PathBuf,
 }
 
 impl Harness {
     fn new(dir: &Path, key_delay_ms: i64, fail_on: Option<usize>) -> Self {
         let (script, log_path) = write_fake_wtype(dir, fail_on);
-        let (log, logs) = capture_logs();
+        let (log, _logs) = capture_logs();
         let config = config_for(dir, &script, key_delay_ms);
         let plugin = load_plugin(&config, "helix", log.clone()).unwrap();
         assert!(plugin.roles.consumer, "helix plugin must be a consumer");
@@ -139,7 +138,6 @@ impl Harness {
         Self {
             dispatcher,
             sink,
-            logs,
             log_path,
         }
     }

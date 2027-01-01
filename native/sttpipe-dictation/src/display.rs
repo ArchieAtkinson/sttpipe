@@ -61,13 +61,6 @@ impl DisplayStore {
             .map(|(key, item)| (key.clone(), item.to_value()))
             .collect()
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.items
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-    }
 }
 
 /// Validates a plugin name against the same identifier rules used for display namespaces.
@@ -128,7 +121,7 @@ mod tests {
             json!({"meter.level": {"type": "meter", "value": 0.5}})
         );
         store.clear_all();
-        assert!(store.is_empty());
+        assert!(store.payload().is_empty());
     }
 
     #[test]

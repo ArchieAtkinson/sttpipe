@@ -33,7 +33,7 @@ impl DisplayPrimitive {
                 reject_extra(&["text"])?;
                 let text = match object.get("text") {
                     Some(Value::String(text)) => text.clone(),
-                    _ => return Err(format!("display item field 'text' must be a string")),
+                    _ => return Err("display item field 'text' must be a string".to_string()),
                 };
                 if kind == "text" {
                     Ok(Self::Text(text))

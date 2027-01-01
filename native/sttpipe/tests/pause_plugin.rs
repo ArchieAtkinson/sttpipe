@@ -3,7 +3,7 @@ use sttpipe_toolkit::plugin::host::LogFn;
 use sttpipe_toolkit::plugin::loader::load_plugin;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

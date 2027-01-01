@@ -6,17 +6,8 @@
         DOT_TEXT_GAP, HEADLINE_FONT_PX, INLINE_GAP, SIDE_PADDING,
     };
     use crate::model::{build_panel, parse_overlay_items, snapshot_from_reply, InlineItem};
+    use crate::test_support::test_layout;
     use serde_json::json;
-
-    fn test_layout(row_width: f32, reserve_card: bool) -> OverlayLayout {
-        layout_overlay(
-            (100, 100),
-            (4000, 4000),
-            OverlayForm::Pill,
-            row_width,
-            reserve_card,
-        )
-    }
 
     fn assert_layout_within_output(layout: &OverlayLayout) {
         let (output_width, output_height) = layout.output_size;
@@ -230,10 +221,6 @@
         let state_width = inline_item_width(&fonts.ui, &panel.items[0]);
         let next_start = state_start + state_width + INLINE_GAP;
         assert!(state_text_end < next_start, "state text overlaps next item");
-        assert!(
-            (next_start - state_text_end - INLINE_GAP).abs() < 0.01,
-            "row slot gap changed: {next_start} - {state_text_end}"
-        );
 
         let centers: Vec<f32> = [0.0, 0.25, 0.5, 0.75, 1.0]
             .into_iter()

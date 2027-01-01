@@ -86,16 +86,7 @@ spawn-at-startup "sh" "-c" "cd /path/to/checkout && native/target/release/sttpip
 
 ## Default plugins
 
-By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silence"]`, loaded in order. Each name resolves to `<plugin_dir>/<name>.lua` if that file exists, otherwise to the bundled plugin embedded in the binary. A plugin that is missing or fails to load is logged and skipped; a plugin whose `validate(config)` raises an error aborts startup. The opt-in plugins `commands` and `pause` are not enabled by default. See [docs/api.md](docs/api.md) for the plugin contract.
-
-| Plugin | What it does |
-|---|---|
-| `dictation` | Sets the starting tag to `prose` at session start unless a tag was explicitly chosen while idle, and returns to `prose` after stop or an idle error; defines the `end-paragraph` command (paragraph break, continue in `prose`). |
-| `markdown` | Formats `thought` as `*body*` (escaping `*`) and `comment` as `<!-- body -->` (escaping `--` as `- -`); defines the `marker` command. |
-| `helix` | Types output through `wtype`, coalescing consecutive text into one invocation; handles markers and jumplist saves. |
-| `hooks` | Runs configured subprocesses for configured events. |
-| `cues` | Plays generated cue tones for tags, markers, paragraph breaks and errors. |
-| `silence` | Watches input audio level, emits generic `silence_start` / `silence_tick` / `silence_end` events and publishes the `silence.speaking` speech light for the overlay. |
+By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silence"]`, loaded in order. Each name resolves to `<plugin_dir>/<name>.lua` if that file exists, otherwise to the bundled plugin embedded in the binary. See [docs/api.md](docs/api.md#bundled-plugins) for what each bundled plugin does and the plugin contract, and [docs/api.md](docs/api.md#plugin-settings) for its settings and defaults.
 
 Set `plugins = []` to disable every plugin: the toolkit still produces plain untagged text with no default tag, formatters, typing, cues or hooks. If you override `plugins`, include `dictation` if you want the default `prose` tag and `end-paragraph`, and include `helix` if you want text typed.
 
@@ -125,7 +116,7 @@ The STT worker streams append-only `committed` text and volatile `tentative` tex
 
 ### Cue tones
 
-The `cues` plugin generates WAV files in `cue_dir` and plays them with `player_cmd`. Default tones (Hz, duration ms): prose 660/90, comment 520/90, thought 440/120, marker 880/60, paragraph 740/100, error 220/220. The current tag's tone plays on session start for the default tags, tag changes play the new tag's tone when one is defined, `command marker` plays the marker tone, `command end-paragraph` plays the paragraph tone while recording, and errors play the error tone. Override tag cues per tag:
+The `cues` plugin plays generated tones for tags, markers, paragraph breaks and errors. Default tones, trigger rules and the `tag_cues` schema are documented in [docs/api.md](docs/api.md#plugin-settings); override tag cues per tag:
 
 ```toml
 [plugin_config.cues]
@@ -136,7 +127,7 @@ Unknown keys or invalid cue values abort startup.
 
 ### Hooks
 
-The `hooks` plugin runs one-shot subprocesses for events listed under `[hooks]`. Command strings are split shell-style (no shell execution) with `~` expansion, and run off the capture/STT threads. Any non-empty event name is accepted, including lifecycle events (`session_start`, `session_toggle`, `session_stop`, `segment_final`, `tag`, `command`, `error`) and generic plugin events such as `silence_start`, `silence_tick`, `silence_end`, or a plugin's own named events:
+The `hooks` plugin runs one-shot subprocesses for events listed under `[hooks]`; see [docs/api.md](docs/api.md#hooks) for event delivery, the JSON payload, action format and failure handling. Any non-empty event name is accepted, including lifecycle events and generic plugin events:
 
 ```toml
 [hooks]
@@ -145,25 +136,15 @@ command = ["~/bin/on-command --flag"]
 silence_end = ["~/bin/after-silence"]
 ```
 
-Each hook receives one JSON event object on stdin (see [docs/api.md](docs/api.md) for the fields and timeline shape) and must print a JSON list of actions on stdout, for example `[]` or `[{"op":"append","text":" [hooked]"}]`. Non-zero exit, invalid JSON/actions, a spawn error, or a run exceeding `hook_timeout_ms` is logged and ignored; the session continues. Actions from concurrent hooks can apply asynchronously and out of event order.
-
 ### Silence events
 
-The default `silence` plugin watches core audio levels while recording and emits generic timeline/plugin/hook events:
-
-- `silence_start` with `data = {}` when the level first stays below the threshold.
-- `silence_tick` every `tick_ms` while silent, with cumulative `data = { silent_ms = ... }`.
-- `silence_end` when audio rises above the threshold with `data = { silent_ms = ..., reason = "speech" }`, or when the session stops while silent with `reason = "session_stop"`.
-
-Silence is only detected during a recording session, and a silence stretch continues across tag changes and boundaries. Configure the threshold (`0 < threshold <= 1`) and tick interval under `[plugin_config.silence]`:
+The default `silence` plugin emits generic `silence_start` / `silence_tick` / `silence_end` events while recording and publishes the `silence.speaking` display light; see [docs/api.md](docs/api.md#silence) for event payloads and [docs/api.md](docs/api.md#plugin-settings) for settings and defaults. A plugin or hook can react to these events; the `pause` plugin is the bundled consumer. Configure the threshold and tick interval under `[plugin_config.silence]`:
 
 ```toml
 [plugin_config.silence]
 threshold = 0.05
 tick_ms = 250
 ```
-
-A plugin or hook can react to these events; the `pause` plugin is the bundled consumer. While recording, the plugin also publishes the `silence.speaking` display item: a `light` driven by its own adaptive speech detector (a tracked noise floor, a smoothed level envelope and hysteresis, independent of the silence-event `threshold`). It is lit green when speech rises above the noise floor ("talking", debounced and with hysteresis so brief spikes and silence do not flicker it), dim when quiet ("silent"), and removed when recording stops. Without the `silence` plugin loaded there are no silence events and no speech light.
 
 ## Optional plugins
 
@@ -378,7 +359,7 @@ Set `STTPIPE_BIN` to test another build for the integration test. Install the te
 - [docs/architecture.md](docs/architecture.md): layers, crate map, data flow and extension surfaces.
 - [docs/api.md](docs/api.md): Lua plugin API v2, actions, events, commands, display items, jobs and failure semantics.
 - [docs/protocol.md](docs/protocol.md): Unix socket protocol v2 (control, queries, subscriptions, limits).
-- [docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md](docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md) and [docs/superpowers/plans/2026-12-31-toolkit-architecture.md](docs/superpowers/plans/2026-12-31-toolkit-architecture.md): architecture design and implementation plan.
+- [docs/design.md](docs/design.md): design principles and rationale behind the architecture.
 
 The native worker lives in `native/sttpipe-worker/`. Its protocol is newline-delimited JSON: commands `begin`, `audio` (base64 f32le), `end`, `cancel`, `shutdown`; events `ready`, `update(committed, tentative)`, `final`, `error`.
 

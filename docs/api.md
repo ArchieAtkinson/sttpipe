@@ -61,11 +61,26 @@ A plugin table may include `commands = { "name", ... }`, a contiguous list of no
 
 Per-plugin settings live in `config.plugin_config.<plugin>` (read from `[plugin_config.<plugin>]` in `config.toml`). `plugin_config` is always an object, empty by default; the toolkit passes it through read-only and does not interpret keys. Each loaded plugin validates its own namespace in `validate(config)`; a raised error aborts startup. Sections for plugins that are not loaded are ignored. The bundled plugins document these namespaces:
 
-- `plugin_config.cues`: `tag_cues = { <name> = { freq = <positive number>, duration_ms = <positive number> } }`; other keys rejected.
+- `plugin_config.cues`: `tag_cues = { <name> = { freq = <positive number>, duration_ms = <positive number> } }`; other keys rejected. Default tones (Hz, duration ms): prose 660/90, comment 520/90, thought 440/120, marker 880/60, paragraph 740/100, error 220/220. The current tag's tone plays on session start for the default tags; tag changes play the new tag's tone when defined; `marker` plays the marker tone; `end-paragraph` plays the paragraph tone while recording; errors play the error tone. Generated WAVs are cached in `cue_dir` and played with `player_cmd`.
 - `plugin_config.silence`: `threshold` (`0 < threshold <= 1`, default `0.05`) and `tick_ms` (positive integer, default `250`); other keys rejected. The bundled `silence` plugin is enabled by default and emits generic `silence_start` (`data = {}`), `silence_tick` (`data = { silent_ms }`) and `silence_end` (`data = { silent_ms, reason }`, `reason = "speech" | "session_stop"`) events from `on_level`, stamped at the exact level sample.
 - `plugin_config.pause`: `pause_ms` (positive integer, default `1500`), `action` (`paragraph` default, `marker`, `tag`, `stop`, `none`), `tag` (non-empty string, required for `action = "tag"`), `emit_marker` (boolean, default `false`); other keys rejected. The opt-in `pause` plugin consumes the silence plugin events and acts at most once per silence stretch once `silent_ms >= pause_ms` and new STT tokens exist since the session start or its previous action. It invokes `command end-paragraph`, `command marker`, `tag` or `session-toggle` and optionally emits a generic `silence` event with `{ duration_ms }`.
 
 The bundled `hooks` and `commands` plugins use top-level `[hooks]` and `[commands]` configuration tables rather than `plugin_config`; see their entries below and the [README](../README.md).
+
+### Bundled plugins
+
+By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silence"]`, loaded in order. The opt-in plugins `commands` and `pause` are not enabled by default.
+
+| Plugin | What it does |
+|---|---|
+| `dictation` | Sets the starting tag to `prose` (session start, unless a tag was explicitly chosen while idle) and restores it after stop or an idle error; defines the `end-paragraph` command (paragraph boundary, continue in `prose`). |
+| `markdown` | Formats `thought` as `*body*` (escaping `*`) and `comment` as `<!-- body -->` (escaping `--` as `- -`); defines the `marker` command. |
+| `helix` | Types output through `wtype`, coalescing consecutive text into one invocation; handles markers and jumplist saves. |
+| `hooks` | Runs configured subprocesses for configured events (see [Hooks](#hooks)). |
+| `cues` | Plays generated cue tones for tags, markers, paragraph breaks and errors. |
+| `silence` | Watches input audio level, emits generic `silence_start` / `silence_tick` / `silence_end` events and publishes the `silence.speaking` speech light (see [Silence](#silence)). |
+| `commands` (opt-in) | Transformer that recognises deterministic spoken commands; see [README](../README.md#spoken-commands). |
+| `pause` (opt-in) | Consumer of silence events that performs one configured action per silence stretch; see [README](../README.md#pause). |
 
 ### Display items
 

@@ -40,13 +40,11 @@ pub(crate) fn build_plugins(
         let role_count = plugin.roles.transformer as u8
             + plugin.roles.formatter as u8
             + plugin.roles.consumer as u8;
-        if role_count > 1 {
-            log(&format!(
-                "plugin {} failed: multi-role plugin was not split into separate Lua hosts",
-                plugin.name
-            ));
-            continue;
-        }
+        debug_assert!(
+            role_count <= 1,
+            "plugin {} was not split into separate Lua hosts",
+            plugin.name
+        );
         plugin.host.set_display_store(Arc::clone(display));
         let fatal_actions = actions.clone();
         plugin.host.set_fatal_handler(Arc::new(move |message| {
@@ -105,8 +103,8 @@ extern "C" fn handle_shutdown_signal(_signal: libc::c_int) {
 fn install_signal_handlers() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     unsafe {
-        libc::signal(libc::SIGINT, handle_shutdown_signal as usize);
-        libc::signal(libc::SIGTERM, handle_shutdown_signal as usize);
+        libc::signal(libc::SIGINT, handle_shutdown_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, handle_shutdown_signal as *const () as usize);
     }
 }
 

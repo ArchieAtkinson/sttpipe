@@ -2,7 +2,7 @@ mod broadcaster;
 mod connection;
 mod sink;
 
-pub use broadcaster::{Broadcaster, token_message};
+pub use broadcaster::Broadcaster;
 pub use connection::Server;
 pub use sink::BroadcastSink;
 

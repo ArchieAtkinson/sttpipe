@@ -4,18 +4,18 @@ use sttpipe_toolkit::dictation::Daemon;
 use sttpipe_toolkit::plugin::dispatch::ActionSink;
 use sttpipe_toolkit::stream::Action;
 
-pub(crate) struct DaemonActions {
+struct DaemonRef {
     daemon: Mutex<Option<Weak<Daemon>>>,
 }
 
-impl DaemonActions {
-    pub(crate) fn new() -> Self {
+impl DaemonRef {
+    fn new() -> Self {
         Self {
             daemon: Mutex::new(None),
         }
     }
 
-    pub(crate) fn attach(&self, daemon: &Arc<Daemon>) {
+    fn attach(&self, daemon: &Arc<Daemon>) {
         *self
             .daemon
             .lock()
@@ -28,6 +28,26 @@ impl DaemonActions {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .and_then(Weak::upgrade)
+    }
+}
+
+pub(crate) struct DaemonActions {
+    daemon: DaemonRef,
+}
+
+impl DaemonActions {
+    pub(crate) fn new() -> Self {
+        Self {
+            daemon: DaemonRef::new(),
+        }
+    }
+
+    pub(crate) fn attach(&self, daemon: &Arc<Daemon>) {
+        self.daemon.attach(daemon);
+    }
+
+    fn upgrade(&self) -> Option<Arc<Daemon>> {
+        self.daemon.upgrade()
     }
 }
 
@@ -57,29 +77,22 @@ impl ActionSink for DaemonActions {
 }
 
 pub(crate) struct DaemonQueries {
-    daemon: Mutex<Option<Weak<Daemon>>>,
+    daemon: DaemonRef,
 }
 
 impl DaemonQueries {
     pub(crate) fn new() -> Self {
         Self {
-            daemon: Mutex::new(None),
+            daemon: DaemonRef::new(),
         }
     }
 
     pub(crate) fn attach(&self, daemon: &Arc<Daemon>) {
-        *self
-            .daemon
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(daemon));
+        self.daemon.attach(daemon);
     }
 
     fn upgrade(&self) -> Option<Arc<Daemon>> {
-        self.daemon
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .and_then(Weak::upgrade)
+        self.daemon.upgrade()
     }
 
     pub(crate) fn status(&self) -> Value {
