@@ -686,6 +686,54 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
 
 [[package]]
+name = "sttpipe"
+version = "0.1.0"
+dependencies = [
+ "fontdue",
+ "libc",
+ "mlua",
+ "serde",
+ "serde_json",
+ "smithay-client-toolkit",
+ "sttpipe-core",
+ "sttpipe-toolkit",
+ "tiny-skia",
+ "wayland-client",
+]
+
+[[package]]
+name = "sttpipe-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sttpipe-toolkit"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mlua",
+ "serde",
+ "serde_json",
+ "sttpipe-core",
+ "toml",
+]
+
+[[package]]
+name = "sttpipe-worker"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "libc",
+ "serde",
+ "serde_json",
+ "transcribe-cpp",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -864,54 +912,6 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "voice-bridge"
-version = "0.1.0"
-dependencies = [
- "fontdue",
- "libc",
- "mlua",
- "serde",
- "serde_json",
- "smithay-client-toolkit",
- "tiny-skia",
- "voice-bridge-core",
- "voice-bridge-toolkit",
- "wayland-client",
-]
-
-[[package]]
-name = "voice-bridge-core"
-version = "0.1.0"
-dependencies = [
- "base64",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "voice-bridge-stt-worker"
-version = "0.1.0"
-dependencies = [
- "base64",
- "libc",
- "serde",
- "serde_json",
- "transcribe-cpp",
-]
-
-[[package]]
-name = "voice-bridge-toolkit"
-version = "0.1.0"
-dependencies = [
- "libc",
- "mlua",
- "serde",
- "serde_json",
- "toml",
- "voice-bridge-core",
-]
 
 [[package]]
 name = "wayland-backend"

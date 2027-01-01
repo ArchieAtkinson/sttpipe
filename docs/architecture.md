@@ -1,13 +1,13 @@
-# voice-bridge architecture
+# sttpipe architecture
 
-voice-bridge is split into a narrow native **core**, a native **toolkit**, bundled **Lua plugins**, and standalone **clients**. The core turns microphone audio into live text samples and errors; the toolkit owns the stateful dictation model and extension host; plugins supply policy; clients drive and observe the toolkit over a local socket. The design record is [docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md](superpowers/specs/2026-12-31-toolkit-architecture-design.md).
+sttpipe is split into a narrow native **core**, a native **toolkit**, bundled **Lua plugins**, and standalone **clients**. The core turns microphone audio into live text samples and errors; the toolkit owns the stateful dictation model and extension host; plugins supply policy; clients drive and observe the toolkit over a local socket. The design record is [docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md](superpowers/specs/2026-12-31-toolkit-architecture-design.md).
 
 ## Layers
 
 ```
-pw-record / capture ─→ voice-bridge-core ─→ tokens, clock, level, session, errors
+pw-record / capture ─→ sttpipe-core ─→ tokens, clock, level, session, errors
                                              │
-                       voice-bridge-toolkit ─┘
+                       sttpipe-toolkit ─┘
                        segments, barriers, opaque tags, output ledger, timeline,
                        commands, plugin host, socket server, config, display state
                               │                         │
@@ -16,10 +16,10 @@ pw-record / capture ─→ voice-bridge-core ─→ tokens, clock, level, sessio
                      typing, cues, hooks…)
 ```
 
-- **Core (`voice-bridge-core`)** does audio capture, the STT worker process, committed/tentative tokens with `t0`/`t1` sample timestamps, the session-relative sample clock, session state, raw audio level and errors. It has no tags, segments, formatting, output ledger, plugins, commands, timeline or views. It is not an embeddable library and carries no public stability promise.
-- **Toolkit (`voice-bridge-toolkit`)** sits above core and owns the dictation model: segments, barriers, opaque tag labelling of audio, the output ledger and edit barriers, the event timeline, command dispatch, the plugin host (roles, per-role VMs, serial workers, jobs, message bus, display items), the socket server, configuration and display state. Dictation stays built in because its synchronisation (live prefix, final edits, barriers, sample timing) is core to the product and cannot be implemented reliably inside a Lua plugin.
+- **Core (`sttpipe-core`)** does audio capture, the STT worker process, committed/tentative tokens with `t0`/`t1` sample timestamps, the session-relative sample clock, session state, raw audio level and errors. It has no tags, segments, formatting, output ledger, plugins, commands, timeline or views. It is not an embeddable library and carries no public stability promise.
+- **Toolkit (`sttpipe-toolkit`)** sits above core and owns the dictation model: segments, barriers, opaque tag labelling of audio, the output ledger and edit barriers, the event timeline, command dispatch, the plugin host (roles, per-role VMs, serial workers, jobs, message bus, display items), the socket server, configuration and display state. Dictation stays built in because its synchronisation (live prefix, final edits, barriers, sample timing) is core to the product and cannot be implemented reliably inside a Lua plugin.
 - **Plugins (`plugins/*.lua`)** supply every policy choice that is not required for synchronisation: the default `prose` tag and its reset, `end-paragraph`, markdown formatting, Helix typing, cue tones, hooks, spoken commands, silence detection and pause. Bundled plugins are embedded in the binary; a file under `plugin_dir` with the same name overrides the embedded one. Plugins run as Lua 5.4 under the toolkit's plugin host.
-- **Clients** are the CLI (`voice-bridge` subcommands) and the overlay (`voice-bridge overlay`). Both are standalone processes that talk to the toolkit through the socket protocol and never own daemon state. The overlay is read-only and its failure or absence cannot affect dictation; the toolkit still serves display state with no overlay running.
+- **Clients** are the CLI (`sttpipe` subcommands) and the overlay (`sttpipe overlay`). Both are standalone processes that talk to the toolkit through the socket protocol and never own daemon state. The overlay is read-only and its failure or absence cannot affect dictation; the toolkit still serves display state with no overlay running.
 
 ## Native only what a plugin cannot do
 
@@ -38,13 +38,13 @@ Everything above that is policy and lives in plugins: formatting wrappers, the d
 
 | Crate / path | Responsibility | Key modules |
 |---|---|---|
-| `native/voice-bridge-core` | Audio capture, STT worker process, token stream with sample timestamps, base sample clock, session lifecycle, raw audio level, errors. | `engine.rs` (`CoreEngine`, engine events), `capture.rs` (`pw-record` and frame level), `stt.rs` (worker process protocol), `tokens.rs` |
-| `native/voice-bridge-toolkit` | Dictation model and extension host; everything a Lua plugin cannot do reliably. | `config.rs`, `dictation.rs` (segments, barriers, ledger driver, commands, events), `display.rs`, `formatting.rs`, `output.rs` (ledger/edit barriers), `pipeline.rs` (transformers), `plugin/` (`host.rs`, `loader.rs`, `format.rs`, `transform.rs`, `dispatch.rs`), `server.rs` (socket v2, subscriptions), `stream.rs`, `tag.rs`, `timeline.rs`, `tokens.rs` |
-| `native/stt-worker` (`package voice-bridge-stt-worker`) | STT process protocol around transcribe.cpp. | `main.rs` |
-| `native/voice-bridge` | Binary, CLI transport and standalone Wayland overlay client. | `main.rs`, `cli.rs` (`serve`, `overlay`, `session-toggle`, `tag`, `command`, `status`), `overlay/` (`client.rs`, `model.rs`, `niri.rs`, `render.rs`) |
-| `plugins/` | Bundled Lua plugins: `dictation`, `markdown`, `helix`, `hooks`, `cues`, `silence`, plus opt-in `commands` and `pause`. | embedded via `native/voice-bridge-toolkit/src/plugin/loader.rs` |
+| `native/sttpipe-core` | Audio capture, STT worker process, token stream with sample timestamps, base sample clock, session lifecycle, raw audio level, errors. | `engine.rs` (`CoreEngine`, engine events), `capture.rs` (`pw-record` and frame level), `stt.rs` (worker process protocol), `tokens.rs` |
+| `native/sttpipe-toolkit` | Dictation model and extension host; everything a Lua plugin cannot do reliably. | `config.rs`, `dictation.rs` (segments, barriers, ledger driver, commands, events), `display.rs`, `formatting.rs`, `output.rs` (ledger/edit barriers), `pipeline.rs` (transformers), `plugin/` (`host.rs`, `loader.rs`, `format.rs`, `transform.rs`, `dispatch.rs`), `server.rs` (socket v2, subscriptions), `stream.rs`, `tag.rs`, `timeline.rs`, `tokens.rs` |
+| `native/sttpipe-worker` (`package sttpipe-worker`) | STT process protocol around transcribe.cpp. | `main.rs` |
+| `native/sttpipe` | Binary, CLI transport and standalone Wayland overlay client. | `main.rs`, `cli.rs` (`serve`, `overlay`, `session-toggle`, `tag`, `command`, `status`), `overlay/` (`client.rs`, `model.rs`, `niri.rs`, `render.rs`) |
+| `plugins/` | Bundled Lua plugins: `dictation`, `markdown`, `helix`, `hooks`, `cues`, `silence`, plus opt-in `commands` and `pause`. | embedded via `native/sttpipe-toolkit/src/plugin/loader.rs` |
 
-Dependency direction is `voice-bridge-core` ← `voice-bridge-toolkit` ← `voice-bridge`. The toolkit may depend on core; core must not depend on toolkit concepts. `stt-worker` is a separate process spawned by the binary/core, not a library dependency.
+Dependency direction is `sttpipe-core` ← `sttpipe-toolkit` ← `sttpipe`. The toolkit may depend on core; core must not depend on toolkit concepts. `sttpipe-worker` is a separate process spawned by the binary/core, not a library dependency.
 
 ## Data flow
 
@@ -60,7 +60,7 @@ Dependency direction is `voice-bridge-core` ← `voice-bridge-toolkit` ← `voic
 - **Lua plugin API v2 (in-process, synchronous):** formatter, transformer and consumer roles; actions (`append`, `remove`, `replace`, `trigger`, `command`, `boundary`, `event`), output ops, generic events, plugin commands, per-plugin `plugin_config`, display items, async `spawn` jobs, per-plugin role message bus. Breaking contract changes require a new `api_version`; v2 is documented in [docs/api.md](api.md).
 - **Bundled plugin configuration:** `plugins` and `plugin_dir` selection, top-level `[hooks]` and `[commands]`, and per-plugin `[plugin_config.<plugin>]` sections validated by each plugin.
 - **Socket protocol v2 (out-of-process, local):** Unix socket control/query requests (`status`, `timeline`, `display`, `session-toggle`, `tag`, `command`) and `subscribe` streams for events, tokens and output ops, documented in [docs/protocol.md](protocol.md). External asynchronous consumer registration and HTTP/WebSocket transports are not part of this pass.
-- **CLI and overlay:** `voice-bridge serve [--overlay]`, `overlay`, `session-toggle`, `tag <name>`, `command <name> [key=value ...]`, `status`. Overlay configuration selects an item set and order via `overlay_items` (default `state`, `tag`, `silence.speaking`).
+- **CLI and overlay:** `sttpipe serve [--overlay]`, `overlay`, `session-toggle`, `tag <name>`, `command <name> [key=value ...]`, `status`. Overlay configuration selects an item set and order via `overlay_items` (default `state`, `tag`, `silence.speaking`).
 
 ## Constraints
 

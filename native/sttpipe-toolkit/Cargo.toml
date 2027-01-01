@@ -1,0 +1,13 @@
+[package]
+name = "sttpipe-toolkit"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+
+[dependencies]
+libc = "0.2"
+mlua = { version = "0.10", features = ["lua54", "vendored", "send", "serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+sttpipe-core = { path = "../sttpipe-core" }

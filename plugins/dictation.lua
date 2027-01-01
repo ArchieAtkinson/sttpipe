@@ -1,4 +1,4 @@
-local vb = require("voice_bridge")
+local vb = require("sttpipe")
 
 local DEFAULT_TAG = "prose"
 

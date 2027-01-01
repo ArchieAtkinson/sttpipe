@@ -1,6 +1,6 @@
-# voice-bridge
+# sttpipe
 
-Local streaming dictation for Wayland, shipped as a Rust daemon (`voice-bridge`) with a separate STT worker and Lua plugins. During a session the daemon captures the microphone, runs **Nemotron Speech Streaming English 0.6B** through transcribe.cpp, and types committed text into the focused window (typically Helix in insert mode). The bundled plugins add tagged prose/thought/comment formatting, numbered markers with a marker log, cue tones, optional hooks, silence events, optional spoken commands and optional pause detection.
+Local streaming dictation for Wayland, shipped as a Rust daemon (`sttpipe`) with a separate STT worker and Lua plugins. During a session the daemon captures the microphone, runs **Nemotron Speech Streaming English 0.6B** through transcribe.cpp, and types committed text into the focused window (typically Helix in insert mode). The bundled plugins add tagged prose/thought/comment formatting, numbered markers with a marker log, cue tones, optional hooks, silence events, optional spoken commands and optional pause detection.
 
 No cloud service, no LLM, and no spoken commands by default. Everything runs locally.
 
@@ -14,19 +14,19 @@ No cloud service, no LLM, and no spoken commands by default. Everything runs loc
 ## Build and setup
 
 ```sh
-cargo build --release -p voice-bridge --manifest-path native/Cargo.toml
-cargo build --release -p voice-bridge-stt-worker --manifest-path native/Cargo.toml
+cargo build --release -p sttpipe --manifest-path native/Cargo.toml
+cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml
 # optional Vulkan backend instead of CPU:
-# cargo build --release -p voice-bridge-stt-worker --manifest-path native/Cargo.toml --features vulkan
+# cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml --features vulkan
 ```
 
-The binaries are at `native/target/release/voice-bridge` and `native/target/release/voice-bridge-stt-worker` (`just build`, `just worker`, `just worker-vulkan` wrap these). `nix build` exposes `packages.<system>.voice-bridge`, which installs both binaries, and `packages.<system>.voice-bridge-stt-worker` for the worker alone.
+The binaries are at `native/target/release/sttpipe` and `native/target/release/sttpipe-worker` (`just build`, `just worker`, `just worker-vulkan` wrap these). `nix build` exposes `packages.<system>.sttpipe`, which installs both binaries, and `packages.<system>.sttpipe-worker` for the worker alone.
 
-`voice-bridge` looks for the worker on `PATH`, next to its own executable, or at `native/target/release/voice-bridge-stt-worker`; point `stt_worker_bin` at it explicitly if needed. A minimal `~/.config/voice-bridge/config.toml`:
+`sttpipe` looks for the worker on `PATH`, next to its own executable, or at `native/target/release/sttpipe-worker`; point `stt_worker_bin` at it explicitly if needed. A minimal `~/.config/sttpipe/config.toml`:
 
 ```toml
 # optional: set only if the worker is not found automatically
-# stt_worker_bin = "/path/to/voice-bridge-stt-worker"
+# stt_worker_bin = "/path/to/sttpipe-worker"
 # output_mode = "stream" (default), "segment" (type at segment end), or "draft" (hold in the notepad overlay)
 # output_mode = "stream"
 # optional: choose a PipeWire source instead of the default microphone
@@ -55,24 +55,24 @@ stt_chunk_ms = 1040
 stt_right_ms = 1040
 ```
 
-For a declarative Nix/Home Manager setup that installs the package and runs the daemon and overlay as systemd user services, see [docs/installation.md](docs/installation.md): it covers the flake module (`inputs.voice-bridge.homeModules.default`), managed `settings`, runtime requirements and the Niri fallback.
+For a declarative Nix/Home Manager setup that installs the package and runs the daemon and overlay as systemd user services, see [docs/installation.md](docs/installation.md): it covers the flake module (`inputs.sttpipe.homeModules.default`), managed `settings`, runtime requirements and the Niri fallback.
 
 ## Quick start
 
 ```sh
-native/target/release/voice-bridge serve   # binds $XDG_RUNTIME_DIR/voice-bridge.sock; preloads the worker
+native/target/release/sttpipe serve   # binds $XDG_RUNTIME_DIR/sttpipe.sock; preloads the worker
 ```
 
 Add Niri binds (adjust the binary path; `serve` must be running). `session-toggle` and `tag` are built-in commands; `command end-paragraph` and `command marker` are plugin commands supplied by the default `dictation` and `markdown` plugins:
 
 ```kdl
 binds {
-    Mod+Alt+1 { spawn "/path/to/voice-bridge" "tag" "prose"; }
-    Mod+Alt+2 { spawn "/path/to/voice-bridge" "tag" "comment"; }
-    Mod+Alt+3 { spawn "/path/to/voice-bridge" "tag" "thought"; }
-    Mod+Alt+V { spawn "/path/to/voice-bridge" "session-toggle"; }
-    Mod+Alt+Return { spawn "/path/to/voice-bridge" "command" "end-paragraph"; }
-    Mod+Alt+M { spawn "/path/to/voice-bridge" "command" "marker"; }
+    Mod+Alt+1 { spawn "/path/to/sttpipe" "tag" "prose"; }
+    Mod+Alt+2 { spawn "/path/to/sttpipe" "tag" "comment"; }
+    Mod+Alt+3 { spawn "/path/to/sttpipe" "tag" "thought"; }
+    Mod+Alt+V { spawn "/path/to/sttpipe" "session-toggle"; }
+    Mod+Alt+Return { spawn "/path/to/sttpipe" "command" "end-paragraph"; }
+    Mod+Alt+M { spawn "/path/to/sttpipe" "command" "marker"; }
 }
 ```
 
@@ -81,7 +81,7 @@ Press the talk key to start capture, speak, and press it again to stop. While re
 To show the floating overlay as well:
 
 ```kdl
-spawn-at-startup "sh" "-c" "cd /path/to/checkout && native/target/release/voice-bridge serve --overlay"
+spawn-at-startup "sh" "-c" "cd /path/to/checkout && native/target/release/sttpipe serve --overlay"
 ```
 
 ## Default plugins
@@ -101,7 +101,7 @@ Set `plugins = []` to disable every plugin: the toolkit still produces plain unt
 
 ### Tags and output formats
 
-Tags are opaque non-empty names. With the default plugins the `dictation` plugin sets the starting tag to `prose` at daemon startup, so it is visible before the first session; `voice-bridge tag <name>` changes it, including while idle. A tag chosen while idle is kept when the next session starts; a tag left over from a finished session is reset to `prose`. The bundled `markdown` plugin adds wrappers for `thought` and `comment`; other tags (including `prose`) are typed as plain text. A paragraph can mix tags. Empty segments produce no text.
+Tags are opaque non-empty names. With the default plugins the `dictation` plugin sets the starting tag to `prose` at daemon startup, so it is visible before the first session; `sttpipe tag <name>` changes it, including while idle. A tag chosen while idle is kept when the next session starts; a tag left over from a finished session is reset to `prose`. The bundled `markdown` plugin adds wrappers for `thought` and `comment`; other tags (including `prose`) are typed as plain text. A paragraph can mix tags. Empty segments produce no text.
 
 | Tag | Formatted block | Inline segment | Paragraph-ending segment |
 |---|---|---|---|
@@ -121,7 +121,7 @@ The STT worker streams append-only `committed` text and volatile `tentative` tex
 
 ### Markers and the marker log
 
-`command marker` asks the `markdown` plugin to allocate the next `[Mn]`, finish the current segment, and ask Helix to type `[Mn] `, then use `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode. The previous segment's text and tag are logged to `markers_path` (default `$XDG_STATE_HOME/voice-bridge/markers.md`). Numbers persist from the highest number already in the file. Recording continues under the same tag. Empty segments log `(no utterance)`. The log format is `- [M<n>] YYYY-MM-DD HH:MM:SS [tag] — text`.
+`command marker` asks the `markdown` plugin to allocate the next `[Mn]`, finish the current segment, and ask Helix to type `[Mn] `, then use `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode. The previous segment's text and tag are logged to `markers_path` (default `$XDG_STATE_HOME/sttpipe/markers.md`). Numbers persist from the highest number already in the file. Recording continues under the same tag. Empty segments log `(no utterance)`. The log format is `- [M<n>] YYYY-MM-DD HH:MM:SS [tag] — text`.
 
 ### Cue tones
 
@@ -230,11 +230,11 @@ It consumes `silence_tick` events and once `pause_ms` of silence passes performs
 
 ## Floating overlay
 
-The overlay is a separate, read-only client process, not part of the daemon. It opens a small always-on-top panel at the top center of the output (Wayland layer-shell, top anchor, no keyboard focus, pointer input passes through), polls the daemon over the socket every 80 ms, and shows `OFF` when the daemon is not running or unreachable. It renders one compact row and, when the `draft` item is selected, reserves an invisible transparent envelope for the draft card so expansion never resizes the surface; the envelope has an empty input region and still passes pointer input through. It uses software rendering (tiny-skia/fontdue) with embedded Inter SemiBold and Inter Regular (SIL Open Font License 1.1, `native/voice-bridge/assets/Inter-LICENSE.txt`), with no GTK stack. It does not need to be running for dictation to work.
+The overlay is a separate, read-only client process, not part of the daemon. It opens a small always-on-top panel at the top center of the output (Wayland layer-shell, top anchor, no keyboard focus, pointer input passes through), polls the daemon over the socket every 80 ms, and shows `OFF` when the daemon is not running or unreachable. It renders one compact row and, when the `draft` item is selected, reserves an invisible transparent envelope for the draft card so expansion never resizes the surface; the envelope has an empty input region and still passes pointer input through. It uses software rendering (tiny-skia/fontdue) with embedded Inter SemiBold and Inter Regular (SIL Open Font License 1.1, `native/sttpipe/assets/Inter-LICENSE.txt`), with no GTK stack. It does not need to be running for dictation to work.
 
 ```sh
-native/target/release/voice-bridge serve --overlay   # launches overlay as a child and stops it with the daemon
-native/target/release/voice-bridge overlay           # standalone panel
+native/target/release/sttpipe serve --overlay   # launches overlay as a child and stops it with the daemon
+native/target/release/sttpipe overlay           # standalone panel
 ```
 
 If the overlay cannot start, `serve --overlay` logs it and dictation keeps running.
@@ -258,7 +258,7 @@ For example, `overlay_items = ["state", "tag", "silence.speaking", "myplugin.sta
 
 With `output_mode = "draft"`, tokens are processed live through the transformer/formatter pipeline (so spoken commands, tags and paragraph boundaries take effect as you speak), but formatted output is held in the toolkit's draft buffer instead of being typed into Helix. Add `"draft"` to `overlay_items` to show it; the panel keeps its compact pill and shows a separate wider draft box below it: finalized draft text, then the corrected committed text of the in-progress segment, then its tentative tail in a slightly dimmer shade. As the STT commits, the corrected committed text replaces the tentative tail and command words disappear from the preview; at segment end the final-pass text is used for the segment (for segments without transformer edits; final suffix corrections apply normally). The draft card unfurls from under the pill when recording starts, alongside the recording light and `REC`, and animates back into the pill when the draft is cleared or the session goes idle empty. The daemon logs `draft final pass: segment N streamed=... final=... changed=...` for each segment so the streamed vs final-pass text can be compared.
 
-Draft commands work through `voice-bridge command <name>` (and are mapped to spoken phrases by the opt-in `commands` plugin):
+Draft commands work through `sttpipe command <name>` (and are mapped to spoken phrases by the opt-in `commands` plugin):
 
 - `draft.accept` — type the draft into the focused window immediately (through the normal output consumers, e.g. Helix) and clear it. Stopping a session with `session-toggle` does the same automatically.
 - `draft.discard` — drop the draft (including the active in-progress segment text).
@@ -272,7 +272,7 @@ While recording, the draft is held and can be edited; `session-toggle` stop writ
 ## CLI
 
 ```
-voice-bridge [--config PATH] <command>
+sttpipe [--config PATH] <command>
 
 serve [--overlay]                 # run the daemon; --overlay also launches the overlay child
 overlay                           # run the standalone status panel
@@ -286,19 +286,19 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 
 ## Configuration
 
-`~/.config/voice-bridge/config.toml` (all keys optional; `~` expands to `$HOME`):
+`~/.config/sttpipe/config.toml` (all keys optional; `~` expands to `$HOME`):
 
 | Key | Default | Notes |
 |---|---|---|
-| `socket_path` | `$XDG_RUNTIME_DIR/voice-bridge.sock` (else `/tmp/voice-bridge-<uid>.sock`) | Unix socket for CLI, overlay and other clients. Created with mode `0600`. |
+| `socket_path` | `$XDG_RUNTIME_DIR/sttpipe.sock` (else `/tmp/sttpipe-<uid>.sock`) | Unix socket for CLI, overlay and other clients. Created with mode `0600`. |
 | `wtype_bin` | `wtype` | Used by the `helix` plugin. |
 | `key_delay_ms` | `25` | Delay between `wtype` steps. |
 | `player_cmd` | `["pw-play"]` | Command prefix for cue tones. |
-| `cue_dir` | `$XDG_CACHE_HOME/voice-bridge/cues` | Generated WAV cache for cues. |
-| `markers_path` | `$XDG_STATE_HOME/voice-bridge/markers.md` | Marker log written by `markdown`. |
+| `cue_dir` | `$XDG_CACHE_HOME/sttpipe/cues` | Generated WAV cache for cues. |
+| `markers_path` | `$XDG_STATE_HOME/sttpipe/markers.md` | Marker log written by `markdown`. |
 | `capture_bin` | `pw-record` | Capture process. |
 | `capture_target` | unset | PipeWire source; empty/unset uses the default source. |
-| `stt_worker_bin` | `voice-bridge-stt-worker` resolved from `PATH`, executable dir, or `native/target/release/voice-bridge-stt-worker` | STT worker binary. |
+| `stt_worker_bin` | `sttpipe-worker` resolved from `PATH`, executable dir, or `native/target/release/sttpipe-worker` | STT worker binary. |
 | `model_path` | `$XDG_DATA_HOME/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf` | STT model GGUF. |
 | `stt_stream_mode` | `cache_aware` | `cache_aware` or `buffered`. |
 | `stt_att_right` | `6` | Lookahead frames for cache-aware (6 = 480 ms). |
@@ -308,7 +308,7 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 | `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` | Buffered-mode geometry. |
 | `output_mode` | `"stream"` | `"stream"` emits committed text as segments grow; `"segment"` emits final text at segment end; `"draft"` holds final text in the draft buffer until accepted. |
 | `overlay_items` | `["state", "tag", "silence.speaking"]` | Ordered overlay display items. |
-| `plugin_dir` | `$XDG_CONFIG_HOME/voice-bridge/plugins` | User plugin override directory. |
+| `plugin_dir` | `$XDG_CONFIG_HOME/sttpipe/plugins` | User plugin override directory. |
 | `plugins` | `["dictation", "markdown", "helix", "hooks", "cues", "silence"]` | Ordered plugin list; `plugins = []` disables all. |
 | `hook_timeout_ms` | `2000` | Timeout for each hook command. |
 | `hooks` | `{}` | Table of event name to list of command strings. |
@@ -321,15 +321,15 @@ Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by e
 
 ## Troubleshooting and caveats
 
-- **Daemon status.** `voice-bridge serve` logs to stderr; `voice-bridge status` prints the current state and tag over the socket. Check the configured `socket_path` and that `serve` is actually running.
+- **Daemon status.** `sttpipe serve` logs to stderr; `sttpipe status` prints the current state and tag over the socket. Check the configured `socket_path` and that `serve` is actually running.
 - **Worker or model errors.** Look for `worker model ready: ...` on startup. Wrong model path or the wrong GGUF conversion produces a worker error and an error event/tone. `config.toml` (including `model_path`) is loaded once at `serve` startup; restart `serve` after changing it or after rebuilding. A healthy worker is reused across sessions and is restarted (reloading the model) only after a worker failure or stop timeout.
 - **No text is typed.** Check that `helix` is in `plugins`, `wtype` is on `PATH` (or `wtype_bin`), Helix is focused in insert mode at the caret, and `output_mode` matches what you expect (`"draft"` holds text until `draft.accept`). A `wtype` failure calls `vb.fail`, which ends the session with a plugin error.
-- **Streaming text is irreversible.** With `output_mode = "stream"`, only the append-only committed prefix is typed. If the final segment text revises that prefix, voice-bridge does not repair Helix: it keeps already typed text, logs the divergence, emits an `stt-final` error event and plays the error tone. Set `output_mode = "segment"` if your backend/preset revises final text; then the final text is typed once at segment end. Use `"draft"` to review or edit it before it is typed.
+- **Streaming text is irreversible.** With `output_mode = "stream"`, only the append-only committed prefix is typed. If the final segment text revises that prefix, sttpipe does not repair Helix: it keeps already typed text, logs the divergence, emits an `stt-final` error event and plays the error tone. Set `output_mode = "segment"` if your backend/preset revises final text; then the final text is typed once at segment end. Use `"draft"` to review or edit it before it is typed.
 - **English-only and accuracy.** The cache-aware live engine is English-only and has slightly lower accuracy than Parakeet Unified. Its committed text is final in Helix; it is not replaced by a later Parakeet pass.
 - **Focused window and caret.** All typing targets the focused window. Moving the caret mid-utterance moves subsequent text too. Do not press another dictation tool's hotkey during a session; both would record and type independently.
 - **Boundary timing.** Tag changes and boundaries land on 80 ms capture frames, so audio ownership has up to that quantisation plus PipeWire latency. A sentence already in flight may cross a late key.
 - **Failure isolation.** A Lua error, invalid return, invalid action or instruction-budget overrun disables only that plugin (or role VM) and drops its state/items; capture, STT and other plugins continue. A capture, worker or `vb.fail` failure stops the session, closes the open wrapper, keeps already typed text, logs an error, emits the error event and plays the error tone. Nothing is captured or typed while idle.
-- **Overlay problems.** The overlay needs a Wayland compositor with layer-shell. It shows `OFF` when the daemon is down and reconnects on its next poll. If the panel does not open, run `voice-bridge overlay` directly to see the error; dictation still works without it. Unknown `overlay_items` names are skipped and logged.
+- **Overlay problems.** The overlay needs a Wayland compositor with layer-shell. It shows `OFF` when the daemon is down and reconnects on its next poll. If the panel does not open, run `sttpipe overlay` directly to see the error; dictation still works without it. Unknown `overlay_items` names are skipped and logged.
 - **Cues are silent.** Ensure `player_cmd` exists (default `pw-play`) and `cue_dir` is writable; generated WAVs are cached there.
 - **Hooks or spoken commands not reacting.** Check `plugins` includes `hooks` / `commands`, the event name matches exactly, hook stdout is a JSON list, and the hook exits zero within `hook_timeout_ms`. Spoken commands need an exact guard+phrase phrase match and are applied only when the final word is committed. Misconfigured `commands` or plugin settings abort startup with a validation error.
 
@@ -337,18 +337,18 @@ Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by e
 
 Pushing a tag `vX.Y.Z` whose version matches `[workspace.package] version` in `native/Cargo.toml` runs the release workflow and publishes a GitHub Release with:
 
-- `voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`: `bin/voice-bridge`, `bin/voice-bridge-stt-worker` (CPU worker), the bundled `plugins/*.lua`, README, docs, and both license files.
-- `voice-bridge-stt-worker-vX.Y.Z-x86_64-unknown-linux-gnu-vulkan.tar.gz`: the Vulkan worker as `bin/voice-bridge-stt-worker`, plus README and license files; install it next to `voice-bridge` in place of the CPU worker, or point `stt_worker_bin` at it.
+- `sttpipe-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`: `bin/sttpipe`, `bin/sttpipe-worker` (CPU worker), the bundled `plugins/*.lua`, README, docs, and both license files.
+- `sttpipe-worker-vX.Y.Z-x86_64-unknown-linux-gnu-vulkan.tar.gz`: the Vulkan worker as `bin/sttpipe-worker`, plus README and license files; install it next to `sttpipe` in place of the CPU worker, or point `stt_worker_bin` at it.
 - `SHA256SUMS`.
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu/bin/voice-bridge ~/.local/bin/voice-bridge
-install -Dm755 voice-bridge-vX.Y.Z-x86_64-unknown-linux-gnu/bin/voice-bridge-stt-worker ~/.local/bin/voice-bridge-stt-worker
+tar xzf sttpipe-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 sttpipe-vX.Y.Z-x86_64-unknown-linux-gnu/bin/sttpipe ~/.local/bin/sttpipe
+install -Dm755 sttpipe-vX.Y.Z-x86_64-unknown-linux-gnu/bin/sttpipe-worker ~/.local/bin/sttpipe-worker
 ```
 
-The release binaries are built on Ubuntu 24.04 x86_64 and require glibc 2.39 or newer, plus the runtime tools listed under Requirements (PipeWire, `wtype`, and Wayland). The bundled plugins are embedded in the binary; the tarball's `plugins/` directory is there if you want to copy them into `plugin_dir` to customise. Nix users can build the flake instead (`nix build .#voice-bridge`), which supports `x86_64-linux` and `aarch64-linux`.
+The release binaries are built on Ubuntu 24.04 x86_64 and require glibc 2.39 or newer, plus the runtime tools listed under Requirements (PipeWire, `wtype`, and Wayland). The bundled plugins are embedded in the binary; the tarball's `plugins/` directory is there if you want to copy them into `plugin_dir` to customise. Nix users can build the flake instead (`nix build .#sttpipe`), which supports `x86_64-linux` and `aarch64-linux`.
 
 To cut a release, bump `[workspace.package] version` in `native/Cargo.toml`, refresh `native/Cargo.lock`, commit both, then tag and push:
 
@@ -356,7 +356,7 @@ To cut a release, bump `[workspace.package] version` in `native/Cargo.toml`, ref
 cargo metadata --manifest-path native/Cargo.toml --format-version 1 >/dev/null
 git add native/Cargo.toml native/Cargo.lock
 git commit -m "release: vX.Y.Z"
-git tag -a vX.Y.Z -m "voice-bridge vX.Y.Z"
+git tag -a vX.Y.Z -m "sttpipe vX.Y.Z"
 git push
 git push origin vX.Y.Z
 ```
@@ -369,18 +369,18 @@ CI (`.github/workflows/ci.yml`) runs formatting, clippy, workspace tests, and `n
 
 ```sh
 cargo test --manifest-path native/Cargo.toml            # Rust unit and plugin tests
-cargo build --release -p voice-bridge --manifest-path native/Cargo.toml
+cargo build --release -p sttpipe --manifest-path native/Cargo.toml
 .venv/bin/pytest tests/integration -m integration       # real-Helix PTY test; skips without hx
 ```
 
-Set `VOICE_BRIDGE_BIN` to test another build for the integration test. Install the test-only Python dependencies separately (`python3 -m venv .venv && .venv/bin/pip install pytest pexpect`) since there is no Python project file. `just test`, `just test-integration`, `just check`, `just ci` and `just release-check` wrap the common commands.
+Set `STTPIPE_BIN` to test another build for the integration test. Install the test-only Python dependencies separately (`python3 -m venv .venv && .venv/bin/pip install pytest pexpect`) since there is no Python project file. `just test`, `just test-integration`, `just check`, `just ci` and `just release-check` wrap the common commands.
 
 - [docs/architecture.md](docs/architecture.md): layers, crate map, data flow and extension surfaces.
 - [docs/api.md](docs/api.md): Lua plugin API v2, actions, events, commands, display items, jobs and failure semantics.
 - [docs/protocol.md](docs/protocol.md): Unix socket protocol v2 (control, queries, subscriptions, limits).
 - [docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md](docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md) and [docs/superpowers/plans/2026-12-31-toolkit-architecture.md](docs/superpowers/plans/2026-12-31-toolkit-architecture.md): architecture design and implementation plan.
 
-The native worker lives in `native/stt-worker/`. Its protocol is newline-delimited JSON: commands `begin`, `audio` (base64 f32le), `end`, `cancel`, `shutdown`; events `ready`, `update(committed, tentative)`, `final`, `error`.
+The native worker lives in `native/sttpipe-worker/`. Its protocol is newline-delimited JSON: commands `begin`, `audio` (base64 f32le), `end`, `cancel`, `shutdown`; events `ready`, `update(committed, tentative)`, `final`, `error`.
 
 ## License
 

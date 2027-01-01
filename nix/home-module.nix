@@ -1,17 +1,17 @@
 { self }:
 { config, lib, pkgs, ... }:
 let
-  cfg = config.services.voice-bridge;
+  cfg = config.services.sttpipe;
   tomlFormat = pkgs.formats.toml { };
 in
 {
-  options.services.voice-bridge = {
-    enable = lib.mkEnableOption "voice-bridge local dictation daemon and overlay";
+  options.services.sttpipe = {
+    enable = lib.mkEnableOption "sttpipe local dictation daemon and overlay";
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.voice-bridge;
-      description = "The voice-bridge package to install and run.";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.sttpipe;
+      description = "The sttpipe package to install and run.";
     };
 
     settings = lib.mkOption {
@@ -19,7 +19,7 @@ in
       default = null;
       description = ''
         Optional TOML settings written to
-        {file}`~/.config/voice-bridge/config.toml`. When null the config file
+        {file}`~/.config/sttpipe/config.toml`. When null the config file
         is left unmanaged.
       '';
     };
@@ -27,7 +27,7 @@ in
     overlay.enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Run the standalone voice-bridge overlay as a user service.";
+      description = "Run the standalone sttpipe overlay as a user service.";
     };
   };
 
@@ -35,33 +35,33 @@ in
     home.packages = [ pkgs.wtype ];
 
     xdg.configFile = lib.mkIf (cfg.settings != null) {
-      "voice-bridge/config.toml".source =
-        tomlFormat.generate "voice-bridge-config.toml" cfg.settings;
+      "sttpipe/config.toml".source =
+        tomlFormat.generate "sttpipe-config.toml" cfg.settings;
     };
 
-    systemd.user.services.voice-bridge = {
+    systemd.user.services.sttpipe = {
       Unit = {
-        Description = "voice-bridge dictation daemon";
+        Description = "sttpipe dictation daemon";
         After = [ "graphical-session.target" ];
         PartOf = [ "graphical-session.target" ];
       };
       Install.WantedBy = [ "graphical-session.target" ];
       Service = {
-        ExecStart = "${cfg.package}/bin/voice-bridge serve";
+        ExecStart = "${cfg.package}/bin/sttpipe serve";
         Restart = "on-failure";
         RestartSec = 2;
       };
     };
 
-    systemd.user.services.voice-bridge-overlay = lib.mkIf cfg.overlay.enable {
+    systemd.user.services.sttpipe-overlay = lib.mkIf cfg.overlay.enable {
       Unit = {
-        Description = "voice-bridge floating overlay";
-        After = [ "graphical-session.target" "voice-bridge.service" ];
+        Description = "sttpipe floating overlay";
+        After = [ "graphical-session.target" "sttpipe.service" ];
         PartOf = [ "graphical-session.target" ];
       };
       Install.WantedBy = [ "graphical-session.target" ];
       Service = {
-        ExecStart = "${cfg.package}/bin/voice-bridge overlay";
+        ExecStart = "${cfg.package}/bin/sttpipe overlay";
         Restart = "on-failure";
         RestartSec = 2;
       };

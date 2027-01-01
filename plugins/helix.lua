@@ -1,4 +1,4 @@
-local vb = require("voice_bridge")
+local vb = require("sttpipe")
 
 local config = vb.config
 local wtype = config.wtype_bin or "wtype"

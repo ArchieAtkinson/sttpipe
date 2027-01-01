@@ -1,4 +1,4 @@
-# voice-bridge socket protocol (v2)
+# sttpipe socket protocol (v2)
 
 This is the wire reference for the toolkit's local Unix socket. It matches plugin API version 2: control and query requests return one reply, and `subscribe` turns a connection into a best-effort stream of events, tokens and output operations. Limits: 64 KiB request lines, 64 concurrent connections, a 256-message per-subscriber queue and a 250 ms subscriber write timeout.
 
@@ -48,7 +48,7 @@ In `output_mode = "draft"` status replies also include a `draft` object:
 
 ### Display items
 
-Plugins publish named items through the Lua host (`voice_bridge.display(name, item)`). The toolkit namespaces each key as `<plugin>.<name>`; plugin and item names are 1 to 64 ASCII letters, digits, `_` or `-` and cannot contain `.`. Publishing the same name replaces the item; publishing `nil` removes it. Only the owning plugin can write or clear its namespace. Invalid names and item shapes are rejected with a Lua error (which disables the calling plugin role if raised from a callback).
+Plugins publish named items through the Lua host (`sttpipe.display(name, item)`). The toolkit namespaces each key as `<plugin>.<name>`; plugin and item names are 1 to 64 ASCII letters, digits, `_` or `-` and cannot contain `.`. Publishing the same name replaces the item; publishing `nil` removes it. Only the owning plugin can write or clear its namespace. Invalid names and item shapes are rejected with a Lua error (which disables the calling plugin role if raised from a callback).
 
 Supported item primitives (extra fields are rejected):
 

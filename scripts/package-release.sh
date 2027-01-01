@@ -27,20 +27,20 @@ mkdir -p "$outdir"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-main_name="voice-bridge-v${version}-${target}"
-vulkan_name="voice-bridge-stt-worker-v${version}-${target}-vulkan"
+main_name="sttpipe-v${version}-${target}"
+vulkan_name="sttpipe-worker-v${version}-${target}-vulkan"
 
 main="$work/$main_name"
 mkdir -p "$main/bin" "$main/docs"
-cp "$bridge" "$main/bin/voice-bridge"
-cp "$cpu_worker" "$main/bin/voice-bridge-stt-worker"
+cp "$bridge" "$main/bin/sttpipe"
+cp "$cpu_worker" "$main/bin/sttpipe-worker"
 cp "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$main/"
 cp "$root/docs/api.md" "$root/docs/architecture.md" "$root/docs/protocol.md" "$main/docs/"
 cp -R "$root/plugins" "$main/plugins"
 
 vulkan="$work/$vulkan_name"
 mkdir -p "$vulkan/bin"
-cp "$vulkan_worker" "$vulkan/bin/voice-bridge-stt-worker"
+cp "$vulkan_worker" "$vulkan/bin/sttpipe-worker"
 cp "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$vulkan/"
 
 tar -C "$work" -czf "$outdir/$main_name.tar.gz" "$main_name"

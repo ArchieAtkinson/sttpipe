@@ -4,9 +4,9 @@ license = "MIT OR Apache-2.0"
 
 [workspace]
 members = [
-    "stt-worker",
-    "voice-bridge-core",
-    "voice-bridge-toolkit",
-    "voice-bridge",
+    "sttpipe-worker",
+    "sttpipe-core",
+    "sttpipe-toolkit",
+    "sttpipe",
 ]
 resolver = "2"

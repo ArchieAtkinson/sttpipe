@@ -4,7 +4,7 @@ __pycache__/
 result
 result-*
 .direnv/
-native/stt-worker/target/
+native/sttpipe-worker/target/
 native/target/
 dist/
 .worktree/

@@ -19,12 +19,12 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cargo build --release --locked --target "$target" --manifest-path "$manifest" \
-  -p voice-bridge -p voice-bridge-stt-worker
+  -p sttpipe -p sttpipe-worker
 # The Vulkan build overwrites the worker binary; keep the CPU one first.
-cp "$bin_dir/voice-bridge-stt-worker" "$work/voice-bridge-stt-worker-cpu"
+cp "$bin_dir/sttpipe-worker" "$work/sttpipe-worker-cpu"
 cargo build --release --locked --target "$target" --manifest-path "$manifest" \
-  -p voice-bridge-stt-worker --features vulkan
+  -p sttpipe-worker --features vulkan
 
 "$root/scripts/package-release.sh" "$version" "$target" "$outdir" \
-  "$bin_dir/voice-bridge" "$work/voice-bridge-stt-worker-cpu" \
-  "$bin_dir/voice-bridge-stt-worker"
+  "$bin_dir/sttpipe" "$work/sttpipe-worker-cpu" \
+  "$bin_dir/sttpipe-worker"

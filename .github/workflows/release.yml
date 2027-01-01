@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
-      - run: nix build .#voice-bridge --no-link -L
+      - run: nix build .#sttpipe --no-link -L
 
   publish:
     needs: [build, nix]
@@ -71,5 +71,5 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
-              --verify-tag --generate-notes --title "voice-bridge $TAG"
+              --verify-tag --generate-notes --title "sttpipe $TAG"
           fi

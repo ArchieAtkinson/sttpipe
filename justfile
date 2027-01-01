@@ -1,28 +1,28 @@
-# voice-bridge task runner.
+# sttpipe task runner.
 
 manifest := "native/Cargo.toml"
-bin := "native/target/release/voice-bridge"
-worker := "native/target/release/voice-bridge-stt-worker"
+bin := "native/target/release/sttpipe"
+worker := "native/target/release/sttpipe-worker"
 pytest := if path_exists(".venv/bin/pytest") == "true" { ".venv/bin/pytest" } else { "pytest" }
 
 # List available recipes.
 default:
     @just --list
 
-# Build the release voice-bridge binary and STT worker.
+# Build the release sttpipe binary and STT worker.
 all: build worker
 
-# Build the release voice-bridge binary.
+# Build the release sttpipe binary.
 build:
-    cargo build --release -p voice-bridge --manifest-path {{manifest}}
+    cargo build --release -p sttpipe --manifest-path {{manifest}}
 
 # Build the release STT worker (CPU backend).
 worker:
-    cargo build --release -p voice-bridge-stt-worker --manifest-path {{manifest}}
+    cargo build --release -p sttpipe-worker --manifest-path {{manifest}}
 
 # Build the release STT worker with the Vulkan backend.
 worker-vulkan:
-    cargo build --release -p voice-bridge-stt-worker --manifest-path {{manifest}} --features vulkan
+    cargo build --release -p sttpipe-worker --manifest-path {{manifest}} --features vulkan
 
 # Check formatting.
 fmt-check:
@@ -39,7 +39,7 @@ test:
 # Run the same checks as CI.
 ci: fmt-check clippy test
 
-# Run tests for one workspace package (e.g. just test-pkg voice-bridge-core).
+# Run tests for one workspace package (e.g. just test-pkg sttpipe-core).
 test-pkg pkg:
     cargo test -p {{pkg}} --manifest-path {{manifest}}
 

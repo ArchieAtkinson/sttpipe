@@ -10,7 +10,7 @@ import pexpect
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-BIN = Path(os.environ.get("VOICE_BRIDGE_BIN", "native/target/release/voice-bridge"))
+BIN = Path(os.environ.get("STTPIPE_BIN", "native/target/release/sttpipe"))
 if not BIN.is_absolute():
     BIN = ROOT / BIN
 
@@ -95,10 +95,10 @@ def _wait_socket(socket_path: Path, proc, timeout=10.0):
         if proc.poll() is not None:
             out, err = proc.communicate()
             raise AssertionError(
-                f"voice-bridge exited early ({proc.returncode}): {err.decode(errors='replace')}{out.decode(errors='replace')}"
+                f"sttpipe exited early ({proc.returncode}): {err.decode(errors='replace')}{out.decode(errors='replace')}"
             )
         time.sleep(0.02)
-    raise AssertionError("voice-bridge did not bind its socket")
+    raise AssertionError("sttpipe did not bind its socket")
 
 
 def _read_calls(log_path: Path):
@@ -130,7 +130,7 @@ def _run_binary(tmp_path: Path, ops):
     wtype.chmod(0o755)
     plugin_dir = tmp_path / "plugins"
     _write_driver(plugin_dir, ops)
-    socket_path = tmp_path / "run" / "voice-bridge.sock"
+    socket_path = tmp_path / "run" / "sttpipe.sock"
     config = tmp_path / "config.toml"
     config.write_text(
         f'plugin_dir = "{plugin_dir}"\n'
@@ -292,7 +292,7 @@ def test_default_plugins_marker_log_and_helix_typing(tmp_path):
         encoding="utf-8",
     )
     wtype.chmod(0o755)
-    stt_worker = bindir / "fake-stt-worker"
+    stt_worker = bindir / "fake-sttpipe-worker"
     stt_worker.write_text(
         "#!/bin/sh\n"
         "printf '{\"event\":\"ready\"}\\n'\n"
@@ -306,7 +306,7 @@ def test_default_plugins_marker_log_and_helix_typing(tmp_path):
     plugin_dir.mkdir()
     markers_path = tmp_path / "markers.md"
     (tmp_path / "run").mkdir()
-    socket_path = tmp_path / "run" / "voice-bridge.sock"
+    socket_path = tmp_path / "run" / "sttpipe.sock"
     config = tmp_path / "config.toml"
     config.write_text(
         f'plugin_dir = "{plugin_dir}"\n'

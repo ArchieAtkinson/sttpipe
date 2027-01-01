@@ -1,10 +1,10 @@
-# voice-bridge plugin API v2
+# sttpipe plugin API v2
 
-This document is the normative contract for Lua plugins, plugin-emitted events, plugin settings, display items and hooks in voice-bridge. It covers plugin API version `2` (`voice_bridge.api_version = 2`). Plugins are Lua 5.4 and run in-process under the toolkit's plugin host. The host owns roles, per-role VMs, serial worker queues, jobs, the per-plugin message bus and failure isolation.
+This document is the normative contract for Lua plugins, plugin-emitted events, plugin settings, display items and hooks in sttpipe. It covers plugin API version `2` (`sttpipe.api_version = 2`). Plugins are Lua 5.4 and run in-process under the toolkit's plugin host. The host owns roles, per-role VMs, serial worker queues, jobs, the per-plugin message bus and failure isolation.
 
 ## Lua host module
 
-`require("voice_bridge")` exposes:
+`require("sttpipe")` exposes:
 
 | Name | Contract |
 |---|---|
@@ -183,4 +183,4 @@ Callback action lists from Lua accept all [actions](#actions) above. Hook action
 
 ## Compatibility
 
-API version `2` is a breaking revision of the plugin contract. Changes within version `2` keep existing version `2` callbacks valid; further breaking changes require a new `api_version`. Check `voice_bridge.api_version` and `voice_bridge.features` if a plugin depends on optional surfaces.
+API version `2` is a breaking revision of the plugin contract. Changes within version `2` keep existing version `2` callbacks valid; further breaking changes require a new `api_version`. Check `sttpipe.api_version` and `sttpipe.features` if a plugin depends on optional surfaces.

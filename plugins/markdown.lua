@@ -1,4 +1,4 @@
-local vb = require("voice_bridge")
+local vb = require("sttpipe")
 
 local config = vb.config
 
@@ -114,7 +114,7 @@ local function log_marker(number, marker_tag, text)
       vb.log("markdown: failed to create " .. markers_path)
       return
     end
-    header:write("# voice-bridge markers\n\n")
+    header:write("# sttpipe markers\n\n")
     header:close()
   else
     probe:close()

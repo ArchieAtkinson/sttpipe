@@ -1,5 +1,5 @@
 {
-  description = "voice-bridge development environment";
+  description = "sttpipe (Speech To Text Pipeline) development environment";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -14,10 +14,10 @@
       ];
       version = (builtins.fromTOML (builtins.readFile ./native/Cargo.toml)).workspace.package.version;
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      mkVoiceBridge =
+      mkSttpipe =
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
-          pname = "voice-bridge";
+          pname = "sttpipe";
           inherit version;
           src = pkgs.lib.fileset.toSource {
             root = ./.;
@@ -25,8 +25,8 @@
               (pkgs.lib.fileset.difference ./native (
                 pkgs.lib.fileset.unions [
                   (pkgs.lib.fileset.maybeMissing ./native/target)
-                  (pkgs.lib.fileset.maybeMissing ./native/stt-worker/target)
-                  (pkgs.lib.fileset.maybeMissing ./native/voice-bridge-core/.viz)
+                  (pkgs.lib.fileset.maybeMissing ./native/sttpipe-worker/target)
+                  (pkgs.lib.fileset.maybeMissing ./native/sttpipe-core/.viz)
                 ]
               ))
               ./plugins
@@ -49,8 +49,8 @@
           doCheck = false;
           installPhase = ''
             runHook preInstall
-            install -Dm755 target/release/voice-bridge $out/bin/voice-bridge
-            install -Dm755 target/release/voice-bridge-stt-worker $out/bin/voice-bridge-stt-worker
+            install -Dm755 target/release/sttpipe $out/bin/sttpipe
+            install -Dm755 target/release/sttpipe-worker $out/bin/sttpipe-worker
             runHook postInstall
           '';
         };
@@ -59,21 +59,21 @@
       packages = forAllSystems (
         pkgs:
         let
-          voice-bridge = mkVoiceBridge pkgs;
-          voice-bridge-stt-worker = pkgs.runCommand "voice-bridge-stt-worker-${version}" { } ''
+          sttpipe = mkSttpipe pkgs;
+          sttpipe-worker = pkgs.runCommand "sttpipe-worker-${version}" { } ''
             mkdir -p $out/bin
-            ln -s ${voice-bridge}/bin/voice-bridge-stt-worker $out/bin/voice-bridge-stt-worker
+            ln -s ${sttpipe}/bin/sttpipe-worker $out/bin/sttpipe-worker
           '';
         in
         {
-          inherit voice-bridge voice-bridge-stt-worker;
-          default = voice-bridge;
+          inherit sttpipe sttpipe-worker;
+          default = sttpipe;
         }
       );
 
       homeModules = {
         default = import ./nix/home-module.nix { inherit self; };
-        voice-bridge = import ./nix/home-module.nix { inherit self; };
+        sttpipe = import ./nix/home-module.nix { inherit self; };
       };
 
       devShells = forAllSystems (
@@ -91,7 +91,7 @@
             pkgs.wtype # key injection for Helix via helix.lua
             pkgs.pipewire # pw-play, pw-cat, pw-record
           ];
-          # Build inputs for the Rust workspace, including stt-worker's
+          # Build inputs for the Rust workspace, including sttpipe-worker's
           # transcribe.cpp and Vulkan features.
           nativeTools = [
             pkgs.rustc
@@ -124,13 +124,13 @@
               LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
 
               shellHook = ''
-                echo "voice-bridge dev shell"
+                echo "sttpipe dev shell"
                 echo "  helix  $(helix --version 2>&1 | head -n 1)"
                 echo "  rust   $(rustc --version 2>&1) | cargo $(cargo --version 2>&1)"
                 if command -v wtype >/dev/null 2>&1; then
                   echo "  wtype  $(command -v wtype)"
                 fi
-                echo "  build  cargo build --release -p voice-bridge --manifest-path native/Cargo.toml"
+                echo "  build  cargo build --release -p sttpipe --manifest-path native/Cargo.toml"
               '';
             }
             // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
