@@ -59,9 +59,9 @@ impl Dispatcher {
         }
         let signal = Arc::new(BarrierSignal::new(self.workers.len()));
         for worker in &self.workers {
-            worker
-                .queue
-                .enqueue(Message::Barrier { signal: Arc::clone(&signal) });
+            worker.queue.enqueue(Message::Barrier {
+                signal: Arc::clone(&signal),
+            });
         }
         signal.wait(CLOSE_WAIT)
     }
@@ -129,9 +129,7 @@ impl CoreSink for Dispatcher {
         let session = self.session.load(Ordering::SeqCst);
         for worker in &self.workers {
             if worker.accepts_tick() {
-                worker
-                    .queue
-                    .enqueue(Message::Tick { at_sample, session });
+                worker.queue.enqueue(Message::Tick { at_sample, session });
             }
         }
     }

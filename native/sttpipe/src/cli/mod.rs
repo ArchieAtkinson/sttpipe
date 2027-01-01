@@ -37,9 +37,7 @@ pub fn run(argv: Vec<String>, env: &Env) -> i32 {
         }
     };
     match parsed.command {
-        Command::Serve { overlay } => {
-            serve(&config, env, overlay, parsed.config.as_deref())
-        }
+        Command::Serve { overlay } => serve(&config, env, overlay, parsed.config.as_deref()),
         Command::Overlay => {
             let overlay_config = sttpipe_protocol::overlay::OverlayConfig::new(
                 config.socket_path.clone(),

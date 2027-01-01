@@ -124,10 +124,10 @@ impl Formatter for LuaFormatter {
 mod tests {
     use super::*;
     use crate::loader::load_plugin;
-    use sttpipe_dictation::display::DisplayStore;
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use sttpipe_dictation::display::DisplayStore;
 
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -171,7 +171,10 @@ mod tests {
         let store = Arc::new(DisplayStore::new());
         plugin.host.set_display_store(Arc::clone(&store));
         let formatter = LuaFormatter::from_plugin(&plugin).unwrap();
-        assert_eq!(formatter.format("prose", "ok", false).as_deref(), Some("ok"));
+        assert_eq!(
+            formatter.format("prose", "ok", false).as_deref(),
+            Some("ok")
+        );
         assert_eq!(
             serde_json::Value::Object(store.payload()),
             json!({"formatter.wrapper": {"type": "badge", "text": "prose"}})

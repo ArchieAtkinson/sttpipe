@@ -3,7 +3,12 @@ use super::*;
 #[test]
 fn stalled_subscriber_does_not_block_recording() {
     let hub = Arc::new(Broadcaster::with_capacity(4));
-    let h = make_with_broadcaster(OutputMode::Stream, Vec::new(), |_| {}, Some(Arc::clone(&hub)));
+    let h = make_with_broadcaster(
+        OutputMode::Stream,
+        Vec::new(),
+        |_| {},
+        Some(Arc::clone(&hub)),
+    );
     let dir = std::env::temp_dir().join(format!(
         "sttpipe-stalled-{}-{}",
         std::process::id(),
@@ -21,18 +26,16 @@ fn stalled_subscriber_does_not_block_recording() {
             Some("status") => handler_daemon.status(),
             Some("display") => handler_daemon.display(),
             Some("tag") => {
-                let name = request
-                    .get("tag")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let name = request.get("tag").and_then(Value::as_str).unwrap_or("");
                 handler_daemon.tag(name)
             }
-            other => json!({"ok": false, "error": format!("unknown command: {}", other.unwrap_or(""))}),
+            other => {
+                json!({"ok": false, "error": format!("unknown command: {}", other.unwrap_or(""))})
+            }
         }
     });
-    let server = Arc::new(
-        Server::bind_with_broadcaster(&socket_path, handler, Arc::clone(&hub)).unwrap(),
-    );
+    let server =
+        Arc::new(Server::bind_with_broadcaster(&socket_path, handler, Arc::clone(&hub)).unwrap());
     let serve = Arc::clone(&server);
     let server_thread = std::thread::spawn(move || serve.serve_forever());
 
@@ -59,10 +62,7 @@ fn stalled_subscriber_does_not_block_recording() {
         let actions: Vec<Action> = (0..400)
             .map(|index| Action::Event {
                 name: "flood".to_string(),
-                data: value_map(vec![
-                    ("index", json!(index)),
-                    ("pad", json!(pad.clone())),
-                ]),
+                data: value_map(vec![("index", json!(index)), ("pad", json!(pad.clone()))]),
                 at_sample: None,
             })
             .collect();

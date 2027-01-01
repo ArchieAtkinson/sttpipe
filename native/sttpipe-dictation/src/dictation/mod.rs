@@ -270,6 +270,7 @@ impl EngineSink for DaemonSink {
 }
 
 impl Daemon {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: CoreConfig,
         display: Arc<DisplayStore>,
@@ -390,10 +391,7 @@ impl Daemon {
     }
 
     fn engine(&self) -> Arc<CoreEngine> {
-        self.engine
-            .get()
-            .expect("engine not initialized")
-            .clone()
+        self.engine.get().expect("engine not initialized").clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {

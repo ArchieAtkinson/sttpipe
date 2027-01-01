@@ -1,6 +1,3 @@
-use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
-use sttpipe_toolkit::plugin::host::LogFn;
-use sttpipe_toolkit::plugin::loader::load_plugin;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::fs;
 use std::path::PathBuf;
@@ -8,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sttpipe_toolkit::formatting::Tag;
+use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use sttpipe_toolkit::plugin::host::LogFn;
+use sttpipe_toolkit::plugin::loader::load_plugin;
 use sttpipe_toolkit::stream::{Action, CoreSink, Event};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -197,7 +197,9 @@ fn pause_marker_action_emits_silence_marker_first() {
         vec![
             Action::Event {
                 name: "silence".to_string(),
-                data: [("duration_ms".to_string(), json!(500))].into_iter().collect(),
+                data: [("duration_ms".to_string(), json!(500))]
+                    .into_iter()
+                    .collect(),
                 at_sample: None,
             },
             Action::Command {
@@ -255,7 +257,9 @@ fn pause_supports_tag_stop_and_none_actions() {
         none.sink.actions(),
         vec![Action::Event {
             name: "silence".to_string(),
-            data: [("duration_ms".to_string(), json!(100))].into_iter().collect(),
+            data: [("duration_ms".to_string(), json!(100))]
+                .into_iter()
+                .collect(),
             at_sample: None,
         }]
     );
@@ -285,8 +289,14 @@ fn pause_invalid_config_aborts_startup() {
     let dir = temp_dir("validate");
     let cases = [
         (json!({"wat": 1}), "unknown plugin_config.pause key: wat"),
-        (json!({"pause_ms": 0}), "pause_ms must be a positive integer"),
-        (json!({"pause_ms": 1.5}), "pause_ms must be a positive integer"),
+        (
+            json!({"pause_ms": 0}),
+            "pause_ms must be a positive integer",
+        ),
+        (
+            json!({"pause_ms": 1.5}),
+            "pause_ms must be a positive integer",
+        ),
         (
             json!({"action": "nope"}),
             "action must be one of paragraph, marker, tag, stop, none",

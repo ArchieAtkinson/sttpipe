@@ -1,8 +1,3 @@
-use sttpipe_toolkit::formatting::{Formatter, FormatterChain};
-use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
-use sttpipe_toolkit::plugin::format::LuaFormatter;
-use sttpipe_toolkit::plugin::host::LogFn;
-use sttpipe_toolkit::plugin::loader::{load_plugin, load_plugins};
 use serde_json::{json, Map as JsonMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sttpipe_toolkit::formatting::Tag;
+use sttpipe_toolkit::formatting::{Formatter, FormatterChain};
+use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use sttpipe_toolkit::plugin::format::LuaFormatter;
+use sttpipe_toolkit::plugin::host::LogFn;
+use sttpipe_toolkit::plugin::loader::{load_plugin, load_plugins};
 use sttpipe_toolkit::stream::{Action, CoreSink, Event};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -50,7 +50,11 @@ fn format_comment_and_thought() {
     let plugin = load_plugin(&config_for(&dir), "markdown", log).unwrap();
     let format: mlua::Function = plugin.table.get("format").unwrap();
     let call = |tag: &str, raw: &str, final_: bool| -> Option<String> {
-        format.call::<mlua::Value>((tag, raw, final_)).unwrap().as_str().map(|s| s.to_string())
+        format
+            .call::<mlua::Value>((tag, raw, final_))
+            .unwrap()
+            .as_str()
+            .map(|s| s.to_string())
     };
 
     assert_eq!(call("prose", " hi ", false), None);
@@ -165,8 +169,7 @@ fn marker_while_recording_boundary_and_log() {
     assert!(text.starts_with("# sttpipe markers\n\n"), "{text:?}");
     assert!(
         text.lines().any(|line| {
-            line.starts_with("- [M1] ")
-                && line.ends_with(" [prose] \u{2014} Hello world")
+            line.starts_with("- [M1] ") && line.ends_with(" [prose] \u{2014} Hello world")
         }),
         "{text:?}"
     );
@@ -244,8 +247,12 @@ fn markdown_loads_as_separate_formatter_and_consumer_hosts() {
     let (log, _) = capture_logs();
     let loaded = load_plugins(&config_for(&dir), log).unwrap();
     assert_eq!(loaded.len(), 2);
-    assert!(loaded.iter().any(|p| p.roles.formatter && !p.roles.consumer));
-    assert!(loaded.iter().any(|p| p.roles.consumer && !p.roles.formatter));
+    assert!(loaded
+        .iter()
+        .any(|p| p.roles.formatter && !p.roles.consumer));
+    assert!(loaded
+        .iter()
+        .any(|p| p.roles.consumer && !p.roles.formatter));
 }
 
 #[test]

@@ -1,11 +1,11 @@
-use sttpipe_toolkit::plugin::host::LogFn;
-use sttpipe_toolkit::plugin::loader::{load_plugin, LoadError};
-use sttpipe_toolkit::plugin::transform::LuaTransformer;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use sttpipe_toolkit::formatting::Tag;
+use sttpipe_toolkit::plugin::host::LogFn;
+use sttpipe_toolkit::plugin::loader::{load_plugin, LoadError};
+use sttpipe_toolkit::plugin::transform::LuaTransformer;
 use sttpipe_toolkit::stream::{Action, TransformResult, Transformer};
 use sttpipe_toolkit::tokens::Token;
 
@@ -31,7 +31,7 @@ fn capture_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
     (log, logs)
 }
 
-fn config_for(dir: &PathBuf, commands: JsonValue) -> JsonValue {
+fn config_for(dir: &Path, commands: JsonValue) -> JsonValue {
     json!({
         "plugin_dir": dir.to_string_lossy(),
         "state_dir": dir.to_string_lossy(),
@@ -40,10 +40,13 @@ fn config_for(dir: &PathBuf, commands: JsonValue) -> JsonValue {
     })
 }
 
-fn transformer(dir: &PathBuf, commands: JsonValue) -> LuaTransformer {
+fn transformer(dir: &Path, commands: JsonValue) -> LuaTransformer {
     let (log, _) = capture_logs();
     let plugin = load_plugin(&config_for(dir, commands), "commands", log).unwrap();
-    assert!(plugin.roles.transformer, "commands plugin must be a transformer");
+    assert!(
+        plugin.roles.transformer,
+        "commands plugin must be a transformer"
+    );
     assert!(!plugin.roles.consumer);
     LuaTransformer::from_plugin(&plugin).unwrap()
 }
@@ -63,7 +66,11 @@ fn feed(transformer: &mut LuaTransformer, text: &str, segment: u64) -> Transform
 }
 
 fn texts(result: &TransformResult) -> Vec<String> {
-    result.tokens.iter().map(|token| token.text.clone()).collect()
+    result
+        .tokens
+        .iter()
+        .map(|token| token.text.clone())
+        .collect()
 }
 
 fn empty_args() -> JsonMap<String, JsonValue> {
@@ -429,7 +436,7 @@ fn configured_guard_and_multi_word_phrases_override_defaults() {
     );
 }
 
-fn load_error(dir: &PathBuf, commands: JsonValue) -> String {
+fn load_error(dir: &Path, commands: JsonValue) -> String {
     let (log, _) = capture_logs();
     match load_plugin(&config_for(dir, commands), "commands", log) {
         Ok(_) => panic!("expected config validation to fail"),
@@ -446,10 +453,22 @@ fn validate_rejects_bad_commands_config() {
         (json!({"guard": "hey zulu"}), "commands.guard"),
         (json!({"guard": 7}), "commands.guard"),
         (json!({"phrases": ["marker"]}), "commands.phrases"),
-        (json!({"phrases": {"dance": ["twirl"]}}), "unknown command phrase"),
-        (json!({"phrases": {"marker": "mark"}}), "commands.phrases.marker"),
-        (json!({"phrases": {"marker": []}}), "commands.phrases.marker"),
-        (json!({"phrases": {"marker": [""]}}), "commands.phrases.marker"),
+        (
+            json!({"phrases": {"dance": ["twirl"]}}),
+            "unknown command phrase",
+        ),
+        (
+            json!({"phrases": {"marker": "mark"}}),
+            "commands.phrases.marker",
+        ),
+        (
+            json!({"phrases": {"marker": []}}),
+            "commands.phrases.marker",
+        ),
+        (
+            json!({"phrases": {"marker": [""]}}),
+            "commands.phrases.marker",
+        ),
         (
             json!({"phrases": {"marker": ["mark", "mark two"]}}),
             "prefix",
@@ -464,19 +483,42 @@ fn validate_rejects_bad_commands_config() {
     }
 }
 
-
 #[test]
 fn draft_phrase_sets_emit_draft_commands_with_counts() {
     let cases: &[(&[&str], &str, Option<&str>)] = &[
         (&["scratch", "that"], "draft.delete_word", None),
         (&["delete", "last", "word"], "draft.delete_word", None),
-        (&["delete", "last", "two", "words"], "draft.delete_word", Some("2")),
-        (&["delete", "three", "words"], "draft.delete_word", Some("3")),
-        (&["delete", "last", "sentence"], "draft.delete_sentence", None),
-        (&["delete", "last", "two", "sentences"], "draft.delete_sentence", Some("2")),
-        (&["delete", "last", "three", "sentences"], "draft.delete_sentence", Some("3")),
+        (
+            &["delete", "last", "two", "words"],
+            "draft.delete_word",
+            Some("2"),
+        ),
+        (
+            &["delete", "three", "words"],
+            "draft.delete_word",
+            Some("3"),
+        ),
+        (
+            &["delete", "last", "sentence"],
+            "draft.delete_sentence",
+            None,
+        ),
+        (
+            &["delete", "last", "two", "sentences"],
+            "draft.delete_sentence",
+            Some("2"),
+        ),
+        (
+            &["delete", "last", "three", "sentences"],
+            "draft.delete_sentence",
+            Some("3"),
+        ),
         (&["delete", "character"], "draft.delete_char", None),
-        (&["delete", "last", "paragraph"], "draft.delete_paragraph", None),
+        (
+            &["delete", "last", "paragraph"],
+            "draft.delete_paragraph",
+            None,
+        ),
         (&["delete", "last", "segment"], "draft.delete_segment", None),
         (&["delete", "everything"], "draft.delete_all", None),
         (&["clear", "draft"], "draft.delete_all", None),

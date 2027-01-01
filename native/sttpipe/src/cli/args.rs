@@ -3,12 +3,17 @@ use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    Serve { overlay: bool },
+    Serve {
+        overlay: bool,
+    },
     Overlay,
     SessionToggle,
     Status,
     Tag(String),
-    Custom { name: String, args: Map<String, Value> },
+    Custom {
+        name: String,
+        args: Map<String, Value>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,9 +91,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             let mut args = Map::new();
             for token in arg_tokens {
                 let Some((key, value)) = token.split_once('=') else {
-                    return Err(format!(
-                        "command arguments must be key=value, got: {token}"
-                    ));
+                    return Err(format!("command arguments must be key=value, got: {token}"));
                 };
                 if key.is_empty() {
                     return Err("command argument key must not be empty".to_string());

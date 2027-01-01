@@ -86,7 +86,8 @@ impl DraftAnimation {
         if present {
             if self.open.target() < 1.0 {
                 self.open.retarget(1.0, now, OPEN_DURATION);
-                self.height.retarget(target_height.max(0.0), now, OPEN_DURATION);
+                self.height
+                    .retarget(target_height.max(0.0), now, OPEN_DURATION);
             } else if (self.height.target() - target_height).abs() > 0.5 {
                 self.height
                     .retarget(target_height.max(0.0), now, HEIGHT_DURATION);
@@ -110,9 +111,9 @@ impl DraftAnimation {
     }
 
     pub fn text_alpha(&self, now: Instant) -> f32 {
-        let progress =
-            ((self.open_fraction(now) - DRAFT_TEXT_START) / (DRAFT_TEXT_END - DRAFT_TEXT_START))
-                .clamp(0.0, 1.0);
+        let progress = ((self.open_fraction(now) - DRAFT_TEXT_START)
+            / (DRAFT_TEXT_END - DRAFT_TEXT_START))
+            .clamp(0.0, 1.0);
         progress * progress * (3.0 - 2.0 * progress)
     }
 
@@ -127,7 +128,6 @@ impl DraftAnimation {
         self.open.is_running(now) || self.height.is_running(now)
     }
 }
-
 
 pub const FORM_DURATION: Duration = Duration::from_millis(220);
 pub const CONTENT_SLIDE: f32 = 12.0;
@@ -176,10 +176,9 @@ pub fn item_reveal_start(role: RevealRole) -> f32 {
     match role {
         RevealRole::State => ITEM_REVEAL_STATE_START,
         RevealRole::Tag => ITEM_REVEAL_TAG_START,
-        RevealRole::Display(index) => {
-            (ITEM_REVEAL_DISPLAY_BASE + index as f32 * ITEM_REVEAL_DISPLAY_STAGGER)
-                .min(ITEM_REVEAL_MAX_START)
-        }
+        RevealRole::Display(index) => (ITEM_REVEAL_DISPLAY_BASE
+            + index as f32 * ITEM_REVEAL_DISPLAY_STAGGER)
+            .min(ITEM_REVEAL_MAX_START),
     }
 }
 
@@ -339,7 +338,10 @@ mod tests {
         anim.update(false, now + Duration::from_millis(70));
         assert!((anim.expansion(now + Duration::from_millis(70)) - mid).abs() < 0.001);
         assert!(anim.expansion(now + Duration::from_millis(120)) < mid);
-        assert_eq!(anim.expansion(now + Duration::from_millis(70) + FORM_DURATION), 0.0);
+        assert_eq!(
+            anim.expansion(now + Duration::from_millis(70) + FORM_DURATION),
+            0.0
+        );
     }
 
     #[test]
@@ -390,7 +392,10 @@ mod tests {
             .iter()
             .map(|role| item_reveal_progress(0.5, *role))
             .collect();
-        assert!(mid[0] > mid[1] && mid[1] > mid[2] && mid[2] > mid[3], "{mid:?}");
+        assert!(
+            mid[0] > mid[1] && mid[1] > mid[2] && mid[2] > mid[3],
+            "{mid:?}"
+        );
 
         let opened: Vec<f32> = roles
             .iter()

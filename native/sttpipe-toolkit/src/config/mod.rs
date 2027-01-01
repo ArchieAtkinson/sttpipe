@@ -18,9 +18,8 @@ pub const DEFAULT_PLAYER_CMD: &[&str] = &["pw-play"];
 pub const DEFAULT_MODEL_NAME: &str = "nemotron-speech-streaming-en-0.6b-Q8_0.gguf";
 pub const STREAM_MODES: &[&str] = &["cache_aware", "buffered"];
 pub use sttpipe_protocol::overlay::DEFAULT_OVERLAY_ITEMS;
-pub const DEFAULT_PLUGINS: &[&str] = &[
-    "dictation", "markdown", "helix", "hooks", "cues", "silence",
-];
+pub const DEFAULT_PLUGINS: &[&str] =
+    &["dictation", "markdown", "helix", "hooks", "cues", "silence"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CommandsConfig {

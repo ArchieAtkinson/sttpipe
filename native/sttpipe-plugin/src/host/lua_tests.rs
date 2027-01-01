@@ -1,50 +1,46 @@
-    use super::*;
-    use crate::host::{LogFn, LuaHost, ROLE_TRANSFORMER};
-    use serde_json::json;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::AtomicU64;
-    use std::sync::Mutex;
-    use sttpipe_dictation::display::DisplayStore;
+use super::*;
+use crate::host::{LogFn, LuaHost, ROLE_TRANSFORMER};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::Mutex;
+use sttpipe_dictation::display::DisplayStore;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "sttpipe-host-{}-{}-{}",
-            std::process::id(),
-            tag,
-            n
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+fn temp_dir(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir =
+        std::env::temp_dir().join(format!("sttpipe-host-{}-{}-{}", std::process::id(), tag, n));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
-    fn config_for(dir: &Path) -> JsonValue {
-        json!({
-            "plugin_dir": dir.to_string_lossy(),
-            "state_dir": dir.to_string_lossy(),
-            "plugins": [],
-        })
-    }
+fn config_for(dir: &Path) -> JsonValue {
+    json!({
+        "plugin_dir": dir.to_string_lossy(),
+        "state_dir": dir.to_string_lossy(),
+        "plugins": [],
+    })
+}
 
-    fn capture_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let captured = logs.clone();
-        let log: LogFn = Arc::new(move |line: &str| {
-            captured.lock().unwrap().push(line.to_string());
-        });
-        (log, logs)
-    }
+fn capture_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let captured = logs.clone();
+    let log: LogFn = Arc::new(move |line: &str| {
+        captured.lock().unwrap().push(line.to_string());
+    });
+    (log, logs)
+}
 
-    #[test]
-    fn json_decode_distinguishes_arrays_and_objects() {
-        let dir = temp_dir("json-types");
-        let (log, _) = capture_logs();
-        let host = LuaHost::new(config_for(&dir), log).unwrap();
-        let types: (String, String, usize, String) = host
-            .lua()
-            .load(
-                r#"
+#[test]
+fn json_decode_distinguishes_arrays_and_objects() {
+    let dir = temp_dir("json-types");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    let types: (String, String, usize, String) = host
+        .lua()
+        .load(
+            r#"
                 local vb = require("sttpipe")
                 local function kind(v) return getmetatable(v).__vb_json_type end
                 local empty = vb.json.decode("[]")
@@ -52,22 +48,22 @@
                 local mixed = vb.json.decode('[{"op":"command","args":{}}]')
                 return kind(empty), kind(obj), #empty, kind(mixed[1].args)
                 "#,
-            )
-            .eval()
-            .unwrap();
-        assert_eq!(types, ("array".into(), "object".into(), 0, "object".into()));
-    }
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(types, ("array".into(), "object".into(), 0, "object".into()));
+}
 
-    #[test]
-    fn host_module_exposes_config_paths_json_log_time_and_fail() {
-        let dir = temp_dir("module");
-        let (log, logs) = capture_logs();
-        let mut config = config_for(&dir);
-        config["wtype_bin"] = json!("wtype-test");
-        config["nested"] = json!({"a": 1});
-        let host = LuaHost::new(config, log).unwrap();
+#[test]
+fn host_module_exposes_config_paths_json_log_time_and_fail() {
+    let dir = temp_dir("module");
+    let (log, logs) = capture_logs();
+    let mut config = config_for(&dir);
+    config["wtype_bin"] = json!("wtype-test");
+    config["nested"] = json!({"a": 1});
+    let host = LuaHost::new(config, log).unwrap();
 
-        let result: (String, String, String, String) = host
+    let result: (String, String, String, String) = host
             .lua()
             .load(
                 r#"
@@ -79,123 +75,122 @@
             )
             .eval()
             .unwrap();
-        assert_eq!(result.0, "wtype-test");
-        assert_eq!(result.1, dir.to_string_lossy());
-        assert_eq!(result.2, "false");
-        assert_eq!(result.3, r#"{"x":1}"#);
-        assert_eq!(*logs.lock().unwrap(), vec!["hello lua".to_string()]);
+    assert_eq!(result.0, "wtype-test");
+    assert_eq!(result.1, dir.to_string_lossy());
+    assert_eq!(result.2, "false");
+    assert_eq!(result.3, r#"{"x":1}"#);
+    assert_eq!(*logs.lock().unwrap(), vec!["hello lua".to_string()]);
 
-        let decoded: String = host
-            .lua()
-            .load(r#"return require("sttpipe").json.decode('{"x":"y"}').x"#)
-            .eval()
-            .unwrap();
-        assert_eq!(decoded, "y");
+    let decoded: String = host
+        .lua()
+        .load(r#"return require("sttpipe").json.decode('{"x":"y"}').x"#)
+        .eval()
+        .unwrap();
+    assert_eq!(decoded, "y");
 
-        let future: f64 = host
-            .lua()
-            .load(r#"return require("sttpipe").time()"#)
-            .eval()
-            .unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        assert!((now - future).abs() < 5.0);
+    let future: f64 = host
+        .lua()
+        .load(r#"return require("sttpipe").time()"#)
+        .eval()
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!((now - future).abs() < 5.0);
 
-        host.lua()
-            .load(r#"require("sttpipe").fail("fatal from lua")"#)
-            .exec()
-            .unwrap();
-        assert!(host.is_fatal());
-        assert_eq!(host.fatal_message().as_deref(), Some("fatal from lua"));
-    }
+    host.lua()
+        .load(r#"require("sttpipe").fail("fatal from lua")"#)
+        .exec()
+        .unwrap();
+    assert!(host.is_fatal());
+    assert_eq!(host.fatal_message().as_deref(), Some("fatal from lua"));
+}
 
-    #[test]
-    fn sleep_huge_raises_lua_error_instead_of_panicking() {
-        let dir = temp_dir("sleep-huge");
-        let (log, _) = capture_logs();
-        let host = LuaHost::new(config_for(&dir), log).unwrap();
-        let (ok, err): (bool, String) = host
-            .lua()
-            .load(
-                r#"
+#[test]
+fn sleep_huge_raises_lua_error_instead_of_panicking() {
+    let dir = temp_dir("sleep-huge");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    let (ok, err): (bool, String) = host
+        .lua()
+        .load(
+            r#"
                 local vb = require("sttpipe")
                 local ok, err = pcall(function() vb.sleep(1e300) end)
                 return ok, tostring(err)
                 "#,
-            )
-            .eval()
-            .unwrap();
-        assert!(!ok);
-        assert!(err.contains("out of range"), "{err}");
-    }
+        )
+        .eval()
+        .unwrap();
+    assert!(!ok);
+    assert!(err.contains("out of range"), "{err}");
+}
 
-    #[test]
-    fn config_json_null_values_are_lua_nil() {
-        let dir = temp_dir("config-null");
-        let (log, _) = capture_logs();
-        let config = json!({
-            "plugin_dir": dir.to_string_lossy(),
-            "state_dir": dir.to_string_lossy(),
-            "plugins": [],
-            "capture_target": null,
-            "overlay_items": null,
-            "nested": { "missing": null },
-        });
-        let host = LuaHost::new(config, log).unwrap();
-        let result: (bool, bool, bool, bool) = host
-            .lua()
-            .load(
-                r#"
+#[test]
+fn config_json_null_values_are_lua_nil() {
+    let dir = temp_dir("config-null");
+    let (log, _) = capture_logs();
+    let config = json!({
+        "plugin_dir": dir.to_string_lossy(),
+        "state_dir": dir.to_string_lossy(),
+        "plugins": [],
+        "capture_target": null,
+        "overlay_items": null,
+        "nested": { "missing": null },
+    });
+    let host = LuaHost::new(config, log).unwrap();
+    let result: (bool, bool, bool, bool) = host
+        .lua()
+        .load(
+            r#"
                 local vb = require("sttpipe")
                 return vb.config.capture_target == nil,
                   vb.config.overlay_items == nil,
                   vb.config.nested.missing == nil,
                   not vb.config.capture_target
                 "#,
-            )
-            .eval()
-            .unwrap();
-        assert_eq!(result, (true, true, true, true));
-    }
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(result, (true, true, true, true));
+}
 
-    #[test]
-    fn host_module_exposes_version_features_and_role() {
-        let dir = temp_dir("api-surface");
-        let (log, _) = capture_logs();
-        let host = LuaHost::new(config_for(&dir), log).unwrap();
-        host.set_role(ROLE_TRANSFORMER);
-        let (version, status, timeline, send, display, role): (u32, bool, bool, bool, bool, String) =
-            host
-                .lua()
-                .load(
-                    r#"
+#[test]
+fn host_module_exposes_version_features_and_role() {
+    let dir = temp_dir("api-surface");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    host.set_role(ROLE_TRANSFORMER);
+    let (version, status, timeline, send, display, role): (u32, bool, bool, bool, bool, String) =
+        host.lua()
+            .load(
+                r#"
                     local vb = require("sttpipe")
                     return vb.api_version, vb.features.status, vb.features.timeline,
                       vb.features.send, vb.features.display, vb.role
                     "#,
-                )
-                .eval()
-                .unwrap();
-        assert_eq!(version, 2);
-        assert_eq!(version, API_VERSION);
-        assert!(status && timeline && send && display);
-        assert_eq!(role, "transformer");
-    }
+            )
+            .eval()
+            .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(version, API_VERSION);
+    assert!(status && timeline && send && display);
+    assert_eq!(role, "transformer");
+}
 
-    #[test]
-    fn host_display_publish_validates_and_namespaces_items() {
-        let dir = temp_dir("display");
-        let (log, _) = capture_logs();
-        let host = LuaHost::new(config_for(&dir), log).unwrap();
-        let store = Arc::new(DisplayStore::new());
-        host.set_plugin_name("demo");
-        host.set_display_store(Arc::clone(&store));
-        let (ok, bad_type, bad_name, bad_value): (bool, bool, bool, bool) = host
-            .lua()
-            .load(
-                r#"
+#[test]
+fn host_display_publish_validates_and_namespaces_items() {
+    let dir = temp_dir("display");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    let store = Arc::new(DisplayStore::new());
+    host.set_plugin_name("demo");
+    host.set_display_store(Arc::clone(&store));
+    let (ok, bad_type, bad_name, bad_value): (bool, bool, bool, bool) = host
+        .lua()
+        .load(
+            r#"
                 local vb = require("sttpipe")
                 local ok = vb.display("status", { type = "badge", text = "active" })
                 vb.display("level", { type = "meter", value = 0.25 })
@@ -204,86 +199,86 @@
                 local bad_value = pcall(vb.display, "x", { type = "meter", value = 2 })
                 return ok, bad_type, bad_name, bad_value
                 "#,
-            )
-            .eval()
-            .unwrap();
-        assert!(ok);
-        assert!(!bad_type && !bad_name && !bad_value);
-        assert_eq!(
-            JsonValue::Object(store.payload()),
-            json!({
-                "demo.status": {"type": "badge", "text": "active"},
-                "demo.level": {"type": "meter", "value": 0.25},
-            })
-        );
-        host.lua()
-            .load(r#"require("sttpipe").display("status", nil)"#)
-            .exec()
-            .unwrap();
-        assert_eq!(
-            JsonValue::Object(store.payload()),
-            json!({"demo.level": {"type": "meter", "value": 0.25}})
-        );
-    }
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+    assert!(!bad_type && !bad_name && !bad_value);
+    assert_eq!(
+        JsonValue::Object(store.payload()),
+        json!({
+            "demo.status": {"type": "badge", "text": "active"},
+            "demo.level": {"type": "meter", "value": 0.25},
+        })
+    );
+    host.lua()
+        .load(r#"require("sttpipe").display("status", nil)"#)
+        .exec()
+        .unwrap();
+    assert_eq!(
+        JsonValue::Object(store.payload()),
+        json!({"demo.level": {"type": "meter", "value": 0.25}})
+    );
+}
 
-    #[test]
-    fn host_display_requires_plugin_name_and_store() {
-        let dir = temp_dir("display-missing");
-        let (log, _) = capture_logs();
-        let host = LuaHost::new(config_for(&dir), log).unwrap();
-        let (ok, error): (bool, String) = host
-            .lua()
-            .load(
-                r#"
+#[test]
+fn host_display_requires_plugin_name_and_store() {
+    let dir = temp_dir("display-missing");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    let (ok, error): (bool, String) = host
+        .lua()
+        .load(
+            r#"
                 local vb = require("sttpipe")
                 local ok, err = pcall(vb.display, "x", { type = "text", text = "a" })
                 return ok, tostring(err)
                 "#,
-            )
-            .eval()
-            .unwrap();
-        assert!(!ok);
-        assert!(error.contains("plugin name is not configured"), "{error}");
-        host.set_plugin_name("demo");
-        let (ok, error): (bool, String) = host
-            .lua()
-            .load(
-                r#"
+        )
+        .eval()
+        .unwrap();
+    assert!(!ok);
+    assert!(error.contains("plugin name is not configured"), "{error}");
+    host.set_plugin_name("demo");
+    let (ok, error): (bool, String) = host
+        .lua()
+        .load(
+            r#"
                 local vb = require("sttpipe")
                 local ok, err = pcall(vb.display, "x", { type = "text", text = "a" })
                 return ok, tostring(err)
                 "#,
-            )
-            .eval()
-            .unwrap();
-        assert!(!ok);
-        assert!(error.contains("display is not available"), "{error}");
-    }
+        )
+        .eval()
+        .unwrap();
+    assert!(!ok);
+    assert!(error.contains("display is not available"), "{error}");
+}
 
-    #[test]
-    fn host_status_and_timeline_read_providers() {
-        let dir = temp_dir("providers");
-        let (log, _) = capture_logs();
-        let host = LuaHost::new(config_for(&dir), log).unwrap();
-        host.set_status_provider(Arc::new(|| {
-            json!({"state": "recording", "tag": "thought", "input_level": 0.5})
-        }));
-        host.set_timeline_provider(Arc::new(|| {
-            json!({"events": [{"name": "tag"}], "tokens": []})
-        }));
-        let (state, tag, event): (String, String, String) = host
-            .lua()
-            .load(
-                r#"
+#[test]
+fn host_status_and_timeline_read_providers() {
+    let dir = temp_dir("providers");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    host.set_status_provider(Arc::new(
+        || json!({"state": "recording", "tag": "thought", "input_level": 0.5}),
+    ));
+    host.set_timeline_provider(Arc::new(
+        || json!({"events": [{"name": "tag"}], "tokens": []}),
+    ));
+    let (state, tag, event): (String, String, String) = host
+        .lua()
+        .load(
+            r#"
                 local vb = require("sttpipe")
                 local status = vb.status()
                 local timeline = vb.timeline()
                 return status.state, status.tag, timeline.events[1].name
                 "#,
-            )
-            .eval()
-            .unwrap();
-        assert_eq!(state, "recording");
-        assert_eq!(tag, "thought");
-        assert_eq!(event, "tag");
-    }
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(state, "recording");
+    assert_eq!(tag, "thought");
+    assert_eq!(event, "tag");
+}

@@ -1,6 +1,4 @@
-use crate::model::{
-    display_items_from_reply, snapshot_from_reply, OverlaySnapshot,
-};
+use crate::model::{display_items_from_reply, snapshot_from_reply, OverlaySnapshot};
 use serde_json::Map;
 use std::path::Path;
 use std::time::Duration;

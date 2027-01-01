@@ -449,7 +449,11 @@ fn display_items_are_served_and_cleared_on_session_transition() {
     // Session start clears pre-session items before the session_start event.
     assert_eq!(h.daemon.display()["items"], json!({}));
     h.display
-        .publish("cues", "active", Some(&json!({"type": "text", "text": "live"})))
+        .publish(
+            "cues",
+            "active",
+            Some(&json!({"type": "text", "text": "live"})),
+        )
         .unwrap();
     assert_eq!(
         h.daemon.status()["display"]["cues.active"],

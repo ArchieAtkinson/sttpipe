@@ -189,10 +189,7 @@ fn silence_start_tick_and_end_follow_tick_and_token_samples() {
         harness.sink.actions(),
         vec![event_action(
             "silence_end",
-            data(&[
-                ("silent_ms", json!(1500.0)),
-                ("reason", json!("speech")),
-            ]),
+            data(&[("silent_ms", json!(1500.0)), ("reason", json!("speech")),]),
             24000
         )]
     );
@@ -252,7 +249,10 @@ fn speaking_light_tracks_token_activity() {
             break;
         }
     }
-    assert!(turned_off, "speaking light should turn off after a token timeout");
+    assert!(
+        turned_off,
+        "speaking light should turn off after a token timeout"
+    );
 
     at += 1280;
     harness.token("again", at);
@@ -323,7 +323,10 @@ fn speaking_light_tracks_multiple_token_and_silence_cycles() {
             break;
         }
     }
-    assert!(turned_off_again, "second silence cycle should dim the light");
+    assert!(
+        turned_off_again,
+        "second silence cycle should dim the light"
+    );
 
     harness.send(event("session_stop", at, "idle", JsonMap::new()));
     assert!(harness.display.payload().is_empty());
@@ -404,10 +407,7 @@ fn silence_config_timeout_and_tick_override_defaults() {
         harness.sink.actions(),
         vec![event_action(
             "silence_end",
-            data(&[
-                ("silent_ms", json!(3000.0)),
-                ("reason", json!("speech")),
-            ]),
+            data(&[("silent_ms", json!(3000.0)), ("reason", json!("speech")),]),
             48000
         )]
     );
@@ -431,10 +431,7 @@ fn silence_invalid_config_aborts_startup() {
             json!({"timeout_ms": "100"}),
             "timeout_ms must be a positive integer",
         ),
-        (
-            json!({"tick_ms": 0}),
-            "tick_ms must be a positive integer",
-        ),
+        (json!({"tick_ms": 0}), "tick_ms must be a positive integer"),
         (
             json!({"tick_ms": 1.5}),
             "tick_ms must be a positive integer",

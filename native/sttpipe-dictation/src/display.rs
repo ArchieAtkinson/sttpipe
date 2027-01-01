@@ -16,12 +16,7 @@ impl DisplayStore {
     }
 
     /// Publishes (or replaces) one item, or removes it when `item` is `None`.
-    pub fn publish(
-        &self,
-        plugin: &str,
-        name: &str,
-        item: Option<&Value>,
-    ) -> Result<(), String> {
+    pub fn publish(&self, plugin: &str, name: &str, item: Option<&Value>) -> Result<(), String> {
         let name = validate_identifier("display item name", name)?;
         let plugin = validate_identifier("plugin name", plugin)?;
         let key = format!("{plugin}.{name}");
@@ -92,16 +87,32 @@ mod tests {
     fn publish_roundtrip_and_namespacing() {
         let store = DisplayStore::new();
         store
-            .publish("cues", "active", Some(&json!({"type": "badge", "text": "prose"})))
+            .publish(
+                "cues",
+                "active",
+                Some(&json!({"type": "badge", "text": "prose"})),
+            )
             .unwrap();
         store
-            .publish("meter", "level", Some(&json!({"type": "meter", "value": 0.5})))
+            .publish(
+                "meter",
+                "level",
+                Some(&json!({"type": "meter", "value": 0.5})),
+            )
             .unwrap();
         store
-            .publish("stats", "count", Some(&json!({"type": "value", "value": 3})))
+            .publish(
+                "stats",
+                "count",
+                Some(&json!({"type": "value", "value": 3})),
+            )
             .unwrap();
         store
-            .publish("stats", "note", Some(&json!({"type": "text", "text": "hi"})))
+            .publish(
+                "stats",
+                "note",
+                Some(&json!({"type": "text", "text": "hi"})),
+            )
             .unwrap();
         assert_eq!(
             Value::Object(store.payload()),
@@ -128,22 +139,50 @@ mod tests {
     fn invalid_items_and_names_are_rejected() {
         let store = DisplayStore::new();
         for (name, item, needle) in [
-            ("", json!({"type": "text", "text": "x"}), "display item name"),
-            ("bad.name", json!({"type": "text", "text": "x"}), "display item name"),
+            (
+                "",
+                json!({"type": "text", "text": "x"}),
+                "display item name",
+            ),
+            (
+                "bad.name",
+                json!({"type": "text", "text": "x"}),
+                "display item name",
+            ),
             ("x", json!({"type": "unknown"}), "unknown display item type"),
             ("x", json!({"type": "text"}), "field 'text'"),
             ("x", json!({"type": "text", "text": 1}), "field 'text'"),
-            ("x", json!({"type": "text", "text": "a", "extra": 1}), "does not accept"),
-            ("x", json!({"type": "value", "value": null}), "field 'value'"),
+            (
+                "x",
+                json!({"type": "text", "text": "a", "extra": 1}),
+                "does not accept",
+            ),
+            (
+                "x",
+                json!({"type": "value", "value": null}),
+                "field 'value'",
+            ),
             ("x", json!({"type": "value", "value": []}), "field 'value'"),
-            ("x", json!({"type": "meter", "value": 1.5}), "between 0 and 1"),
-            ("x", json!({"type": "meter", "value": "0.5"}), "between 0 and 1"),
+            (
+                "x",
+                json!({"type": "meter", "value": 1.5}),
+                "between 0 and 1",
+            ),
+            (
+                "x",
+                json!({"type": "meter", "value": "0.5"}),
+                "between 0 and 1",
+            ),
         ] {
             let error = store.publish("plug", name, Some(&item)).unwrap_err();
             assert!(error.contains(needle), "error {error:?} missing {needle:?}");
         }
         let error = store
-            .publish("bad.plugin", "x", Some(&json!({"type": "text", "text": "a"})))
+            .publish(
+                "bad.plugin",
+                "x",
+                Some(&json!({"type": "text", "text": "a"})),
+            )
             .unwrap_err();
         assert!(error.contains("plugin name"), "{error}");
     }
@@ -152,14 +191,22 @@ mod tests {
     fn light_roundtrip_and_validation() {
         let store = DisplayStore::new();
         store
-            .publish("silence", "speaking", Some(&json!({"type": "light", "on": true})))
+            .publish(
+                "silence",
+                "speaking",
+                Some(&json!({"type": "light", "on": true})),
+            )
             .unwrap();
         assert_eq!(
             Value::Object(store.payload()),
             json!({"silence.speaking": {"type": "light", "on": true}})
         );
         store
-            .publish("silence", "speaking", Some(&json!({"type": "light", "on": false})))
+            .publish(
+                "silence",
+                "speaking",
+                Some(&json!({"type": "light", "on": false})),
+            )
             .unwrap();
         assert_eq!(
             Value::Object(store.payload()),
@@ -171,7 +218,9 @@ mod tests {
             json!({"type": "light", "on": 1}),
             json!({"type": "light", "on": true, "text": "x"}),
         ] {
-            let error = store.publish("silence", "speaking", Some(&item)).unwrap_err();
+            let error = store
+                .publish("silence", "speaking", Some(&item))
+                .unwrap_err();
             assert!(error.contains("light"), "item {item}: {error}");
         }
     }

@@ -131,9 +131,7 @@ fn draft_placement(
     let below = output_size.1 - (anchor.1 + handle_size.1);
     if below >= need {
         DraftPlacement::Below
-    } else if above >= need {
-        DraftPlacement::Above
-    } else if above >= below {
+    } else if above >= need || above >= below {
         DraftPlacement::Above
     } else {
         DraftPlacement::Below
@@ -194,9 +192,7 @@ pub fn layout_overlay_animated(
     };
     let card_screen = full_card.and_then(|(width, requested_height)| {
         let available_height = match placement {
-            DraftPlacement::Below => {
-                output_size.1 - (handle_screen.y + handle_screen.height) - gap
-            }
+            DraftPlacement::Below => output_size.1 - (handle_screen.y + handle_screen.height) - gap,
             DraftPlacement::Above => handle_screen.y - gap,
         };
         let height = requested_height.min(available_height);

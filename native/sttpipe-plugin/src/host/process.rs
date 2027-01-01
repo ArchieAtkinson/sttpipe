@@ -29,8 +29,7 @@ pub(crate) fn run_process_cancellable(
         timed_out: false,
         error: Some(message),
     };
-    let is_cancelled =
-        || cancel.is_some_and(|flag| flag.load(Ordering::SeqCst));
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::SeqCst));
     if argv.is_empty() {
         return error_result("empty command".to_string());
     }
@@ -254,12 +253,8 @@ mod tests {
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "sttpipe-host-{}-{}-{}",
-            std::process::id(),
-            tag,
-            n
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sttpipe-host-{}-{}-{}", std::process::id(), tag, n));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

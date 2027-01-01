@@ -9,10 +9,7 @@ fn token_timing_is_reported_in_samples() {
     h.stt.update(
         "Hello world",
         "there",
-        vec![
-            stt_token("Hello", 0, 10),
-            stt_token("world", 10, 20),
-        ],
+        vec![stt_token("Hello", 0, 10), stt_token("world", 10, 20)],
     );
     let events = h.sink.events();
     let tokens = events
@@ -95,7 +92,11 @@ fn stale_stream_updates_and_finals_from_previous_stream_are_ignored() {
     assert_eq!(h.engine.session_state(), SessionState::Idle);
 
     h.engine.start_session().unwrap();
-    assert!(h.stt.calls().iter().any(|call| call.starts_with("begin:1:")));
+    assert!(h
+        .stt
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("begin:1:")));
     h.capture.emit_samples(0.0, 1280);
     let before = h.sink.events().len();
     h.stt.update_stream(0, "stale ", "", vec![]);

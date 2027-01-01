@@ -95,15 +95,18 @@ impl SttBackend for SttProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn()?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "stt worker stdin unavailable")
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "stt worker stdout unavailable")
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "stt worker stderr unavailable")
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("stt worker stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("stt worker stdout unavailable"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("stt worker stderr unavailable"))?;
         self.closing.store(false, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel::<Outgoing>();
         let writer_closing = Arc::clone(&self.closing);

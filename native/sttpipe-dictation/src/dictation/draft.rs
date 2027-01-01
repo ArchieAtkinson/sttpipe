@@ -144,7 +144,10 @@ impl Inner {
         let mut text = self.draft_text();
         if let Some(raw) = self.draft_active_raw() {
             if !raw.trim().is_empty() {
-                let tag = self.segment.as_ref().and_then(|segment| segment.tag.clone());
+                let tag = self
+                    .segment
+                    .as_ref()
+                    .and_then(|segment| segment.tag.clone());
                 let formatted = self.draft_format(&tag, &raw, true);
                 if !formatted.is_empty() {
                     if !text.is_empty() && !text.ends_with(|c: char| c.is_whitespace()) {
@@ -422,14 +425,14 @@ impl Inner {
                 self.draft.pop();
                 changed = true;
             }
-            if !changed {
-                if matches!(
+            if !changed
+                && matches!(
                     self.draft.last(),
                     Some(DraftEntry::Text { separator, .. }) if separator == "\n\n"
-                ) {
-                    self.draft.pop();
-                    changed = true;
-                }
+                )
+            {
+                self.draft.pop();
+                changed = true;
             }
             if !changed {
                 break;

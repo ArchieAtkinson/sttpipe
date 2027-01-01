@@ -31,7 +31,10 @@ fn default_plugins_real_recording_session_is_prose_without_empty_segments() {
     let player = root.join("player");
     write_script(
         &player,
-        &format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", player_log.display()),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n",
+            player_log.display()
+        ),
     );
     let home = root.join("home").to_string_lossy().into_owned();
     let runtime = root.join("run").to_string_lossy().into_owned();
@@ -142,7 +145,10 @@ fn default_plugins_real_recording_session_is_prose_without_empty_segments() {
         .unwrap_or_default()
         .contains("hello"));
 
-    assert_eq!(daemon.command("end-paragraph", Map::new())["ok"], json!(true));
+    assert_eq!(
+        daemon.command("end-paragraph", Map::new())["ok"],
+        json!(true)
+    );
     assert!(dispatcher.drain(Duration::from_secs(5)));
     capture.emit(1280);
     stt.update("hello world");
@@ -179,8 +185,10 @@ fn default_plugins_real_recording_session_is_prose_without_empty_segments() {
         .iter()
         .filter(|event| event["name"] == "segment_final")
         .collect();
-    assert!(finals.iter().all(|event| event["data"]["tag"] == json!("prose")
-        || event["data"]["tag"] == json!("thought")));
+    assert!(finals
+        .iter()
+        .all(|event| event["data"]["tag"] == json!("prose")
+            || event["data"]["tag"] == json!("thought")));
     assert!(finals.iter().all(|event| {
         event["data"]["text"].as_str().unwrap_or("").trim() != ""
             || event["data"]["tag"] != Value::Null
@@ -250,7 +258,10 @@ fn default_plugins_real_recording_session_is_prose_without_empty_segments() {
                 && event["data"]["text"] == json!("")
         })
         .collect();
-    assert!(slow_finals.is_empty(), "empty nil segment_final: {slow_finals:?}");
+    assert!(
+        slow_finals.is_empty(),
+        "empty nil segment_final: {slow_finals:?}"
+    );
 
     // End that session, then choose a tag explicitly while idle: the next
     // session must start in that tag and play its cue.

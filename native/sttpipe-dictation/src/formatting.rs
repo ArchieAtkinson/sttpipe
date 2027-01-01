@@ -56,7 +56,10 @@ mod tests {
     #[test]
     fn plain_formatter_trims() {
         let plain = PlainFormatter;
-        assert_eq!(plain.format("prose", "  Hello there.  ", false).unwrap(), "Hello there.");
+        assert_eq!(
+            plain.format("prose", "  Hello there.  ", false).unwrap(),
+            "Hello there."
+        );
         assert_eq!(plain.format("prose", "   ", true).unwrap(), "");
         assert_eq!(plain.format("unknown", "x", false).unwrap(), "x");
     }

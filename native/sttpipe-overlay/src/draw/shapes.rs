@@ -27,13 +27,21 @@ pub(crate) fn rounded_rect_path(
         y + height,
     );
     builder.line_to(x + r, y + height);
-    builder.cubic_to(x + r - k, y + height, x, y + height - r + k, x, y + height - r);
+    builder.cubic_to(
+        x + r - k,
+        y + height,
+        x,
+        y + height - r + k,
+        x,
+        y + height - r,
+    );
     builder.line_to(x, y + r);
     builder.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     builder.close();
     builder.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_rounded(
     pixmap: &mut Pixmap,
     x: f32,
@@ -61,6 +69,7 @@ pub(crate) fn fill_rounded(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_shadow(
     pixmap: &mut Pixmap,
     x: f32,
@@ -118,9 +127,13 @@ pub(crate) fn draw_panel_frame(
     };
     pixmap.stroke_path(&path, &border, &stroke, transform, None);
     if width > 3.0 && height > 3.0 {
-        let Some(highlight) =
-            rounded_rect_path(x + 1.5, y + 1.5, width - 3.0, height - 3.0, (radius - 1.0).max(0.0))
-        else {
+        let Some(highlight) = rounded_rect_path(
+            x + 1.5,
+            y + 1.5,
+            width - 3.0,
+            height - 3.0,
+            (radius - 1.0).max(0.0),
+        ) else {
             return;
         };
         let mut paint = Paint::default();
@@ -167,8 +180,10 @@ pub(crate) fn draw_top_fade(
     ) else {
         return;
     };
-    let mut paint = Paint::default();
-    paint.shader = shader;
+    let paint = Paint {
+        shader,
+        ..Default::default()
+    };
     pixmap.fill_path(
         &path,
         &paint,

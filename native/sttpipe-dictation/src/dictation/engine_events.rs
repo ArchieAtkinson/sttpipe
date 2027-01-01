@@ -78,7 +78,7 @@ impl Daemon {
                 inner.fail_inner(&message, source, true);
             }
             let controls = inner.take_control_actions();
-            (controls, cancel_engine || false)
+            (controls, cancel_engine)
         };
         if cancel_engine {
             self.engine().cancel_session();
@@ -123,17 +123,15 @@ impl Inner {
         self.tentative = tentative;
         let revised = final_text
             .as_ref()
-            .map(|text| {
-                !self.committed.is_empty() && !text.starts_with(self.committed.trim())
-            })
+            .map(|text| !self.committed.is_empty() && !text.starts_with(self.committed.trim()))
             .unwrap_or(false);
         self.committed = committed;
         if let Some(text) = final_text {
             if revised {
                 self.final_revised = true;
                 if self.config.output_mode.is_stream() {
-                    let message =
-                        "final text revised the typed prefix; leaving already typed text".to_string();
+                    let message = "final text revised the typed prefix; leaving already typed text"
+                        .to_string();
                     (self.log)(&message);
                     let at = self.stop_at.unwrap_or(self.sample);
                     self.error = Some(message.clone());
@@ -426,7 +424,12 @@ impl Inner {
         }
     }
 
-    pub(crate) fn fail_inner(&mut self, message: &str, source: ErrorSource, log_error: bool) -> Value {
+    pub(crate) fn fail_inner(
+        &mut self,
+        message: &str,
+        source: ErrorSource,
+        log_error: bool,
+    ) -> Value {
         let segment = self.segment.take();
         if let Some(mut segment) = segment {
             let closing = segment.output.finish();

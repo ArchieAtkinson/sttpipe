@@ -62,10 +62,7 @@ pub(crate) fn inline_item_width(font: &Font, item: &InlineItem) -> f32 {
 }
 
 pub fn inline_row_width(font: &Font, items: &[InlineItem]) -> f32 {
-    let elements: f32 = items
-        .iter()
-        .map(|item| inline_item_width(font, item))
-        .sum();
+    let elements: f32 = items.iter().map(|item| inline_item_width(font, item)).sum();
     let gaps = INLINE_GAP * items.len().saturating_sub(1) as f32;
     SIDE_PADDING * 2.0 + elements + gaps
 }

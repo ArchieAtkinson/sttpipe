@@ -119,7 +119,7 @@ impl Capture for FakeCapture {
         on_error: Box<dyn Fn(String) + Send>,
     ) -> io::Result<()> {
         if let Some(message) = self.state.lock().unwrap().fail_start.clone() {
-            return Err(io::Error::new(io::ErrorKind::Other, message));
+            return Err(io::Error::other(message));
         }
         {
             let mut callbacks = self.callbacks.lock().unwrap();
@@ -179,7 +179,13 @@ impl FakeStt {
     }
 
     fn samples(&self, stream: u64) -> usize {
-        *self.state.lock().unwrap().samples.get(&stream).unwrap_or(&0)
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .samples
+            .get(&stream)
+            .unwrap_or(&0)
     }
 
     fn callbacks(&self) -> SttCallbacks {
@@ -195,19 +201,8 @@ impl FakeStt {
         self.update_stream(0, committed, tentative, tokens);
     }
 
-    fn update_stream(
-        &self,
-        stream: u64,
-        committed: &str,
-        tentative: &str,
-        tokens: Vec<SttToken>,
-    ) {
-        (self.callbacks().on_update)(
-            stream,
-            committed.to_string(),
-            tentative.to_string(),
-            tokens,
-        );
+    fn update_stream(&self, stream: u64, committed: &str, tentative: &str, tokens: Vec<SttToken>) {
+        (self.callbacks().on_update)(stream, committed.to_string(), tentative.to_string(), tokens);
     }
 
     fn final_stream(&self, stream: u64, text: &str, tokens: Vec<SttToken>) {
@@ -223,7 +218,7 @@ impl SttBackend for FakeStt {
     fn start(&mut self, callbacks: SttCallbacks) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         if let Some(message) = state.fail_start.clone() {
-            return Err(io::Error::new(io::ErrorKind::Other, message));
+            return Err(io::Error::other(message));
         }
         state.callbacks = Some(callbacks);
         Ok(())
@@ -254,7 +249,11 @@ impl SttBackend for FakeStt {
     }
 
     fn cancel(&self, stream: u64) {
-        self.state.lock().unwrap().calls.push(format!("cancel:{stream}"));
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("cancel:{stream}"));
     }
 
     fn close(&mut self) {

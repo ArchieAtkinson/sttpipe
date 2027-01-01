@@ -130,19 +130,14 @@ fn dictation_sets_prose_on_startup() {
 fn dictation_defaults_session_start_to_prose() {
     let dir = temp_dir("start");
     let harness = Harness::new(&dir);
-    assert_eq!(
-        harness.commands,
-        Some(vec!["end-paragraph".to_string()])
-    );
+    assert_eq!(harness.commands, Some(vec!["end-paragraph".to_string()]));
 
     harness.send_event(event("session_start", "recording", None, JsonMap::new()));
     assert_eq!(
         harness.sink.actions(),
         vec![Action::Trigger {
             command: "tag".to_string(),
-            args: [("name".to_string(), json!("prose"))]
-                .into_iter()
-                .collect(),
+            args: [("name".to_string(), json!("prose"))].into_iter().collect(),
         }]
     );
 
@@ -160,9 +155,7 @@ fn dictation_defaults_session_start_to_prose() {
         harness.sink.actions(),
         vec![Action::Trigger {
             command: "tag".to_string(),
-            args: [("name".to_string(), json!("prose"))]
-                .into_iter()
-                .collect(),
+            args: [("name".to_string(), json!("prose"))].into_iter().collect(),
         }]
     );
 }
@@ -185,9 +178,7 @@ fn dictation_reset_to_prose_on_stop_and_idle_error() {
     ));
     let expected = vec![Action::Trigger {
         command: "tag".to_string(),
-        args: [("name".to_string(), json!("prose"))]
-            .into_iter()
-            .collect(),
+        args: [("name".to_string(), json!("prose"))].into_iter().collect(),
     }];
     assert_eq!(harness.sink.actions(), expected);
 
@@ -223,9 +214,7 @@ fn dictation_reset_to_prose_on_stop_and_idle_error() {
 fn set_prose_action() -> Action {
     Action::Trigger {
         command: "tag".to_string(),
-        args: [("name".to_string(), json!("prose"))]
-            .into_iter()
-            .collect(),
+        args: [("name".to_string(), json!("prose"))].into_iter().collect(),
     }
 }
 
@@ -235,12 +224,7 @@ fn dictation_preserves_explicit_idle_tag_at_session_start() {
     let harness = Harness::new(&dir);
     let mut tag_data = JsonMap::new();
     tag_data.insert("name".to_string(), json!("thought"));
-    harness.send_event(event(
-        "tag",
-        "idle",
-        Some(Tag::new("thought")),
-        tag_data,
-    ));
+    harness.send_event(event("tag", "idle", Some(Tag::new("thought")), tag_data));
     assert!(harness.sink.actions().is_empty());
 
     let mut start_data = JsonMap::new();

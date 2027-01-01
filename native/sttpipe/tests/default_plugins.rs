@@ -65,8 +65,16 @@ fn default_plugin_list_loads_dictation_before_consumers_with_silence() {
             "silence"
         ]
     );
-    assert!(loaded[0].commands.as_ref().unwrap().contains(&"end-paragraph".to_string()));
-    assert!(logs.lock().unwrap().is_empty(), "logs: {:?}", logs.lock().unwrap());
+    assert!(loaded[0]
+        .commands
+        .as_ref()
+        .unwrap()
+        .contains(&"end-paragraph".to_string()));
+    assert!(
+        logs.lock().unwrap().is_empty(),
+        "logs: {:?}",
+        logs.lock().unwrap()
+    );
 }
 
 #[test]

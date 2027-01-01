@@ -41,7 +41,11 @@ impl WorkerQueue {
         }
     }
 
-    pub(super) fn drain_consecutive_ops(&self, first: Vec<OutputOp>, session: u64) -> Vec<OutputOp> {
+    pub(super) fn drain_consecutive_ops(
+        &self,
+        first: Vec<OutputOp>,
+        session: u64,
+    ) -> Vec<OutputOp> {
         let mut ops = Vec::new();
         let mut state = self.state.lock().unwrap();
         let mut pending = Some(first);

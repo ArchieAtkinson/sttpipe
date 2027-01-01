@@ -41,4 +41,3 @@ pub fn job_to_lua(lua: &Lua, job: &Job) -> mlua::Result<Table> {
     table.set("argv", job.argv.clone())?;
     Ok(table)
 }
-

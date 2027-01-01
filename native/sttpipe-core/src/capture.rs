@@ -113,14 +113,7 @@ impl PwRecordCapture {
         let frame_bytes = SAMPLE_RATE as usize * BYTES_PER_SAMPLE * self.chunk_ms as usize / 1000;
         let thread_stop = Arc::clone(&stop);
         let thread = thread::spawn(move || {
-            pump(
-                stdout,
-                stderr,
-                thread_stop,
-                frame_bytes,
-                on_frame,
-                on_error,
-            );
+            pump(stdout, stderr, thread_stop, frame_bytes, on_frame, on_error);
         });
         self.running = Some(Running {
             stop,
@@ -316,9 +309,7 @@ mod tests {
             )
             .unwrap();
         state.lock().unwrap().capture = Some(capture);
-        assert!(ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .is_ok());
+        assert!(ready_rx.recv_timeout(Duration::from_secs(5)).is_ok());
 
         let stopper_state = Arc::clone(&state);
         let (done_tx, done_rx) = mpsc::channel();

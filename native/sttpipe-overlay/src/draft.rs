@@ -269,7 +269,10 @@ mod tests {
         assert!(gate.update(true, false), "empty recording keeps it open");
         assert!(gate.update(true, true), "content keeps it open");
         assert!(!gate.update(true, false), "clearing closes it");
-        assert!(!gate.update(true, false), "it stays closed while recording empty");
+        assert!(
+            !gate.update(true, false),
+            "it stays closed while recording empty"
+        );
         assert!(gate.update(true, true), "new content reopens it");
         assert!(gate.update(false, true), "an idle draft stays visible");
         assert!(!gate.update(false, false), "idle empty clears the latch");
@@ -291,7 +294,10 @@ mod tests {
         assert!(colors.contains(&TEXT_COLOR));
         assert!(colors.contains(&DRAFT_PREVIEW_COLOR));
         assert!(colors.contains(&DRAFT_TENTATIVE_COLOR));
-        assert_eq!(colors, vec![TEXT_COLOR, DRAFT_PREVIEW_COLOR, DRAFT_TENTATIVE_COLOR]);
+        assert_eq!(
+            colors,
+            vec![TEXT_COLOR, DRAFT_PREVIEW_COLOR, DRAFT_TENTATIVE_COLOR]
+        );
     }
 
     #[test]
@@ -329,11 +335,7 @@ mod tests {
     #[test]
     fn draft_layout_keeps_space_before_a_split_long_word() {
         let font = Font::from_bytes(FONT_REGULAR_BYTES, FontSettings::default()).unwrap();
-        let layout = draft_layout(
-            &font,
-            &draft_view("hi ", "supercalifragilistic", ""),
-            80.0,
-        );
+        let layout = draft_layout(&font, &draft_view("hi ", "supercalifragilistic", ""), 80.0);
         assert!(layout.lines.len() > 1);
         let combined: String = layout.lines.iter().map(line_text).collect();
         assert_eq!(combined, "hi supercalifragilistic");

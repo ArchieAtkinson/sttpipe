@@ -170,8 +170,7 @@ mod tests {
     #[test]
     fn output_op_roundtrips_and_error_source_names() {
         let op: OutputOp =
-            serde_json::from_value(json!({"op": "append", "segment": null, "text": "x"}))
-                .unwrap();
+            serde_json::from_value(json!({"op": "append", "segment": null, "text": "x"})).unwrap();
         assert_eq!(
             op,
             OutputOp::Append {
@@ -179,8 +178,7 @@ mod tests {
                 text: "x".to_string()
             }
         );
-        let op: OutputOp =
-            serde_json::from_value(json!({"op": "append", "text": "x"})).unwrap();
+        let op: OutputOp = serde_json::from_value(json!({"op": "append", "text": "x"})).unwrap();
         assert_eq!(
             op,
             OutputOp::Append {

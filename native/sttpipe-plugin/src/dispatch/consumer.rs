@@ -25,10 +25,7 @@ pub struct LuaConsumer {
 
 impl LuaConsumer {
     pub fn from_plugin(plugin: LoadedPlugin) -> Self {
-        let on_tick = matches!(
-            plugin.table.get::<Value>("on_tick"),
-            Ok(Value::Function(_))
-        );
+        let on_tick = matches!(plugin.table.get::<Value>("on_tick"), Ok(Value::Function(_)));
         let on_token = matches!(
             plugin.table.get::<Value>("on_token"),
             Ok(Value::Function(_))
@@ -42,7 +39,6 @@ impl LuaConsumer {
             host: plugin.host,
         }
     }
-
 }
 
 /// Serial consumer worker: owns one consumer's queue and thread.
@@ -57,11 +53,7 @@ pub(super) struct ConsumerWorker {
 }
 
 impl ConsumerWorker {
-    pub(super) fn spawn(
-        consumer: LuaConsumer,
-        actions: Arc<dyn ActionSink>,
-        log: LogFn,
-    ) -> Self {
+    pub(super) fn spawn(consumer: LuaConsumer, actions: Arc<dyn ActionSink>, log: LogFn) -> Self {
         let worker_name = consumer.name.clone();
         let queue = Arc::new(WorkerQueue::new());
         let shared = consumer.host.shared();
@@ -109,10 +101,7 @@ impl ConsumerWorker {
                 let on_token = table.get::<Option<Function>>("on_token").ok().flatten();
                 let on_command = table.get::<Option<Function>>("on_command").ok().flatten();
                 let on_job = table.get::<Option<Function>>("on_job").ok().flatten();
-                let on_message = table
-                    .get::<Option<Function>>("on_message")
-                    .ok()
-                    .flatten();
+                let on_message = table.get::<Option<Function>>("on_message").ok().flatten();
                 let mut ctx = WorkerCtx {
                     _host: host,
                     lua,
@@ -132,7 +121,10 @@ impl ConsumerWorker {
                     let message = thread_queue.pop_wait();
                     let shutdown = matches!(message, Message::Shutdown);
                     let message = match message {
-                        Message::Ops { ops: first, session } => Message::Ops {
+                        Message::Ops {
+                            ops: first,
+                            session,
+                        } => Message::Ops {
                             ops: thread_queue.drain_consecutive_ops(first, session),
                             session,
                         },
@@ -236,10 +228,7 @@ impl WorkerCtx {
                 self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())
             }
-            Message::Tick {
-                at_sample,
-                session,
-            } => {
+            Message::Tick { at_sample, session } => {
                 let Some(callback) = self.on_tick.clone() else {
                     return Ok(());
                 };
@@ -295,8 +284,7 @@ impl WorkerCtx {
                 let session = job.session;
                 self._host.shared().set_callback_session(session);
                 let lua_job = job_to_lua(&self.lua, &job).map_err(|e| e.to_string())?;
-                let lua_result =
-                    result_to_lua(&self.lua, &result).map_err(|e| e.to_string())?;
+                let lua_result = result_to_lua(&self.lua, &result).map_err(|e| e.to_string())?;
                 self.budget.reset();
                 let value = callback
                     .call::<Value>((lua_job, lua_result))

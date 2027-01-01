@@ -30,19 +30,19 @@ pub fn parse_action_table(lua: &Lua, table: &Table) -> Result<Action, String> {
             args: require_args(lua, table, "args")?,
         }),
         "boundary" => {
-            let paragraph_end = match table.get::<Value>("paragraph_end").map_err(|e| e.to_string())? {
+            let paragraph_end = match table
+                .get::<Value>("paragraph_end")
+                .map_err(|e| e.to_string())?
+            {
                 Value::Nil => false,
                 Value::Boolean(value) => value,
                 _ => return Err("action field 'paragraph_end' must be a boolean".to_string()),
             };
             let next_tag = match table.get::<Value>("next_tag").map_err(|e| e.to_string())? {
                 Value::Nil => None,
-                Value::String(value) => Some(
-                    value
-                        .to_str()
-                        .map_err(|e| e.to_string())?
-                        .to_string(),
-                ),
+                Value::String(value) => {
+                    Some(value.to_str().map_err(|e| e.to_string())?.to_string())
+                }
                 _ => return Err("action field 'next_tag' must be a string".to_string()),
             };
             let mut after = Vec::new();
@@ -118,8 +118,8 @@ pub fn parse_actions(lua: &Lua, value: Value) -> Result<Vec<Action>, String> {
     };
     for item in table.sequence_values::<Value>() {
         let item = item.map_err(|err| format!("invalid plugin action: {err}"))?;
-        let action = parse_action_value(lua, item)
-            .map_err(|err| format!("invalid plugin action: {err}"))?;
+        let action =
+            parse_action_value(lua, item).map_err(|err| format!("invalid plugin action: {err}"))?;
         actions.push(action);
     }
     Ok(actions)
@@ -143,7 +143,9 @@ fn require_count(table: &Table, key: &str) -> Result<usize, String> {
         Ok(Value::Number(value)) if value >= 0.0 && value.fract() == 0.0 => {
             usize::try_from(value as u64).map_err(|_| format!("action field '{key}' is too large"))
         }
-        _ => Err(format!("action field '{key}' must be a non-negative integer")),
+        _ => Err(format!(
+            "action field '{key}' must be a non-negative integer"
+        )),
     }
 }
 
@@ -178,20 +180,12 @@ pub(super) fn parse_result_value(lua: &Lua, value: Value) -> Result<TransformRes
                 match item {
                     Value::Table(token_table) => tokens.push(token_from_table(&token_table)?),
                     other => {
-                        return Err(format!(
-                            "token must be a table, got {}",
-                            other.type_name()
-                        ))
+                        return Err(format!("token must be a table, got {}", other.type_name()))
                     }
                 }
             }
         }
-        other => {
-            return Err(format!(
-                "tokens must be a table, got {}",
-                other.type_name()
-            ))
-        }
+        other => return Err(format!("tokens must be a table, got {}", other.type_name())),
     }
 
     let actions_value = table.get::<Value>("actions").map_err(|e| e.to_string())?;

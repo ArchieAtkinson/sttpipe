@@ -23,6 +23,7 @@ pub struct LuaTransformer {
 }
 
 impl LuaTransformer {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         name: &str,
         shared: Arc<HostShared>,

@@ -74,11 +74,7 @@ impl SegmentOutput {
         let tag = self.tag.as_ref().map(Tag::as_str).unwrap_or("");
         self.formatter
             .format(tag, raw, final_)
-            .unwrap_or_else(|| {
-                PlainFormatter
-                    .format(tag, raw, final_)
-                    .unwrap_or_default()
-            })
+            .unwrap_or_else(|| PlainFormatter.format(tag, raw, final_).unwrap_or_default())
     }
 
     fn format_raw(&self, final_: bool) -> String {

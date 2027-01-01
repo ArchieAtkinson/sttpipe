@@ -22,17 +22,19 @@ use sttpipe_toolkit::plugin::transform::LuaTransformer;
 use sttpipe_toolkit::server::{BroadcastSink, Broadcaster, Server};
 use sttpipe_toolkit::stream::{CoreSink, Event, Transformer};
 
+type BuiltPlugins = (
+    Vec<Box<dyn Transformer>>,
+    Vec<Arc<dyn Formatter>>,
+    Vec<LuaConsumer>,
+);
+
 pub(crate) fn build_plugins(
     loaded: Vec<LoadedPlugin>,
     actions: Arc<dyn ActionSink>,
     display: &Arc<DisplayStore>,
     queries: &Arc<DaemonQueries>,
     log: LogFn,
-) -> (
-    Vec<Box<dyn Transformer>>,
-    Vec<Arc<dyn Formatter>>,
-    Vec<LuaConsumer>,
-) {
+) -> BuiltPlugins {
     let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
     let mut formatters: Vec<Arc<dyn Formatter>> = Vec::new();
     let mut consumers: Vec<LuaConsumer> = Vec::new();
@@ -122,13 +124,8 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
     let queries = Arc::new(DaemonQueries::new());
     let display = Arc::new(DisplayStore::new());
     let hub = Arc::new(Broadcaster::new());
-    let (transformers, formatters, consumers) = build_plugins(
-        loaded,
-        actions.clone(),
-        &display,
-        &queries,
-        log.clone(),
-    );
+    let (transformers, formatters, consumers) =
+        build_plugins(loaded, actions.clone(), &display, &queries, log.clone());
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
     let sink: Arc<dyn CoreSink> = Arc::new(BroadcastSink::new(
         dispatcher.clone() as Arc<dyn CoreSink>,

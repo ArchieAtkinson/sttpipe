@@ -10,4 +10,3 @@ pub struct Token {
     pub t0_sample: Option<i64>,
     pub t1_sample: Option<i64>,
 }
-

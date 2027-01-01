@@ -215,13 +215,15 @@ mod tests {
 
         let handle = (40, 28);
         let output = (800, 600);
-        let mut relative = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Relative);
+        let mut relative =
+            DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Relative);
         // Absolute pointer motion must not move a relative drag.
         let anchor = relative.motion((30.0, 25.0), (120, 120), handle, output);
         assert_eq!(anchor, (100, 100));
         assert_eq!(relative.finish(anchor), None);
 
-        let mut absolute = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Absolute);
+        let mut absolute =
+            DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Absolute);
         // Relative motion must not move an absolute fallback drag.
         let anchor = absolute.relative_motion(20.0, 15.0, handle, output);
         assert_eq!(anchor, (100, 100));
@@ -277,7 +279,10 @@ mod tests {
         let mut drag = DragState::begin((10.0, 10.0), (90, 90), (100, 100), DragMode::Relative);
         // The surface moved with the pointer after commit, but relative deltas
         // are the sole source of anchor movement so it is applied only once.
-        assert_eq!(drag.motion((10.0, 10.0), (140, 110), handle, output), (100, 100));
+        assert_eq!(
+            drag.motion((10.0, 10.0), (140, 110), handle, output),
+            (100, 100)
+        );
         let anchor = drag.relative_motion(20.0, 0.0, handle, output);
         assert_eq!(anchor, (120, 100));
         assert_eq!(drag.finish(anchor), Some((120, 100)));
@@ -392,20 +397,10 @@ mod tests {
         let output = (800, 600);
 
         // Fallback absolute drag applies absolute motion only.
-        let mut drag = DragState::begin(
-            (10.0, 10.0),
-            (100, 100),
-            (100, 100),
-            DragMode::Absolute,
-        );
-        let anchor = apply_absolute_drag_motion(
-            &mut drag,
-            (30.0, 25.0),
-            (100, 100),
-            handle,
-            output,
-        )
-        .unwrap();
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Absolute);
+        let anchor =
+            apply_absolute_drag_motion(&mut drag, (30.0, 25.0), (100, 100), handle, output)
+                .unwrap();
         assert_eq!(anchor, (120, 115));
         assert_eq!(
             apply_relative_drag_motion(&mut drag, 20.0, 15.0, handle, output),
@@ -414,32 +409,15 @@ mod tests {
         assert_eq!(drag.finish(anchor), Some((120, 115)));
 
         // Relative drag applies relative motion only, even with surface moves.
-        let mut drag = DragState::begin(
-            (10.0, 10.0),
-            (90, 90),
-            (100, 100),
-            DragMode::Relative,
-        );
+        let mut drag = DragState::begin((10.0, 10.0), (90, 90), (100, 100), DragMode::Relative);
         assert_eq!(
-            apply_absolute_drag_motion(
-                &mut drag,
-                (30.0, 25.0),
-                (120, 110),
-                handle,
-                output,
-            ),
+            apply_absolute_drag_motion(&mut drag, (30.0, 25.0), (120, 110), handle, output,),
             None
         );
         let anchor = apply_relative_drag_motion(&mut drag, 20.0, 15.0, handle, output).unwrap();
         assert_eq!(anchor, (120, 115));
         assert_eq!(
-            apply_absolute_drag_motion(
-                &mut drag,
-                (50.0, 50.0),
-                (140, 130),
-                handle,
-                output,
-            ),
+            apply_absolute_drag_motion(&mut drag, (50.0, 50.0), (140, 130), handle, output,),
             None
         );
         assert_eq!(drag.finish(anchor), Some((120, 115)));

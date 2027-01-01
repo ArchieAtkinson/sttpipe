@@ -35,9 +35,7 @@ pub fn render_overlay(
         let open = draft.open.clamp(0.0, 1.0);
         let max_card_width = card_rect.width as f32;
         let max_card_height = card_rect.height as f32;
-        let target_width = (DRAFT_MAX_WIDTH as f32)
-            .max(row_width)
-            .min(max_card_width);
+        let target_width = (DRAFT_MAX_WIDTH as f32).max(row_width).min(max_card_width);
         let start_width = row_width.min(target_width);
         let card_width = start_width + (target_width - start_width) * open;
         let card_height = draft.height.max(0.0).min(max_card_height);
@@ -45,17 +43,28 @@ pub fn render_overlay(
             let card_center_x = card_rect.x as f32 + max_card_width / 2.0;
             let card_x = card_center_x - card_width / 2.0;
             let card_y = match layout.placement {
-                DraftPlacement::Above => {
-                    card_rect.y as f32 + max_card_height - card_height
-                }
+                DraftPlacement::Above => card_rect.y as f32 + max_card_height - card_height,
                 DraftPlacement::Below => card_rect.y as f32,
             };
             let radius = PILL_RADIUS + (CARD_RADIUS - PILL_RADIUS) * open;
             draw_shadow(
-                pixmap, card_x, card_y, card_width, card_height, radius, open, scale,
+                pixmap,
+                card_x,
+                card_y,
+                card_width,
+                card_height,
+                radius,
+                open,
+                scale,
             );
             draw_panel_frame(
-                pixmap, card_x, card_y, card_width, card_height, radius, scale,
+                pixmap,
+                card_x,
+                card_y,
+                card_width,
+                card_height,
+                radius,
+                scale,
             );
             let clip = (
                 card_x + 1.0,
@@ -99,7 +108,14 @@ pub fn render_overlay(
     }
 
     draw_shadow(
-        pixmap, pill_x, pill_y, pill_width, pill_height, pill_radius, 1.0, scale,
+        pixmap,
+        pill_x,
+        pill_y,
+        pill_width,
+        pill_height,
+        pill_radius,
+        1.0,
+        scale,
     );
     draw_panel_frame(
         pixmap,

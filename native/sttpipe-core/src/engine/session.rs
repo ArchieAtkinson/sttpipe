@@ -130,7 +130,11 @@ impl CoreEngine {
         }
     }
 
-    pub(super) fn start_failure_events(&self, message: &str, source: ErrorSource) -> Vec<EngineEvent> {
+    pub(super) fn start_failure_events(
+        &self,
+        message: &str,
+        source: ErrorSource,
+    ) -> Vec<EngineEvent> {
         let at = {
             let mut inner = lock(&self.inner);
             inner.capturing = false;

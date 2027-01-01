@@ -11,12 +11,8 @@ use sttpipe_toolkit::server::Server;
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "sttpipe-cli-{}-{}-{}",
-        std::process::id(),
-        tag,
-        n
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("sttpipe-cli-{}-{}-{}", std::process::id(), tag, n));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -201,10 +197,7 @@ fn session_toggle_and_tag_roundtrip() {
     );
     assert_eq!(
         state.lock().unwrap().calls,
-        vec![
-            "toggle".to_string(),
-            "tag:thought".to_string()
-        ]
+        vec!["toggle".to_string(), "tag:thought".to_string()]
     );
 }
 
@@ -214,10 +207,7 @@ fn connection_error_returns_one() {
     let config = dir.join("config.toml");
     fs::write(
         &config,
-        format!(
-            "socket_path = {}\n",
-            toml_string(&dir.join("nope.sock"))
-        ),
+        format!("socket_path = {}\n", toml_string(&dir.join("nope.sock"))),
     )
     .unwrap();
     let output = run_cli(&config, &["status"]);
@@ -274,10 +264,7 @@ fn overlay_subcommand_fails_without_wayland() {
         .expect("failed to run sttpipe");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("sttpipe: "),
-        "stderr: {stderr:?}"
-    );
+    assert!(stderr.contains("sttpipe: "), "stderr: {stderr:?}");
     assert!(
         !stderr.contains("overlay unavailable"),
         "stderr: {stderr:?}"
@@ -295,11 +282,7 @@ fn serve_sets_default_tag_before_accepting_requests() {
     for path in [&home, &state, &cache] {
         fs::create_dir_all(path).unwrap();
     }
-    fs::write(
-        &config,
-        format!("socket_path = {}\n", toml_string(&socket)),
-    )
-    .unwrap();
+    fs::write(&config, format!("socket_path = {}\n", toml_string(&socket))).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_sttpipe"))
         .arg("--config")
         .arg(&config)
@@ -363,10 +346,7 @@ fn serve_overlay_starts_child_and_unlinks_socket_on_shutdown() {
     let config = dir.join("config.toml");
     fs::write(
         &config,
-        format!(
-            "socket_path = {}\nplugins = []\n",
-            toml_string(&socket)
-        ),
+        format!("socket_path = {}\nplugins = []\n", toml_string(&socket)),
     )
     .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_sttpipe"))
@@ -406,10 +386,7 @@ fn serve_overlay_starts_child_and_unlinks_socket_on_shutdown() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("sttpipe: "),
-        "stderr: {stderr:?}"
-    );
+    assert!(stderr.contains("sttpipe: "), "stderr: {stderr:?}");
     assert!(
         !stderr.contains("overlay unavailable"),
         "stderr: {stderr:?}"

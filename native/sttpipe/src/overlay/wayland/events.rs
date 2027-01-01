@@ -7,9 +7,7 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::client::protocol::{
     wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface,
 };
-use smithay_client_toolkit::reexports::client::{
-    Connection, Dispatch, Proxy, QueueHandle, WEnum,
-};
+use smithay_client_toolkit::reexports::client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use smithay_client_toolkit::shell::wlr_layer::{
     LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
@@ -19,8 +17,11 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
     zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
 };
 
-impl Dispatch<wl_registry::WlRegistry, smithay_client_toolkit::reexports::client::globals::GlobalListContents>
-    for App
+impl
+    Dispatch<
+        wl_registry::WlRegistry,
+        smithay_client_toolkit::reexports::client::globals::GlobalListContents,
+    > for App
 {
     fn event(
         _state: &mut Self,
@@ -55,17 +56,17 @@ impl Dispatch<wl_surface::WlSurface, ()> for App {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_surface::Event::Enter { output } => {
-                if state.surface_output.as_ref() != Some(&output) {
-                    state.surface_output = Some(output);
-                    state.needs_redraw = true;
-                }
+            wl_surface::Event::Enter { output }
+                if state.surface_output.as_ref() != Some(&output) =>
+            {
+                state.surface_output = Some(output);
+                state.needs_redraw = true;
             }
-            wl_surface::Event::Leave { output } => {
-                if state.surface_output.as_ref() == Some(&output) {
-                    state.surface_output = None;
-                    state.needs_redraw = true;
-                }
+            wl_surface::Event::Leave { output }
+                if state.surface_output.as_ref() == Some(&output) =>
+            {
+                state.surface_output = None;
+                state.needs_redraw = true;
             }
             _ => {}
         }
@@ -168,7 +169,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 state.pointer_moved(qh);
             }
             wl_pointer::Event::Button {
-                button, state: button_state, ..
+                button,
+                state: button_state,
+                ..
             } => match button_state {
                 WEnum::Value(wl_pointer::ButtonState::Pressed) => {
                     state.pointer_pressed(button);
@@ -190,12 +193,7 @@ impl ShmHandler for App {
 }
 
 impl LayerShellHandler for App {
-    fn closed(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _layer: &LayerSurface,
-    ) {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
         self.closed = true;
     }
 
@@ -224,7 +222,12 @@ impl OutputHandler for App {
         &mut self.output_state
     }
 
-    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
         self.needs_redraw = true;
     }
 

@@ -35,7 +35,10 @@ mod tests {
         let tag = Tag::new("thought");
         assert_eq!(tag.as_str(), "thought");
         assert_eq!(Tag::prose().as_str(), "prose");
-        assert_eq!(serde_json::to_value(&tag).unwrap(), serde_json::json!("thought"));
+        assert_eq!(
+            serde_json::to_value(&tag).unwrap(),
+            serde_json::json!("thought")
+        );
         let parsed: Tag = serde_json::from_value(serde_json::json!("note")).unwrap();
         assert_eq!(parsed.as_str(), "note");
     }

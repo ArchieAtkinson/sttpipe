@@ -1,6 +1,3 @@
-use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
-use sttpipe_toolkit::plugin::host::LogFn;
-use sttpipe_toolkit::plugin::loader::load_plugin;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -9,17 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sttpipe_toolkit::formatting::Tag;
+use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use sttpipe_toolkit::plugin::host::LogFn;
+use sttpipe_toolkit::plugin::loader::load_plugin;
 use sttpipe_toolkit::stream::{Action, CoreSink, Event, OutputOp};
 
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "sttpipe-cues-{}-{}-{}",
-        std::process::id(),
-        tag,
-        n
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("sttpipe-cues-{}-{}-{}", std::process::id(), tag, n));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -36,10 +32,7 @@ fn capture_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
 fn write_player(dir: &Path) -> (PathBuf, PathBuf) {
     let script = dir.join("fake-player.sh");
     let log = dir.join("player.log");
-    let body = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n",
-        log.display()
-    );
+    let body = format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", log.display());
     fs::write(&script, body).unwrap();
     let mut perms = fs::metadata(&script).unwrap().permissions();
     perms.set_mode(0o755);
@@ -97,7 +90,10 @@ impl Harness {
         let plugin = load_plugin(&config, "cues", log.clone()).unwrap();
         assert!(plugin.roles.consumer, "cues plugin must be a consumer");
         assert!(
-            matches!(plugin.table.get::<mlua::Value>("on_ops").unwrap(), mlua::Value::Nil),
+            matches!(
+                plugin.table.get::<mlua::Value>("on_ops").unwrap(),
+                mlua::Value::Nil
+            ),
             "cues plugin must not handle ops"
         );
         let consumer = LuaConsumer::from_plugin(plugin);
@@ -137,12 +133,7 @@ fn event(name: &str, tag: Tag, data: JsonMap<String, JsonValue>) -> Event {
     Event::lifecycle(name, 0, "recording", tag, data, json!({}))
 }
 
-fn event_with_state(
-    name: &str,
-    state: &str,
-    tag: Tag,
-    data: JsonMap<String, JsonValue>,
-) -> Event {
+fn event_with_state(name: &str, state: &str, tag: Tag, data: JsonMap<String, JsonValue>) -> Event {
     Event::lifecycle(name, 0, state, tag, data, json!({}))
 }
 
@@ -176,7 +167,15 @@ fn parse_wav(bytes: &[u8]) -> (u16, u16, u32, u16, u16, usize, i32) {
         let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
         max_abs = max_abs.max(sample.abs());
     }
-    (format, channels, sample_rate, bits, block_align, frames, max_abs)
+    (
+        format,
+        channels,
+        sample_rate,
+        bits,
+        block_align,
+        frames,
+        max_abs,
+    )
 }
 
 #[test]
@@ -192,10 +191,7 @@ fn cues_writes_expected_wav_shape() {
     let (_, _, _, _, _, frames, max_abs) = parse_wav(&bytes);
     assert_eq!(frames, 44100 * 120 / 1000);
     assert!(max_abs > 6000 && max_abs <= 6553, "max_abs={max_abs}");
-    assert_eq!(
-        harness.calls(),
-        vec![path.to_string_lossy().into_owned()]
-    );
+    assert_eq!(harness.calls(), vec![path.to_string_lossy().into_owned()]);
 
     // Existing cue files are kept as-is.
     fs::write(&path, b"keep").unwrap();
@@ -260,10 +256,7 @@ fn cues_plays_paragraph_tone_on_end_paragraph_command() {
     harness.dispatcher.command("end-paragraph", json!({}));
     assert!(harness.dispatcher.drain(Duration::from_secs(5)));
     let path = harness.cue_dir.join("paragraph.wav");
-    assert_eq!(
-        harness.calls(),
-        vec![path.to_string_lossy().into_owned()]
-    );
+    assert_eq!(harness.calls(), vec![path.to_string_lossy().into_owned()]);
     let bytes = fs::read(&path).unwrap();
     let (_, _, _, _, _, frames, max_abs) = parse_wav(&bytes);
     assert_eq!(frames, 44100 * 100 / 1000);
@@ -285,10 +278,7 @@ fn cues_plays_marker_once_for_command_message_not_command_event() {
     assert!(harness.dispatcher.drain(Duration::from_secs(5)));
 
     let path = harness.cue_dir.join("marker.wav");
-    assert_eq!(
-        harness.calls(),
-        vec![path.to_string_lossy().into_owned()]
-    );
+    assert_eq!(harness.calls(), vec![path.to_string_lossy().into_owned()]);
 
     // A CLI marker command also emits a command event; it must not double-play.
     let mut data = JsonMap::new();
@@ -297,7 +287,9 @@ fn cues_plays_marker_once_for_command_message_not_command_event() {
     assert_eq!(harness.calls().len(), 1);
 
     // Other plugin commands routed through the dispatcher stay silent.
-    harness.dispatcher.command("type_marker", json!({"number": 1}));
+    harness
+        .dispatcher
+        .command("type_marker", json!({"number": 1}));
     assert!(harness.dispatcher.drain(Duration::from_secs(3)));
     assert_eq!(harness.calls().len(), 1);
 }
@@ -305,10 +297,7 @@ fn cues_plays_marker_once_for_command_message_not_command_event() {
 #[test]
 fn cues_unknown_player_failure_swallowed() {
     let dir = temp_dir("unknown-player");
-    let harness = Harness::new(
-        &dir,
-        vec!["/definitely/missing/sttpipe-player".to_string()],
-    );
+    let harness = Harness::new(&dir, vec!["/definitely/missing/sttpipe-player".to_string()]);
     let mut prose = JsonMap::new();
     prose.insert("name".to_string(), json!("prose"));
     harness.send(event("tag", Tag::prose(), prose));

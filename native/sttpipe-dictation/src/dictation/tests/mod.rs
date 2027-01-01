@@ -181,7 +181,7 @@ impl Capture for FakeCapture {
         on_error: Box<dyn Fn(String) + Send>,
     ) -> io::Result<()> {
         if let Some(message) = self.flags.lock().unwrap().fail_start.clone() {
-            return Err(io::Error::new(io::ErrorKind::Other, message));
+            return Err(io::Error::other(message));
         }
         {
             let mut callbacks = self.callbacks.lock().unwrap();
@@ -302,7 +302,7 @@ impl SttBackend for FakeStt {
     fn start(&mut self, callbacks: SttCallbacks) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         if let Some(message) = state.fail_start.clone() {
-            return Err(io::Error::new(io::ErrorKind::Other, message));
+            return Err(io::Error::other(message));
         }
         state.callbacks = Some(callbacks);
         Ok(())

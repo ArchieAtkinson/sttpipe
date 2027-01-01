@@ -1,7 +1,6 @@
 use std::path::Path;
 
-pub const WORKER_RELATIVE_PATH: &str =
-    "native/target/release/sttpipe-worker";
+pub const WORKER_RELATIVE_PATH: &str = "native/target/release/sttpipe-worker";
 
 fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {

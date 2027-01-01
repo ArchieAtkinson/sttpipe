@@ -169,9 +169,7 @@ fn stop_session_times_out_and_returns_to_idle_when_final_never_arrives() {
     assert_eq!(h.engine.session_state(), SessionState::Recording);
 
     let deadline = std::time::Instant::now() + STOP_TIMEOUT + Duration::from_secs(2);
-    while h.engine.session_state() != SessionState::Idle
-        && std::time::Instant::now() < deadline
-    {
+    while h.engine.session_state() != SessionState::Idle && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(h.engine.session_state(), SessionState::Idle);
@@ -227,7 +225,11 @@ fn cancel_session_stops_immediately_and_allows_restart() {
     h.engine.start_session().unwrap();
     assert_eq!(h.engine.session_state(), SessionState::Recording);
     assert!(h.capture.is_running());
-    assert!(h.stt.calls().iter().any(|call| call.starts_with("begin:1:")));
+    assert!(h
+        .stt
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("begin:1:")));
 }
 
 #[test]
@@ -249,13 +251,15 @@ fn concurrent_start_session_starts_capture_once() {
         .sink
         .events()
         .iter()
-        .filter(|event| matches!(
-            event,
-            EngineEvent::SessionState {
-                state: SessionState::Recording,
-                ..
-            }
-        ))
+        .filter(|event| {
+            matches!(
+                event,
+                EngineEvent::SessionState {
+                    state: SessionState::Recording,
+                    ..
+                }
+            )
+        })
         .count();
     assert_eq!(recording_events, 1);
     let begin_calls = h

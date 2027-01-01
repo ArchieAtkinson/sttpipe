@@ -17,10 +17,7 @@ impl CoreEngine {
     ) {
         let event = {
             let mut inner = lock(&self.inner);
-            if inner.closed
-                || inner.state != SessionState::Recording
-                || stream != inner.stream_id
-            {
+            if inner.closed || inner.state != SessionState::Recording || stream != inner.stream_id {
                 return;
             }
             if !committed.starts_with(&inner.raw_fed) {

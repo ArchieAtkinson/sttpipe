@@ -27,20 +27,10 @@ enum StreamSpec {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Command {
-    Begin {
-        segment: u64,
-        stream: StreamSpec,
-    },
-    Audio {
-        segment: u64,
-        pcm: String,
-    },
-    End {
-        segment: u64,
-    },
-    Cancel {
-        segment: u64,
-    },
+    Begin { segment: u64, stream: StreamSpec },
+    Audio { segment: u64, pcm: String },
+    End { segment: u64 },
+    Cancel { segment: u64 },
     Shutdown,
 }
 
@@ -101,10 +91,16 @@ fn emit(out: &mut impl Write, event: &Event) -> Result<(), String> {
 fn protocol_stdout() -> Result<File, String> {
     let fd = unsafe { libc::dup(std::io::stdout().as_raw_fd()) };
     if fd < 0 {
-        return Err(format!("dup(stdout) failed: {}", io::Error::last_os_error()));
+        return Err(format!(
+            "dup(stdout) failed: {}",
+            io::Error::last_os_error()
+        ));
     }
     if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
-        return Err(format!("dup2(stderr, stdout) failed: {}", io::Error::last_os_error()));
+        return Err(format!(
+            "dup2(stderr, stdout) failed: {}",
+            io::Error::last_os_error()
+        ));
     }
     Ok(unsafe { File::from_raw_fd(fd) })
 }
@@ -145,7 +141,8 @@ fn parse_args() -> Result<WorkerArgs, String> {
         }
     }
     let model = model.ok_or_else(|| {
-        "usage: sttpipe-worker --model <model.gguf> [--backend auto|cpu|vulkan] [--perf-log]".to_string()
+        "usage: sttpipe-worker --model <model.gguf> [--backend auto|cpu|vulkan] [--perf-log]"
+            .to_string()
     })?;
     Ok(WorkerArgs {
         model,
@@ -350,7 +347,12 @@ fn main() {
         }
     };
     if let Err(message) = run(&mut out) {
-        let _ = emit(&mut out, &Event::Error { message: message.clone() });
+        let _ = emit(
+            &mut out,
+            &Event::Error {
+                message: message.clone(),
+            },
+        );
         eprintln!("sttpipe-worker: {message}");
         std::process::exit(1);
     }

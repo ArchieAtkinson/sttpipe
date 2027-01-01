@@ -117,6 +117,9 @@ mod tests {
         assert!(payload["tokens"][1]["t1_ms"].is_null());
         let mut mutated = payload.clone();
         mutated["events"][0]["data"]["name"] = json!("changed");
-        assert_eq!(timeline.payload()["events"][0]["data"], json!({"name": "thought"}));
+        assert_eq!(
+            timeline.payload()["events"][0]["data"],
+            json!({"name": "thought"})
+        );
     }
 }

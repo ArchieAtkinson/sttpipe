@@ -15,9 +15,6 @@ pub struct OverlayConfig {
 
 impl OverlayConfig {
     pub fn new(socket_path: PathBuf, items: Vec<String>) -> Self {
-        Self {
-            socket_path,
-            items,
-        }
+        Self { socket_path, items }
     }
 }

@@ -53,6 +53,7 @@ pub(crate) fn draw_dot(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_meter(
     pixmap: &mut Pixmap,
     font: &Font,
@@ -154,9 +155,7 @@ pub(crate) fn draw_inline_row(
                 scale,
             );
         }
-        let reveal_x = dot_right
-            + DOT_TEXT_GAP
-            + (final_x - final_origin) * progress;
+        let reveal_x = dot_right + DOT_TEXT_GAP + (final_x - final_origin) * progress;
         match item {
             InlineItem::State { text, style } => {
                 let dot = palette(style).dot;

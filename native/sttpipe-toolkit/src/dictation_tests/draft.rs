@@ -30,7 +30,8 @@ fn draft_live_commands_use_bundled_plugins() {
     assert_eq!(draft, "paragraph\n\n", "status={status}");
     assert_eq!(preview, "<!-- test", "status={status}");
     flow.daemon.session_toggle();
-    flow.stt.final_text("paragraph vex paragraph vex comment test");
+    flow.stt
+        .final_text("paragraph vex paragraph vex comment test");
     assert!(flow.dispatcher.drain(Duration::from_secs(2)));
     assert_eq!(flow.daemon.status()["state"], json!("idle"));
 }
@@ -59,7 +60,6 @@ fn draft_marker_goes_into_draft_not_helix() {
     let status = flow.daemon.status();
     let draft = status["draft"]["text"].as_str().unwrap_or("");
     let preview = status["draft"]["preview"].as_str().unwrap_or("");
-    eprintln!("marker draft status: {status}");
     assert!(draft.contains("[M1] "), "status={status}");
     assert!(preview.contains("beta"), "status={status}");
     flow.daemon.session_toggle();

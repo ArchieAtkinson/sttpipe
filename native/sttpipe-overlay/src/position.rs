@@ -17,10 +17,7 @@ pub(crate) fn position_file_path_with(
 }
 
 pub fn position_file_path() -> Option<std::path::PathBuf> {
-    position_file_path_with(
-        std::env::var_os("XDG_STATE_HOME"),
-        std::env::var_os("HOME"),
-    )
+    position_file_path_with(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
 }
 
 pub(crate) const POSITION_VERSION: u64 = 2;

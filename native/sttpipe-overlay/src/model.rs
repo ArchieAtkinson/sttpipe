@@ -131,7 +131,10 @@ fn parse_draft(raw: Option<&Value>) -> Option<DraftView> {
     let object = raw?.as_object()?;
     let text = object.get("text")?.as_str()?;
     let preview = object.get("preview").and_then(Value::as_str).unwrap_or("");
-    let tentative = object.get("tentative").and_then(Value::as_str).unwrap_or("");
+    let tentative = object
+        .get("tentative")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     Some(DraftView {
         text: text.to_string(),
         preview: preview.to_string(),
@@ -191,9 +194,9 @@ pub fn parse_overlay_items(names: &[String]) -> SelectedOverlayItems {
             "state" => selected.items.push(OverlayItem::State),
             "tag" => selected.items.push(OverlayItem::Tag),
             "draft" => selected.items.push(OverlayItem::Draft),
-            other if is_plugin_key(other) => selected
-                .items
-                .push(OverlayItem::Plugin(other.to_string())),
+            other if is_plugin_key(other) => {
+                selected.items.push(OverlayItem::Plugin(other.to_string()))
+            }
             other => selected.skipped.push(other.to_string()),
         }
     }
@@ -202,9 +205,17 @@ pub fn parse_overlay_items(names: &[String]) -> SelectedOverlayItems {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InlineItem {
-    State { text: String, style: String },
-    Tag { text: String },
-    Plugin { key: String, primitive: DisplayPrimitive },
+    State {
+        text: String,
+        style: String,
+    },
+    Tag {
+        text: String,
+    },
+    Plugin {
+        key: String,
+        primitive: DisplayPrimitive,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -225,10 +236,7 @@ pub enum OverlayForm {
 /// non-empty draft; offline, active, error and draft states keep the pill so
 /// they remain visible.
 pub fn overlay_form(snapshot: &OverlaySnapshot, panel: &PanelModel) -> OverlayForm {
-    let has_draft = panel
-        .draft
-        .as_ref()
-        .is_some_and(|draft| !draft.is_empty());
+    let has_draft = panel.draft.as_ref().is_some_and(|draft| !draft.is_empty());
     if !snapshot.connected || snapshot.state != "idle" || snapshot.error.is_some() || has_draft {
         return OverlayForm::Pill;
     }

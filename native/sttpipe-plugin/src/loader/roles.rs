@@ -1,6 +1,4 @@
-use crate::host::{
-    LuaHost, ROLE_CONSUMER, ROLE_FORMATTER, ROLE_TRANSFORMER,
-};
+use crate::host::{LuaHost, ROLE_CONSUMER, ROLE_FORMATTER, ROLE_TRANSFORMER};
 use mlua::{Table, Value};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -102,9 +100,7 @@ pub(super) fn parse_commands(table: &Table) -> Result<Option<Vec<String>>, Strin
     }
     let mut commands = Vec::with_capacity(length);
     for index in 1..=length {
-        let Value::String(name) = list
-            .get::<Value>(index as i64)
-            .map_err(|e| e.to_string())?
+        let Value::String(name) = list.get::<Value>(index as i64).map_err(|e| e.to_string())?
         else {
             return Err("commands must be a list of strings".to_string());
         };

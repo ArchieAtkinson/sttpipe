@@ -5,7 +5,7 @@ mod validate;
 pub use roles::{LoadedPlugin, PluginRoles};
 pub use source::{embedded_source, resolve_source};
 
-use crate::host::{LuaHost, LogFn, MessageBus};
+use crate::host::{LogFn, LuaHost, MessageBus};
 use roles::{detect_roles, parse_commands};
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
@@ -62,11 +62,7 @@ fn evaluate_plugin(
 ///
 /// This returns a single host; use [`load_plugins`] for configured plugins,
 /// which loads dual-role plugins into separate hosts per role.
-pub fn load_plugin(
-    config: &JsonValue,
-    name: &str,
-    log: LogFn,
-) -> Result<LoadedPlugin, LoadError> {
+pub fn load_plugin(config: &JsonValue, name: &str, log: LogFn) -> Result<LoadedPlugin, LoadError> {
     let evaluated = evaluate_plugin(config, name, log)?;
     validate_table(&evaluated.host, &evaluated.table)?;
     if let Some(role) = evaluated.roles.single_name() {
@@ -302,11 +298,14 @@ mod tests {
         let loaded = load_plugins(&config, log).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "helix");
-        assert_eq!(loaded[0].roles, PluginRoles {
-            transformer: false,
-            formatter: false,
-            consumer: true,
-        });
+        assert_eq!(
+            loaded[0].roles,
+            PluginRoles {
+                transformer: false,
+                formatter: false,
+                consumer: true,
+            }
+        );
         assert!(embedded_source("helix").unwrap().contains("return"));
         assert!(embedded_source("unknown").is_none());
         assert!(resolve_source(&empty_dir, "missing").is_err());

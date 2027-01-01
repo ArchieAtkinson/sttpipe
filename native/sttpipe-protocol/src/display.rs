@@ -43,17 +43,16 @@ impl DisplayPrimitive {
             }
             "value" => {
                 reject_extra(&["value"])?;
-                let value = match object.get("value") {
-                    Some(
-                        value @ (Value::String(_) | Value::Number(_) | Value::Bool(_)),
-                    ) => value.clone(),
-                    _ => {
-                        return Err(
+                let value =
+                    match object.get("value") {
+                        Some(value @ (Value::String(_) | Value::Number(_) | Value::Bool(_))) => {
+                            value.clone()
+                        }
+                        _ => return Err(
                             "display value item field 'value' must be a string, number or boolean"
                                 .to_string(),
-                        )
-                    }
-                };
+                        ),
+                    };
                 Ok(Self::Value(value))
             }
             "meter" => {
@@ -62,7 +61,8 @@ impl DisplayPrimitive {
                     Some(Value::Number(number)) => number.as_f64(),
                     _ => None,
                 };
-                let Some(value) = value.filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                let Some(value) =
+                    value.filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
                 else {
                     return Err(
                         "display meter item field 'value' must be a number between 0 and 1"

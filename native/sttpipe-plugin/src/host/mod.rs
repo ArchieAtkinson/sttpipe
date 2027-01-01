@@ -4,9 +4,9 @@ mod process;
 mod shared;
 
 pub use jobs::*;
+pub(crate) use lua::json_to_lua;
 pub use process::*;
 pub use shared::*;
-pub(crate) use lua::json_to_lua;
 
 use lua::{build_module, make_readonly};
 use mlua::{HookTriggers, Lua, Table, Value, VmState};
@@ -75,7 +75,10 @@ impl LuaHost {
         }
 
         let lua = Lua::new();
-        let shared = Arc::new(HostShared::new(log, InstructionBudget::new(INSTRUCTION_BUDGET)));
+        let shared = Arc::new(HostShared::new(
+            log,
+            InstructionBudget::new(INSTRUCTION_BUDGET),
+        ));
         let hook_budget = shared.budget.clone();
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
@@ -90,8 +93,8 @@ impl LuaHost {
             },
         );
 
-        let raw_config = json_to_lua(&lua, &view)
-            .map_err(|e| format!("failed to serialize config: {e}"))?;
+        let raw_config =
+            json_to_lua(&lua, &view).map_err(|e| format!("failed to serialize config: {e}"))?;
         let readonly_config = make_readonly(&lua, &raw_config)
             .map_err(|e| format!("failed to build config table: {e}"))?;
         let config_table = match readonly_config {
@@ -99,14 +102,8 @@ impl LuaHost {
             _ => return Err("config must be a table".to_string()),
         };
 
-        let module = build_module(
-            &lua,
-            &shared,
-            &config_table,
-            &plugin_dir,
-            &state_dir,
-        )
-        .map_err(|e| format!("failed to build sttpipe module: {e}"))?;
+        let module = build_module(&lua, &shared, &config_table, &plugin_dir, &state_dir)
+            .map_err(|e| format!("failed to build sttpipe module: {e}"))?;
         let package: Table = lua
             .globals()
             .get("package")

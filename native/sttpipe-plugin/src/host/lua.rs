@@ -33,9 +33,7 @@ pub(super) fn build_module(
     module.set(
         "status",
         lua.create_function(move |lua, ()| -> mlua::Result<Value> {
-            let value = status_shared
-                .status()
-                .map_err(mlua::Error::RuntimeError)?;
+            let value = status_shared.status().map_err(mlua::Error::RuntimeError)?;
             json_to_lua(lua, &value)
         })?,
     )?;
@@ -147,9 +145,8 @@ pub(super) fn build_module(
                     "sleep seconds must be a non-negative number".to_string(),
                 ));
             }
-            let mut remaining = Duration::try_from_secs_f64(seconds).map_err(|_| {
-                mlua::Error::RuntimeError("sleep seconds out of range".to_string())
-            })?;
+            let mut remaining = Duration::try_from_secs_f64(seconds)
+                .map_err(|_| mlua::Error::RuntimeError("sleep seconds out of range".to_string()))?;
             while !remaining.is_zero() {
                 if sleep_shared.is_cancelled() {
                     return Err(mlua::Error::RuntimeError(
@@ -215,8 +212,7 @@ pub(super) fn build_module(
                 let shared = spawn_shared.clone();
                 spawn_shared.active_jobs.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
-                    let result =
-                        run_process_cancellable(&job.argv, &opts, Some(&shared.cancelled));
+                    let result = run_process_cancellable(&job.argv, &opts, Some(&shared.cancelled));
                     shared.deliver_job(job, result);
                     shared.active_jobs.fetch_sub(1, Ordering::SeqCst);
                 });

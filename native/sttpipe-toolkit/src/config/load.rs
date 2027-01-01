@@ -59,7 +59,10 @@ pub(super) fn bool_field(table: &toml::Table, key: &str) -> Result<Option<bool>,
     }
 }
 
-pub(super) fn string_list(table: &toml::Table, key: &str) -> Result<Option<Vec<String>>, ConfigError> {
+pub(super) fn string_list(
+    table: &toml::Table,
+    key: &str,
+) -> Result<Option<Vec<String>>, ConfigError> {
     match table.get(key) {
         None => Ok(None),
         Some(toml::Value::Array(items)) => {
@@ -72,9 +75,7 @@ pub(super) fn string_list(table: &toml::Table, key: &str) -> Result<Option<Vec<S
             }
             Ok(Some(values))
         }
-        Some(_) => Err(ConfigError(format!(
-            "{key} must be a list of strings"
-        ))),
+        Some(_) => Err(ConfigError(format!("{key} must be a list of strings"))),
     }
 }
 
@@ -115,7 +116,10 @@ pub(super) fn default_config(env: &Env) -> Config {
         stt_chunk_ms: 1040,
         stt_right_ms: 1040,
         output_mode: OutputMode::Stream,
-        overlay_items: DEFAULT_OVERLAY_ITEMS.iter().map(|s| s.to_string()).collect(),
+        overlay_items: DEFAULT_OVERLAY_ITEMS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
         plugin_dir: config_home.join("sttpipe").join("plugins"),
         plugins: DEFAULT_PLUGINS.iter().map(|s| s.to_string()).collect(),
         hook_timeout_ms: 2000,
@@ -145,7 +149,8 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
             )))
         }
     };
-    let value: toml::Value = toml::from_str(&text).map_err(|error| ConfigError(error.to_string()))?;
+    let value: toml::Value =
+        toml::from_str(&text).map_err(|error| ConfigError(error.to_string()))?;
     let Some(data) = value.as_table() else {
         return Err(ConfigError("config root must be a table".to_string()));
     };
@@ -179,9 +184,7 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     }
     if let Some(value) = string_field(data, "stt_stream_mode")? {
         if !STREAM_MODES.contains(&value) {
-            return Err(ConfigError(format!(
-                "unknown stt_stream_mode: {value:?}"
-            )));
+            return Err(ConfigError(format!("unknown stt_stream_mode: {value:?}")));
         }
         config.stt_stream_mode = value.to_string();
     }
@@ -246,11 +249,7 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
             match key.as_str() {
                 "guard" => match value {
                     toml::Value::String(guard) => parsed.guard = Some(guard.clone()),
-                    _ => {
-                        return Err(ConfigError(
-                            "commands.guard must be a string".to_string(),
-                        ))
-                    }
+                    _ => return Err(ConfigError("commands.guard must be a string".to_string())),
                 },
                 "phrases" => {
                     let toml::Value::Table(phrases) = value else {
@@ -276,11 +275,7 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
                         parsed.phrases.insert(name.clone(), values);
                     }
                 }
-                other => {
-                    return Err(ConfigError(format!(
-                        "unknown commands key: {other}"
-                    )))
-                }
+                other => return Err(ConfigError(format!("unknown commands key: {other}"))),
             }
         }
         config.commands = parsed;
@@ -294,9 +289,7 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
         let mut parsed = serde_json::Map::new();
         for (name, value) in table {
             if !matches!(value, toml::Value::Table(_)) {
-                return Err(ConfigError(format!(
-                    "plugin_config.{name} must be a table"
-                )));
+                return Err(ConfigError(format!("plugin_config.{name} must be a table")));
             }
             let json = serde_json::to_value(value)
                 .map_err(|error| ConfigError(format!("plugin_config.{name}: {error}")))?;

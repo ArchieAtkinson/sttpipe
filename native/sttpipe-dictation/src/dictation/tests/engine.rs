@@ -20,7 +20,10 @@ fn audio_after_barrier_waits() {
             args: value_map(vec![("number", json!(1))]),
         }],
     }]);
-    assert!(!h.ops().iter().any(|op| matches!(op, OutputOp::Command { .. })));
+    assert!(!h
+        .ops()
+        .iter()
+        .any(|op| matches!(op, OutputOp::Command { .. })));
     h.capture.emit(1280);
     h.stt.update("Hi there");
     assert_eq!(h.rendered(), "Hi there");
@@ -449,4 +452,3 @@ fn edit_barrier_stays_within_the_open_segment() {
     assert_eq!(h.rendered(), "one ");
     assert!(h.log_contains("remove action ignored"));
 }
-

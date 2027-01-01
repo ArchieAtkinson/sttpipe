@@ -129,10 +129,7 @@ fn stop_overlay_terminates_and_kills_after_timeout() {
     stop_overlay(&mut hanging);
     assert!(hanging.terminated);
     assert!(hanging.killed);
-    assert_eq!(
-        hanging.wait_calls,
-        vec![Some(Duration::from_secs(2)), None]
-    );
+    assert_eq!(hanging.wait_calls, vec![Some(Duration::from_secs(2)), None]);
 }
 
 #[test]

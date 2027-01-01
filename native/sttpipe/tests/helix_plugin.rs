@@ -1,7 +1,4 @@
 use mlua::LuaSerdeExt;
-use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
-use sttpipe_toolkit::plugin::host::LogFn;
-use sttpipe_toolkit::plugin::loader::load_plugin;
 use serde_json::{json, Value as JsonValue};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -9,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use sttpipe_toolkit::plugin::host::LogFn;
+use sttpipe_toolkit::plugin::loader::load_plugin;
 use sttpipe_toolkit::stream::{CoreSink, OutputOp};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -223,10 +223,13 @@ fn helix_replace_with_text_deletes_then_types() {
     harness.dispatcher.output(append("BLOCK"));
     let deadline = Instant::now() + Duration::from_secs(3);
     while read_calls(&harness.log_path).is_empty() {
-        assert!(Instant::now() < deadline, "fake wtype BLOCK call never started");
+        assert!(
+            Instant::now() < deadline,
+            "fake wtype BLOCK call never started"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    for op in vec![
+    for op in [
         append("ab"),
         OutputOp::Replace {
             segment: 0,
@@ -307,16 +310,17 @@ fn helix_on_ops_coalesces_text_only_batches() {
 
     // Keep the worker occupied while queuing the batch so the queued append
     // ops are drained together and text merges before the marker barrier.
-    harness
-        .dispatcher
-        .output(append("BLOCK"));
+    harness.dispatcher.output(append("BLOCK"));
     let deadline = Instant::now() + Duration::from_secs(3);
     while read_calls(&harness.log_path).is_empty() {
-        assert!(Instant::now() < deadline, "fake wtype BLOCK call never started");
+        assert!(
+            Instant::now() < deadline,
+            "fake wtype BLOCK call never started"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    for op in vec![
+    for op in [
         append("a "),
         append("b"),
         OutputOp::Command {
@@ -421,13 +425,12 @@ fn helix_silently_ignores_generic_commands_in_ops() {
         ]))
         .unwrap();
     on_ops.call::<()>(ops).unwrap();
-    assert_eq!(
-        argv(&read_calls(&log_path)),
-        strs(&[&["--", "typed"]])
-    );
+    assert_eq!(argv(&read_calls(&log_path)), strs(&[&["--", "typed"]]));
     let logs = logs.lock().unwrap();
     assert!(
-        !logs.iter().any(|line| line.contains("unsupported plugin command")),
+        !logs
+            .iter()
+            .any(|line| line.contains("unsupported plugin command")),
         "logs: {logs:?}"
     );
 }

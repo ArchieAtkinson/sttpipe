@@ -6,9 +6,7 @@ use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
     wl_compositor, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
 };
-use smithay_client_toolkit::reexports::client::{
-    Connection, Proxy, QueueHandle,
-};
+use smithay_client_toolkit::reexports::client::{Connection, Proxy, QueueHandle};
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerSurface,
 };
@@ -126,12 +124,8 @@ impl App {
         self._layer.set_anchor(Anchor::TOP | Anchor::LEFT);
         self._layer
             .set_size(self.layout.surface_size.0, self.layout.surface_size.1);
-        self._layer.set_margin(
-            self.layout.surface_pos.1,
-            0,
-            0,
-            self.layout.surface_pos.0,
-        );
+        self._layer
+            .set_margin(self.layout.surface_pos.1, 0, 0, self.layout.surface_pos.0);
         let region = self.compositor.create_region(qh, ());
         let hit = self.layout.hit_rect;
         region.add(hit.x, hit.y, hit.width, hit.height);
@@ -182,9 +176,7 @@ impl App {
     fn ensure_relative_pointer(&mut self, qh: &QueueHandle<Self>) {
         self.teardown_relative_pointer();
         let relative = match (&self.relative_pointer_manager, &self.pointer) {
-            (Some(manager), Some(pointer)) => {
-                Some(manager.get_relative_pointer(pointer, qh, ()))
-            }
+            (Some(manager), Some(pointer)) => Some(manager.get_relative_pointer(pointer, qh, ())),
             _ => None,
         };
         self.relative_pointer = relative;
@@ -262,7 +254,10 @@ impl App {
             return;
         };
         let now = Instant::now();
-        let handle_size = (self.layout.handle_rect.width, self.layout.handle_rect.height);
+        let handle_size = (
+            self.layout.handle_rect.width,
+            self.layout.handle_rect.height,
+        );
         let Some(new_anchor) = apply_absolute_drag_motion(
             drag,
             self.pointer_pos,
@@ -290,7 +285,10 @@ impl App {
             return;
         };
         let now = Instant::now();
-        let handle_size = (self.layout.handle_rect.width, self.layout.handle_rect.height);
+        let handle_size = (
+            self.layout.handle_rect.width,
+            self.layout.handle_rect.height,
+        );
         let Some(new_anchor) =
             apply_relative_drag_motion(drag, dx, dy, handle_size, self.output_size)
         else {
@@ -364,8 +362,8 @@ impl App {
         let scale_f = scale as f32;
         let width = self.width.max(1) * scale;
         let height = self.height.max(1) * scale;
-        let mut pixmap =
-            Pixmap::new(width, height).ok_or_else(|| "failed to allocate overlay pixmap".to_string())?;
+        let mut pixmap = Pixmap::new(width, height)
+            .ok_or_else(|| "failed to allocate overlay pixmap".to_string())?;
         let layout = self
             .shown_draft
             .as_ref()
@@ -449,12 +447,14 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
         .map_err(|error| format!("Wayland compositor is unavailable: {error}"))?;
     let shm = Shm::bind(&globals, &qh)
         .map_err(|error| format!("Wayland shared memory is unavailable: {error}"))?;
-    let layer_shell = LayerShell::bind(&globals, &qh)
-        .map_err(|error| format!("Wayland layer shell (wlr-layer-shell) is unavailable: {error}"))?;
+    let layer_shell = LayerShell::bind(&globals, &qh).map_err(|error| {
+        format!("Wayland layer shell (wlr-layer-shell) is unavailable: {error}")
+    })?;
     let output_state = OutputState::new(&globals, &qh);
     let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=8, GlobalData).ok();
-    let relative_pointer_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1> =
-        globals.bind(&qh, 1..=1, GlobalData).ok();
+    let relative_pointer_manager: Option<
+        zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+    > = globals.bind(&qh, 1..=1, GlobalData).ok();
     debug_log(
         debug,
         if relative_pointer_manager.is_some() {
@@ -474,9 +474,7 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
         None,
     );
     let fonts = OverlayFonts::load()?;
-    let reserve_draft = items
-        .iter()
-        .any(|item| matches!(item, OverlayItem::Draft));
+    let reserve_draft = items.iter().any(|item| matches!(item, OverlayItem::Draft));
     let snapshot = OverlaySnapshot::offline();
     let panel = build_panel(&snapshot, &items);
     let form = overlay_form(&snapshot, &panel);
@@ -611,9 +609,8 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
                 } else if app.shown_draft.is_some() {
                     app.anim.update(false, 0.0, now);
                 }
-                app.next_frame = (app.anim.is_animating(now)
-                    || app.form_anim.is_animating(now))
-                .then_some(now + FRAME_INTERVAL);
+                app.next_frame = (app.anim.is_animating(now) || app.form_anim.is_animating(now))
+                    .then_some(now + FRAME_INTERVAL);
                 app.panel = panel;
                 app.form = form;
                 app.snapshot = fetched;
@@ -626,9 +623,8 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
         if let Some(frame_at) = app.next_frame {
             if now >= frame_at {
                 app.needs_redraw = true;
-                app.next_frame = (app.anim.is_animating(now)
-                    || app.form_anim.is_animating(now))
-                .then_some(now + FRAME_INTERVAL);
+                app.next_frame = (app.anim.is_animating(now) || app.form_anim.is_animating(now))
+                    .then_some(now + FRAME_INTERVAL);
             }
         }
 
@@ -646,7 +642,9 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
             }
         }
 
-        let deadline = app.next_frame.map_or(next_poll, |frame| next_poll.min(frame));
+        let deadline = app
+            .next_frame
+            .map_or(next_poll, |frame| next_poll.min(frame));
         let timeout = deadline.saturating_duration_since(Instant::now());
         let timeout_ms = timeout.as_millis().min(POLL_INTERVAL.as_millis()) as i32;
 

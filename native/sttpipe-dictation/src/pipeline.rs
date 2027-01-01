@@ -8,10 +8,7 @@ pub struct TextPipeline {
 }
 
 impl TextPipeline {
-    pub fn new(
-        plugins: Vec<Box<dyn Transformer>>,
-        log: Arc<dyn Fn(&str) + Send + Sync>,
-    ) -> Self {
+    pub fn new(plugins: Vec<Box<dyn Transformer>>, log: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         let mut active = Vec::with_capacity(plugins.len());
         for (index, plugin) in plugins.into_iter().enumerate() {
             active.push((index as u64, plugin));
@@ -28,7 +25,9 @@ impl TextPipeline {
     }
 
     fn position(&self, id: u64) -> Option<usize> {
-        self.plugins.iter().position(|(plugin_id, _)| *plugin_id == id)
+        self.plugins
+            .iter()
+            .position(|(plugin_id, _)| *plugin_id == id)
     }
 
     fn disable(&mut self, id: u64, err: &str) {
@@ -97,8 +96,7 @@ impl TextPipeline {
                         .copied()
                         .filter(|downstream_id| self.position(*downstream_id).is_some())
                         .collect();
-                    let (out_tokens, out_actions) =
-                        self.run_feed(&downstream, result.tokens);
+                    let (out_tokens, out_actions) = self.run_feed(&downstream, result.tokens);
                     tokens.extend(out_tokens);
                     actions.extend(result.actions);
                     actions.extend(out_actions);
@@ -115,8 +113,8 @@ impl TextPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tag::Tag;
     use crate::stream::{Action, TransformResult, Transformer};
+    use crate::tag::Tag;
     use crate::tokens::Token;
     use serde_json::Map;
     use std::sync::{Arc, Mutex};
@@ -228,7 +226,8 @@ mod tests {
 
     #[test]
     fn pipeline_transforms_in_order() {
-        let mut pipe = TextPipeline::new(vec![Box::new(Upper), Box::new(HoldFirst::new())], no_log());
+        let mut pipe =
+            TextPipeline::new(vec![Box::new(Upper), Box::new(HoldFirst::new())], no_log());
         let (tokens, actions) = pipe.feed(tok("a"));
         assert!(tokens.is_empty());
         assert!(actions.is_empty());
@@ -276,7 +275,11 @@ mod tests {
         let texts: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, vec!["A"]);
         assert_eq!(pipe.active_len(), 1);
-        assert!(logs.lock().unwrap().iter().any(|line| line.contains("boom")));
+        assert!(logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("boom")));
         let (tokens, _) = pipe.feed(tok("b"));
         let texts: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, vec!["B"]);
@@ -284,7 +287,8 @@ mod tests {
 
     #[test]
     fn pipeline_flush_feeds_returned_tokens_downstream() {
-        let mut pipe = TextPipeline::new(vec![Box::new(HoldFirst::new()), Box::new(Upper)], no_log());
+        let mut pipe =
+            TextPipeline::new(vec![Box::new(HoldFirst::new()), Box::new(Upper)], no_log());
         let _ = pipe.feed(tok("a"));
         let (tokens, _) = pipe.flush();
         let texts: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();

@@ -8,7 +8,9 @@ use super::*;
 fn command_dispatches_to_plugins_and_emits_event() {
     let h = make();
     h.start();
-    let reply = h.daemon.command("marker", value_map(vec![("k", json!("v"))]));
+    let reply = h
+        .daemon
+        .command("marker", value_map(vec![("k", json!("v"))]));
     assert_eq!(reply["ok"], json!(true));
     assert_eq!(
         h.ops().last(),
@@ -31,9 +33,8 @@ fn tag_while_idle_sets_tag() {
     let h = make();
     h.daemon.tag("comment");
     assert_eq!(h.daemon.status()["tag"], json!("comment"));
-    let tag_events = |h: &Harness| -> usize {
-        h.events().iter().filter(|e| e.name == "tag").count()
-    };
+    let tag_events =
+        |h: &Harness| -> usize { h.events().iter().filter(|e| e.name == "tag").count() };
     assert_eq!(tag_events(&h), 1);
     h.daemon.tag("comment");
     assert_eq!(tag_events(&h), 1);
@@ -113,4 +114,3 @@ fn command_tag_is_builtin_without_generic_command_event() {
         .iter()
         .any(|op| matches!(op, OutputOp::Command { .. })));
 }
-

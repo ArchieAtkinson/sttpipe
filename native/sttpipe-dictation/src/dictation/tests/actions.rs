@@ -120,7 +120,10 @@ fn remove_beyond_open_segment_ignored() {
     h.stt.update("Hi");
     assert_eq!(h.daemon.status()["state"], json!("recording"));
     assert!(!h.events().iter().any(|e| e.name == "error"));
-    assert!(h.ops().iter().all(|op| !matches!(op, OutputOp::Replace { .. })));
+    assert!(h
+        .ops()
+        .iter()
+        .all(|op| !matches!(op, OutputOp::Replace { .. })));
     assert!(h.log_contains("plugin remove action ignored"));
 }
 
@@ -214,7 +217,11 @@ fn final_append_before_finish_separator() {
 
 #[test]
 fn final_result_tokens_before_actions() {
-    let h = make_with(OutputMode::Segment, vec![Box::new(WordActionPlugin)], |_| {});
+    let h = make_with(
+        OutputMode::Segment,
+        vec![Box::new(WordActionPlugin)],
+        |_| {},
+    );
     h.start();
     h.capture.emit(16000);
     h.stt.update("one two");

@@ -32,10 +32,13 @@ fn draft_mode_holds_output_and_writes_on_session_stop() {
     assert!(h.log_contains("draft final pass: segment 0"));
     assert!(h.log_contains("changed="));
     assert!(h.log_contains("draft written on session stop"));
-    assert_eq!(h.ops().last(), Some(&OutputOp::Append {
-        segment: None,
-        text: "Hello world.\n\n".to_string(),
-    }));
+    assert_eq!(
+        h.ops().last(),
+        Some(&OutputOp::Append {
+            segment: None,
+            text: "Hello world.\n\n".to_string(),
+        })
+    );
 }
 
 #[test]
@@ -60,7 +63,10 @@ fn draft_edits_words_sentences_chars_undo_and_accept() {
     h.daemon.command("draft.delete_char", Map::new());
     assert_eq!(draft(&h), json!("One two. Thre\n\n"));
     h.daemon.command("draft.undo", Map::new());
-    h.daemon.command("draft.delete_word", json!({"count": "2"}).as_object().unwrap().clone());
+    h.daemon.command(
+        "draft.delete_word",
+        json!({"count": "2"}).as_object().unwrap().clone(),
+    );
     assert_eq!(draft(&h), json!("One\n\n"));
     h.daemon.command("draft.accept", Map::new());
     assert_eq!(draft(&h), json!(""));
@@ -156,7 +162,12 @@ fn draft_paragraph_segment_all_and_active_edits() {
         inner.draft.push(DraftEntry::Literal {
             text: "[M1] ".to_string(),
         });
-        inner.segment.as_mut().unwrap().output.set_raw_for_draft("tail");
+        inner
+            .segment
+            .as_mut()
+            .unwrap()
+            .output
+            .set_raw_for_draft("tail");
     }
     assert_eq!(h.daemon.status()["draft"]["text"], json!("[M1] "));
     assert_eq!(h.daemon.status()["draft"]["preview"], json!("tail"));
@@ -189,4 +200,3 @@ fn draft_final_revision_applies_only_to_untouched_segment() {
     assert_eq!(touched.rendered(), "hello\n\n");
     assert!(touched.log_contains("draft final revision kept live text"));
 }
-

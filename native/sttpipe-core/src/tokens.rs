@@ -153,7 +153,10 @@ mod tests {
         let mut builder = TokenBuilder::new(16000);
         let tokens = builder.feed(
             "Hello world",
-            &[stt("Hello", Some(0), Some(400)), stt("world", Some(400), Some(800))],
+            &[
+                stt("Hello", Some(0), Some(400)),
+                stt("world", Some(400), Some(800)),
+            ],
             30000,
         );
         let got: Vec<(&str, i64, i64)> = tokens
@@ -167,10 +170,7 @@ mod tests {
     fn token_times_fall_back_to_audio_bounds() {
         let mut builder = TokenBuilder::new(8000);
         let tokens = builder.feed("Hello", &[stt("Hello", None, None)], 16000);
-        let got: Vec<(i64, i64)> = tokens
-            .iter()
-            .map(|t| (t.t0_sample, t.t1_sample))
-            .collect();
+        let got: Vec<(i64, i64)> = tokens.iter().map(|t| (t.t0_sample, t.t1_sample)).collect();
         assert_eq!(got, vec![(8000, 16000)]);
     }
 
@@ -178,17 +178,17 @@ mod tests {
     fn token_times_fall_back_when_rows_do_not_match_text() {
         let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed("Hello", &[stt("unrelated", Some(0), Some(100))], 3200);
-        let got: Vec<(i64, i64)> = tokens
-            .iter()
-            .map(|t| (t.t0_sample, t.t1_sample))
-            .collect();
+        let got: Vec<(i64, i64)> = tokens.iter().map(|t| (t.t0_sample, t.t1_sample)).collect();
         assert_eq!(got, vec![(0, 3200)]);
     }
 
     #[test]
     fn token_times_align_across_cumulative_snapshot_feeds() {
         let mut builder = TokenBuilder::new(0);
-        let snapshot = [stt("Hello ", Some(0), Some(200)), stt("world", Some(200), Some(400))];
+        let snapshot = [
+            stt("Hello ", Some(0), Some(200)),
+            stt("world", Some(200), Some(400)),
+        ];
         let first = builder.feed("Hello ", &snapshot, 8000);
         let second = builder.feed("world", &snapshot, 16000);
         let first_got: Vec<(&str, i64, i64)> = first
@@ -208,7 +208,10 @@ mod tests {
         let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed(
             "go go",
-            &[stt("go ", Some(0), Some(100)), stt("go", Some(100), Some(200))],
+            &[
+                stt("go ", Some(0), Some(100)),
+                stt("go", Some(100), Some(200)),
+            ],
             16000,
         );
         let got: Vec<(&str, i64, i64)> = tokens
@@ -223,7 +226,10 @@ mod tests {
         let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed(
             "Hello",
-            &[stt("Hello", Some(0), Some(100)), stt(" there", Some(100), Some(200))],
+            &[
+                stt("Hello", Some(0), Some(100)),
+                stt(" there", Some(100), Some(200)),
+            ],
             16000,
         );
         let got: Vec<(&str, i64, i64)> = tokens
@@ -238,7 +244,10 @@ mod tests {
         let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed(
             "go",
-            &[stt("go", Some(0), Some(100)), stt(" go", Some(100), Some(200))],
+            &[
+                stt("go", Some(0), Some(100)),
+                stt(" go", Some(100), Some(200)),
+            ],
             16000,
         );
         let got: Vec<(&str, i64, i64)> = tokens
@@ -252,10 +261,7 @@ mod tests {
     fn missing_token_rows_fall_back_to_audio_bounds() {
         let mut builder = TokenBuilder::new(0);
         let tokens = builder.feed("Hello", &[], 3200);
-        let got: Vec<(i64, i64)> = tokens
-            .iter()
-            .map(|t| (t.t0_sample, t.t1_sample))
-            .collect();
+        let got: Vec<(i64, i64)> = tokens.iter().map(|t| (t.t0_sample, t.t1_sample)).collect();
         assert_eq!(got, vec![(0, 3200)]);
     }
 }

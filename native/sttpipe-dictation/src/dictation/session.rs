@@ -59,9 +59,7 @@ impl Daemon {
                 };
                 if let Err(error) = queue.enqueue(ControlAction::Start(generation)) {
                     let inner = self.lock();
-                    (inner.log)(&format!(
-                        "plugin session-toggle start ignored: {error}"
-                    ));
+                    (inner.log)(&format!("plugin session-toggle start ignored: {error}"));
                 }
             }
         }
@@ -113,8 +111,7 @@ impl Daemon {
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             drop(sender);
-            let is_control_thread =
-                std::thread::current().name() == Some("sttpipe-control");
+            let is_control_thread = std::thread::current().name() == Some("sttpipe-control");
             if !is_control_thread {
                 let handle = queue
                     .handle

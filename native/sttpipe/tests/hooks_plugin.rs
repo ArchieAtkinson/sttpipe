@@ -1,6 +1,3 @@
-use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
-use sttpipe_toolkit::plugin::host::LogFn;
-use sttpipe_toolkit::plugin::loader::{load_plugin, load_plugins};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -9,6 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sttpipe_toolkit::formatting::Tag;
+use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use sttpipe_toolkit::plugin::host::LogFn;
+use sttpipe_toolkit::plugin::loader::{load_plugin, load_plugins};
 use sttpipe_toolkit::stream::{Action, CoreSink, Event};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -227,7 +227,9 @@ fn hooks_parse_generic_event_action() {
             },
             Action::Event {
                 name: "silence".to_string(),
-                data: [("duration_ms".to_string(), json!(120))].into_iter().collect(),
+                data: [("duration_ms".to_string(), json!(120))]
+                    .into_iter()
+                    .collect(),
                 at_sample: None,
             },
         ]
@@ -258,11 +260,7 @@ fn hooks_accept_generic_event_names() {
 #[test]
 fn hooks_empty_action_list_returns_no_actions() {
     let dir = temp_dir("empty-list");
-    let script = write_script(
-        &dir,
-        "empty.sh",
-        "#!/bin/sh\nprintf '%s' '[]'\n",
-    );
+    let script = write_script(&dir, "empty.sh", "#!/bin/sh\nprintf '%s' '[]'\n");
     let harness = Harness::new(&dir, json!({"marker": [quoted(&script)]}), 2000);
     harness.send(event("marker", JsonMap::new()));
     assert!(harness.sink.actions().is_empty());
@@ -329,11 +327,7 @@ fn hooks_parse_actions_rejects_bad_output() {
 #[test]
 fn hooks_failures_logged_and_ignored() {
     let dir = temp_dir("failures");
-    let bad = write_script(
-        &dir,
-        "bad.sh",
-        "#!/bin/sh\nprintf '%s' 'not json'\n",
-    );
+    let bad = write_script(&dir, "bad.sh", "#!/bin/sh\nprintf '%s' 'not json'\n");
     let failed = write_script(&dir, "fail.sh", "#!/bin/sh\nexit 3\n");
     let slow = write_script(&dir, "slow.sh", "#!/bin/sh\nsleep 5\n");
     let good = write_script(

@@ -217,10 +217,7 @@ impl HostShared {
     }
 
     pub fn set_plugin_name(&self, name: &str) {
-        *self
-            .plugin_name
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(name.to_string());
+        *self.plugin_name.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_string());
     }
 
     pub fn plugin_name(&self) -> Option<String> {
@@ -231,10 +228,7 @@ impl HostShared {
     }
 
     pub fn set_display_store(&self, store: Arc<DisplayStore>) {
-        *self
-            .display_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(store);
+        *self.display_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
     }
 
     pub fn display_store(&self) -> Option<Arc<DisplayStore>> {
@@ -376,12 +370,8 @@ mod tests {
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "sttpipe-host-{}-{}-{}",
-            std::process::id(),
-            tag,
-            n
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sttpipe-host-{}-{}-{}", std::process::id(), tag, n));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

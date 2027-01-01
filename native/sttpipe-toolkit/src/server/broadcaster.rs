@@ -40,7 +40,9 @@ impl SubscriptionFilter {
     }
 }
 
-pub(super) fn parse_topics(value: Option<&Value>) -> Result<(SubscriptionFilter, Vec<String>), String> {
+pub(super) fn parse_topics(
+    value: Option<&Value>,
+) -> Result<(SubscriptionFilter, Vec<String>), String> {
     let topics = match value {
         None | Some(Value::Null) => {
             return Ok((
@@ -129,10 +131,7 @@ impl Subscriber {
     }
 
     pub(super) fn is_closed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .closed
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
     pub(super) fn next_message(&self) -> Option<Arc<Value>> {
@@ -164,6 +163,12 @@ pub struct Broadcaster {
     state: Mutex<BroadcasterState>,
     next_id: AtomicU64,
     capacity: usize,
+}
+
+impl Default for Broadcaster {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Broadcaster {
@@ -309,14 +314,7 @@ mod tests {
             tokens: false,
             output: false,
         });
-        let event = Event::lifecycle(
-            "tag",
-            0,
-            "recording",
-            None,
-            Map::new(),
-            json!({}),
-        );
+        let event = Event::lifecycle("tag", 0, "recording", None, Map::new(), json!({}));
         let started = Instant::now();
         for _ in 0..3 {
             hub.publish_event(&event);
