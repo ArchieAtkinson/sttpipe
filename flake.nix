@@ -6,7 +6,7 @@
   };
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs, ... }:
     let
       systems = [
         "x86_64-linux"
@@ -65,6 +65,11 @@
           default = voice-bridge;
         }
       );
+
+      homeModules = {
+        default = import ./nix/home-module.nix { inherit self; };
+        voice-bridge = import ./nix/home-module.nix { inherit self; };
+      };
 
       devShells = forAllSystems (
         pkgs:

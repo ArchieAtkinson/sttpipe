@@ -55,6 +55,8 @@ stt_chunk_ms = 1040
 stt_right_ms = 1040
 ```
 
+For a declarative Nix/Home Manager setup that installs the package and runs the daemon and overlay as systemd user services, see [docs/installation.md](docs/installation.md): it covers the flake module (`inputs.voice-bridge.homeModules.default`), managed `settings`, runtime requirements and the Niri fallback.
+
 ## Quick start
 
 ```sh
