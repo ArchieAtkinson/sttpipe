@@ -1,0 +1,118 @@
+use sttpipe_demo::frame::FrameRenderer;
+use sttpipe_demo::scenario::Timeline;
+use tiny_skia::Pixmap;
+
+const WIDTH: usize = 640;
+const HEIGHT: usize = 360;
+
+fn renderer(events: &str) -> FrameRenderer {
+    let json = format!(
+        r##"{{
+            "width": {WIDTH},
+            "height": {HEIGHT},
+            "fps": 10,
+            "duration_ms": 1200,
+            "editor": {{"filename": "notes.md", "text": "# Notes\n\n"}},
+            "events": {events}
+        }}"##
+    );
+    let timeline = Timeline::from_json(&json).unwrap();
+    FrameRenderer::new(timeline).unwrap()
+}
+
+fn pixel(pixmap: &Pixmap, x: usize, y: usize) -> [u8; 4] {
+    let index = (y * WIDTH + x) * 4;
+    let data = pixmap.data();
+    [
+        data[index],
+        data[index + 1],
+        data[index + 2],
+        data[index + 3],
+    ]
+}
+
+fn changed_pixels(a: &Pixmap, b: &Pixmap, top: usize, bottom: usize) -> usize {
+    let mut changed = 0;
+    for y in top..bottom {
+        for x in 0..WIDTH {
+            if pixel(a, x, y) != pixel(b, x, y) {
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
+#[test]
+fn recording_expands_the_real_overlay_and_stopping_collapses_it() {
+    let renderer = renderer(
+        r##"[
+            {"at_ms": 0, "kind": "tag", "tag": "prose"},
+            {"at_ms": 150, "kind": "state", "state": "recording"},
+            {"at_ms": 700, "kind": "state", "state": "idle"}
+        ]"##,
+    );
+
+    let idle = renderer.render(0).unwrap();
+    let recording = renderer.render(400).unwrap();
+    let stopped = renderer.render(1100).unwrap();
+
+    assert!(
+        changed_pixels(&idle, &recording, 0, 70) > 500,
+        "the recording pill should occupy visibly more pixels than the idle dot"
+    );
+    assert_eq!(
+        changed_pixels(&recording, &stopped, 0, 70) > 500,
+        true
+    );
+    assert_eq!(
+        idle.data(),
+        stopped.data(),
+        "the overlay returns to its idle appearance after collapsing"
+    );
+}
+
+#[test]
+fn frames_are_deterministic_and_a_tag_change_repaints_the_panel() {
+    let renderer = renderer(
+        r##"[
+            {"at_ms": 0, "kind": "state", "state": "recording"},
+            {"at_ms": 0, "kind": "tag", "tag": "prose"},
+            {"at_ms": 500, "kind": "tag", "tag": "thought"}
+        ]"##,
+    );
+
+    let first = renderer.render(300).unwrap();
+    let again = renderer.render(300).unwrap();
+    let thought = renderer.render(700).unwrap();
+
+    assert_eq!(first.data(), again.data());
+    assert!(
+        changed_pixels(&first, &thought, 0, 70) > 50,
+        "the active tag should be visible in the panel"
+    );
+}
+
+#[test]
+fn typing_repaints_the_editor_without_touching_the_overlay() {
+    let renderer = renderer(
+        r##"[
+            {"at_ms": 0, "kind": "state", "state": "recording"},
+            {"at_ms": 0, "kind": "tag", "tag": "prose"},
+            {"at_ms": 400, "kind": "type", "over_ms": 400, "text": "hello"}
+        ]"##,
+    );
+
+    let before = renderer.render(300).unwrap();
+    let after = renderer.render(900).unwrap();
+
+    assert_eq!(
+        changed_pixels(&before, &after, 0, 70),
+        0,
+        "typing must not change the overlay"
+    );
+    assert!(
+        changed_pixels(&before, &after, 72, HEIGHT) > 50,
+        "the editor should show the typed text"
+    );
+}
