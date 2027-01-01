@@ -126,6 +126,71 @@ impl DraftAnimation {
     }
 }
 
+
+pub const FORM_DURATION: Duration = Duration::from_millis(220);
+pub const CONTENT_SLIDE: f32 = 12.0;
+
+fn lerp(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
+/// Width of the animated handle between the dot and pill endpoints.
+pub fn form_handle_width(dot_width: f32, pill_width: f32, expansion: f32) -> f32 {
+    lerp(dot_width, pill_width, expansion.clamp(0.0, 1.0)).max(1.0)
+}
+
+/// Height of the animated handle between the dot and pill endpoints.
+pub fn form_handle_height(dot_height: f32, pill_height: f32, expansion: f32) -> f32 {
+    lerp(dot_height, pill_height, expansion.clamp(0.0, 1.0)).max(1.0)
+}
+
+/// Opacity for the pill row contents (state label, tag, display items) as the
+/// handle expands. Zero in the dot form, one at full pill.
+pub fn form_content_alpha(expansion: f32) -> f32 {
+    let progress = ((expansion.clamp(0.0, 1.0) - 0.25) / 0.75).clamp(0.0, 1.0);
+    progress * progress * (3.0 - 2.0 * progress)
+}
+
+/// Horizontal slide offset for fading row contents. Slides in from the right
+/// and lands at zero in the pill form.
+pub fn form_content_offset(expansion: f32) -> f32 {
+    (1.0 - expansion.clamp(0.0, 1.0)) * CONTENT_SLIDE
+}
+
+/// Centre of the state dot moving from the handle centre in the dot form to
+/// its slot at the left end of the row in the pill form.
+pub fn form_dot_center_x(expansion: f32, center_x: f32, slot_x: f32) -> f32 {
+    lerp(center_x, slot_x, expansion.clamp(0.0, 1.0))
+}
+
+#[derive(Debug, Clone)]
+pub struct FormAnimation {
+    expansion: Tween,
+}
+
+impl FormAnimation {
+    pub fn new(expanded: bool) -> Self {
+        Self {
+            expansion: Tween::new(if expanded { 1.0 } else { 0.0 }),
+        }
+    }
+
+    pub fn update(&mut self, expanded: bool, now: Instant) {
+        let target = if expanded { 1.0 } else { 0.0 };
+        if (self.expansion.target() - target).abs() > 0.001 {
+            self.expansion.retarget(target, now, FORM_DURATION);
+        }
+    }
+
+    pub fn expansion(&self, now: Instant) -> f32 {
+        self.expansion.value(now).clamp(0.0, 1.0)
+    }
+
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.expansion.is_running(now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +266,70 @@ mod tests {
         let opened = now + OPEN_DURATION;
         anim.update(false, 0.0, opened);
         assert_eq!(anim.text_alpha(opened + CLOSE_DURATION), 0.0);
+    }
+
+    #[test]
+    fn form_animation_expands_and_collapses_to_endpoints() {
+        let now = Instant::now();
+        let mut anim = FormAnimation::new(false);
+        assert_eq!(anim.expansion(now), 0.0);
+        assert!(!anim.is_animating(now));
+        anim.update(true, now);
+        assert!(anim.is_animating(now));
+        let mid = anim.expansion(now + FORM_DURATION / 2);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert_eq!(anim.expansion(now + FORM_DURATION), 1.0);
+        assert!(!anim.is_animating(now + FORM_DURATION));
+
+        let expanded = now + FORM_DURATION;
+        anim.update(false, expanded);
+        let mid = anim.expansion(expanded + FORM_DURATION / 2);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert_eq!(anim.expansion(expanded + FORM_DURATION), 0.0);
+    }
+
+    #[test]
+    fn form_animation_retargets_from_current_value() {
+        let now = Instant::now();
+        let mut anim = FormAnimation::new(false);
+        anim.update(true, now);
+        let mid = anim.expansion(now + Duration::from_millis(70));
+        assert!(mid > 0.0 && mid < 1.0);
+        anim.update(false, now + Duration::from_millis(70));
+        assert!((anim.expansion(now + Duration::from_millis(70)) - mid).abs() < 0.001);
+        assert!(anim.expansion(now + Duration::from_millis(120)) < mid);
+        assert_eq!(anim.expansion(now + Duration::from_millis(70) + FORM_DURATION), 0.0);
+    }
+
+    #[test]
+    fn form_geometry_endpoints_and_midpoint_are_monotonic() {
+        let widths: Vec<f32> = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .into_iter()
+            .map(|t| form_handle_width(24.0, 180.0, t))
+            .collect();
+        assert_eq!(widths.first(), Some(&24.0));
+        assert_eq!(widths.last(), Some(&180.0));
+        assert!(widths.windows(2).all(|pair| pair[1] > pair[0]));
+
+        let alphas: Vec<f32> = [0.0, 0.5, 1.0]
+            .into_iter()
+            .map(form_content_alpha)
+            .collect();
+        assert_eq!(alphas.first(), Some(&0.0));
+        assert_eq!(alphas.last(), Some(&1.0));
+        assert!(alphas[1] > 0.0 && alphas[1] < 1.0);
+
+        let offsets: Vec<f32> = [0.0, 0.5, 1.0]
+            .into_iter()
+            .map(form_content_offset)
+            .collect();
+        assert!(offsets[0] > offsets[1] && offsets[1] > offsets[2]);
+        assert_eq!(offsets.last(), Some(&0.0));
+
+        assert_eq!(form_dot_center_x(0.0, 100.0, 40.0), 100.0);
+        assert_eq!(form_dot_center_x(1.0, 100.0, 40.0), 40.0);
+        let mid = form_dot_center_x(0.5, 100.0, 40.0);
+        assert!(mid < 100.0 && mid > 40.0);
     }
 
     #[test]

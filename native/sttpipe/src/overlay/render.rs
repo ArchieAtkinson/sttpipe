@@ -1,6 +1,9 @@
 use sttpipe_toolkit::config::Config;
 use sttpipe_toolkit::display::DisplayPrimitive;
-use crate::overlay::anim::{DraftAnimation, FRAME_INTERVAL};
+use crate::overlay::anim::{
+    form_content_alpha, form_content_offset, form_dot_center_x, form_handle_height,
+    form_handle_width, DraftAnimation, FormAnimation, FRAME_INTERVAL,
+};
 use crate::overlay::client::{fetch_snapshot, POLL_TIMEOUT};
 use crate::overlay::model::{
     build_panel, overlay_form, parse_overlay_items, DraftView, InlineItem, OverlayForm,
@@ -38,6 +41,7 @@ const ROW_HEIGHT: u32 = 28;
 const DOT_ONLY_DIAMETER: f32 = 12.0;
 const HANDLE_HIT_SIZE: i32 = 24;
 const DRAG_THRESHOLD: f64 = 3.0;
+const DRAG_LOG_INTERVAL: Duration = Duration::from_millis(100);
 const BTN_LEFT: u32 = 0x110;
 const SIDE_PADDING: f32 = 10.0;
 const CELL_PADDING: f32 = 10.0;
@@ -121,6 +125,20 @@ fn inline_row_width(font: &Font, items: &[InlineItem]) -> f32 {
     SIDE_PADDING * 2.0 + elements + gaps
 }
 
+fn inline_state_slot_center(font: &Font, items: &[InlineItem], offset_x: f32) -> Option<f32> {
+    let mut x = offset_x + SIDE_PADDING;
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            x += INLINE_GAP;
+        }
+        if matches!(item, InlineItem::State { .. }) {
+            return Some(x + DOT_DIAMETER / 2.0);
+        }
+        x += inline_item_width(font, item);
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rect {
     x: i32,
@@ -166,6 +184,20 @@ fn handle_size_for(form: OverlayForm, row_width: f32) -> (i32, i32) {
     }
 }
 
+fn animated_handle_size(row_width: f32, expansion: f32) -> (i32, i32) {
+    let dot = handle_size_for(OverlayForm::Dot, row_width);
+    let pill = handle_size_for(OverlayForm::Pill, row_width);
+    let width = form_handle_width(dot.0 as f32, pill.0 as f32, expansion).round() as i32;
+    let height = form_handle_height(dot.1 as f32, pill.1 as f32, expansion).round() as i32;
+    (width.max(1), height.max(1))
+}
+
+fn stable_handle_size(row_width: f32) -> (i32, i32) {
+    let dot = handle_size_for(OverlayForm::Dot, row_width);
+    let pill = handle_size_for(OverlayForm::Pill, row_width);
+    (dot.0.max(pill.0), dot.1.max(pill.1))
+}
+
 fn resolve_output_size(
     entered_output: Option<(i32, i32)>,
     fallback_output: Option<(i32, i32)>,
@@ -191,19 +223,30 @@ fn resolve_anchor(
     }
 }
 
+fn clamp_axis(anchor: i32, handle: i32, output: i32) -> i32 {
+    let left = handle / 2;
+    let right = handle - left;
+    let min = left.min(output / 2).max(0);
+    let max = (output - right).max(min);
+    anchor.clamp(min, max)
+}
+
 fn clamp_anchor(
     anchor: (i32, i32),
     handle_size: (i32, i32),
     output_size: (i32, i32),
 ) -> (i32, i32) {
-    let max_x = (output_size.0 - handle_size.0).max(0);
-    let max_y = (output_size.1 - handle_size.1).max(0);
-    (anchor.0.clamp(0, max_x), anchor.1.clamp(0, max_y))
+    (
+        clamp_axis(anchor.0, handle_size.0, output_size.0),
+        clamp_axis(anchor.1, handle_size.1, output_size.1),
+    )
 }
 
 fn default_anchor(output_size: (i32, i32), handle_size: (i32, i32)) -> (i32, i32) {
-    let max_x = (output_size.0 - handle_size.0).max(0);
-    ((max_x / 2).max(0), OVERLAY_TOP_MARGIN as i32)
+    (
+        (output_size.0 / 2).max(0),
+        OVERLAY_TOP_MARGIN as i32 + handle_size.1 / 2,
+    )
 }
 
 fn draft_placement(
@@ -233,7 +276,26 @@ fn layout_overlay(
     row_width: f32,
     reserve_card: bool,
 ) -> OverlayLayout {
-    let handle_size = handle_size_for(form, row_width);
+    let expansion = if form == OverlayForm::Pill { 1.0 } else { 0.0 };
+    layout_overlay_animated(
+        anchor,
+        output_size,
+        form,
+        row_width,
+        reserve_card,
+        expansion,
+    )
+}
+
+fn layout_overlay_animated(
+    anchor: (i32, i32),
+    output_size: (i32, i32),
+    form: OverlayForm,
+    row_width: f32,
+    reserve_card: bool,
+    expansion: f32,
+) -> OverlayLayout {
+    let handle_size = animated_handle_size(row_width, expansion);
     let anchor = clamp_anchor(anchor, handle_size, output_size);
     let pad = ENVELOPE_PAD as i32;
     let gap = DRAFT_GAP.ceil() as i32;
@@ -244,24 +306,27 @@ fn layout_overlay(
             draft_box_height(DRAFT_MAX_LINES).ceil() as i32,
         )
     });
-    let placement = match full_card {
-        Some((_, card_height)) => {
-            draft_placement(anchor, handle_size, card_height, output_size)
-        }
-        None => DraftPlacement::Below,
-    };
     let handle_screen = Rect {
-        x: anchor.0,
-        y: anchor.1,
+        x: anchor.0 - handle_size.0 / 2,
+        y: anchor.1 - handle_size.1 / 2,
         width: handle_size.0,
         height: handle_size.1,
+    };
+    let placement = match full_card {
+        Some((_, card_height)) => draft_placement(
+            (handle_screen.x, handle_screen.y),
+            handle_size,
+            card_height,
+            output_size,
+        ),
+        None => DraftPlacement::Below,
     };
     let card_screen = full_card.and_then(|(width, requested_height)| {
         let available_height = match placement {
             DraftPlacement::Below => {
-                output_size.1 - (anchor.1 + handle_size.1) - gap
+                output_size.1 - (handle_screen.y + handle_screen.height) - gap
             }
-            DraftPlacement::Above => anchor.1 - gap,
+            DraftPlacement::Above => handle_screen.y - gap,
         };
         let height = requested_height.min(available_height);
         if height < MIN_DRAFT_CARD_HEIGHT {
@@ -271,8 +336,8 @@ fn layout_overlay(
         let centered_x = handle_screen.x + (handle_screen.width - width) / 2;
         let x = centered_x.clamp(0, max_x);
         let y = match placement {
-            DraftPlacement::Below => anchor.1 + handle_size.1 + gap,
-            DraftPlacement::Above => anchor.1 - gap - height,
+            DraftPlacement::Below => handle_screen.y + handle_screen.height + gap,
+            DraftPlacement::Above => handle_screen.y - gap - height,
         };
         Some(Rect {
             x,
@@ -680,6 +745,7 @@ struct App {
     snapshot: OverlaySnapshot,
     panel: PanelModel,
     form: OverlayForm,
+    form_anim: FormAnimation,
     anim: DraftAnimation,
     draft_gate: DraftGate,
     shown_draft: Option<DraftView>,
@@ -700,6 +766,8 @@ struct App {
     layout: OverlayLayout,
     committed_surface_pos: (i32, i32),
     position_path: Option<std::path::PathBuf>,
+    debug: bool,
+    last_drag_log: Option<Instant>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, smithay_client_toolkit::reexports::client::globals::GlobalListContents>
@@ -856,7 +924,7 @@ impl LayerShellHandler for App {
         _configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        self.sync_layout(qh);
+        self.sync_layout(qh, Instant::now());
         self.width = self.layout.surface_size.0;
         self.height = self.layout.surface_size.1;
         self.configured = true;
@@ -1194,7 +1262,7 @@ fn draw_dot(
     );
 }
 
-fn draw_divider(pixmap: &mut Pixmap, center_x: f32, center_y: f32, scale: f32) {
+fn draw_divider(pixmap: &mut Pixmap, center_x: f32, center_y: f32, alpha: f32, scale: f32) {
     fill_rounded(
         pixmap,
         center_x - DIVIDER_WIDTH / 2.0,
@@ -1206,7 +1274,7 @@ fn draw_divider(pixmap: &mut Pixmap, center_x: f32, center_y: f32, scale: f32) {
             DIVIDER_COLOR.0,
             DIVIDER_COLOR.1,
             DIVIDER_COLOR.2,
-            DIVIDER_COLOR.3,
+            (DIVIDER_COLOR.3 as f32 * alpha.clamp(0.0, 1.0)).round() as u8,
         ),
         scale,
     );
@@ -1219,8 +1287,10 @@ fn draw_meter(
     top: f32,
     label: &str,
     value: f32,
+    alpha: f32,
     scale: f32,
 ) {
+    let alpha = alpha.clamp(0.0, 1.0);
     let center_y = top + ROW_HEIGHT as f32 / 2.0;
     draw_text(
         pixmap,
@@ -1230,7 +1300,7 @@ fn draw_meter(
         text_baseline(font, CAPTION_FONT_PX, center_y),
         CAPTION_FONT_PX,
         MUTED_TEXT_COLOR,
-        1.0,
+        alpha,
         scale,
     );
     let bar_x = x + text_width(font, label, CAPTION_FONT_PX) + 8.0;
@@ -1242,7 +1312,7 @@ fn draw_meter(
         INLINE_METER_WIDTH,
         INLINE_BAR_HEIGHT,
         3.5,
-        Color::from_rgba8(255, 255, 255, 20),
+        Color::from_rgba8(255, 255, 255, (20.0 * alpha).round() as u8),
         scale,
     );
     let fraction = value.clamp(0.0, 1.0);
@@ -1255,7 +1325,12 @@ fn draw_meter(
             progress_width,
             INLINE_BAR_HEIGHT,
             3.5_f32.min(progress_width / 2.0),
-            Color::from_rgba8(METER_COLOR.0, METER_COLOR.1, METER_COLOR.2, 255),
+            Color::from_rgba8(
+                METER_COLOR.0,
+                METER_COLOR.1,
+                METER_COLOR.2,
+                (255.0 * alpha).round() as u8,
+            ),
             scale,
         );
     }
@@ -1268,80 +1343,96 @@ fn draw_inline_row(
     top: f32,
     offset_x: f32,
     scale: f32,
+    alpha: f32,
+    content_offset: f32,
+    state_dot_center_x: Option<f32>,
 ) {
+    let alpha = alpha.clamp(0.0, 1.0);
     let center_y = top + ROW_HEIGHT as f32 / 2.0;
     let headline_baseline = text_baseline(font, HEADLINE_FONT_PX, center_y);
     let label_baseline = text_baseline(font, LABEL_FONT_PX, center_y);
-    let mut x = offset_x + SIDE_PADDING;
+    let mut x = offset_x + SIDE_PADDING + content_offset;
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
-            draw_divider(pixmap, x + INLINE_GAP / 2.0, center_y, scale);
+            if alpha > 0.0 {
+                draw_divider(pixmap, x + INLINE_GAP / 2.0, center_y, alpha, scale);
+            }
             x += INLINE_GAP;
         }
         let width = inline_item_width(font, item);
         match item {
             InlineItem::State { text, style } => {
                 let dot = palette(style).dot;
+                let dot_center = state_dot_center_x
+                    .unwrap_or(x + DOT_DIAMETER / 2.0);
                 draw_dot(
                     pixmap,
-                    x + DOT_DIAMETER / 2.0,
+                    dot_center,
                     center_y,
                     DOT_DIAMETER,
                     (dot.0, dot.1, dot.2, 255),
                     scale,
                 );
-                draw_text(
-                    pixmap,
-                    font,
-                    text,
-                    x + DOT_DIAMETER + DOT_TEXT_GAP,
-                    headline_baseline,
-                    HEADLINE_FONT_PX,
-                    TEXT_COLOR,
-                    1.0,
-                    scale,
-                );
+                if alpha > 0.0 && !text.is_empty() {
+                    draw_text(
+                        pixmap,
+                        font,
+                        text,
+                        dot_center + DOT_DIAMETER / 2.0 + DOT_TEXT_GAP,
+                        headline_baseline,
+                        HEADLINE_FONT_PX,
+                        TEXT_COLOR,
+                        alpha,
+                        scale,
+                    );
+                }
             }
             InlineItem::Tag { text } => {
-                draw_text(
-                    pixmap,
-                    font,
-                    text,
-                    x,
-                    headline_baseline,
-                    HEADLINE_FONT_PX,
-                    TEXT_COLOR,
-                    1.0,
-                    scale,
-                );
-            }
-            InlineItem::Plugin { key, primitive } => match primitive {
-                DisplayPrimitive::Text(text) => {
+                if alpha > 0.0 {
                     draw_text(
                         pixmap,
                         font,
                         text,
                         x,
-                        label_baseline,
-                        LABEL_FONT_PX,
+                        headline_baseline,
+                        HEADLINE_FONT_PX,
                         TEXT_COLOR,
-                        1.0,
+                        alpha,
                         scale,
                     );
                 }
+            }
+            InlineItem::Plugin { key, primitive } => match primitive {
+                DisplayPrimitive::Text(text) => {
+                    if alpha > 0.0 {
+                        draw_text(
+                            pixmap,
+                            font,
+                            text,
+                            x,
+                            label_baseline,
+                            LABEL_FONT_PX,
+                            TEXT_COLOR,
+                            alpha,
+                            scale,
+                        );
+                    }
+                }
                 DisplayPrimitive::Value(value) => {
-                    let text = format!("{key}: {}", value_text(value));
-                    draw_text(
-                        pixmap,
-                        font,
-                        &text,
-                        x,
-                        label_baseline,
-                        LABEL_FONT_PX,
-                        TEXT_COLOR,
-                        1.0,
-                        scale,
-                    );
+                    if alpha > 0.0 {
+                        let text = format!("{key}: {}", value_text(value));
+                        draw_text(
+                            pixmap,
+                            font,
+                            &text,
+                            x,
+                            label_baseline,
+                            LABEL_FONT_PX,
+                            TEXT_COLOR,
+                            alpha,
+                            scale,
+                        );
+                    }
                 }
                 DisplayPrimitive::Badge(text) => {
                     let badge_width = text_width(font, text, LABEL_FONT_PX) + CELL_PADDING;
@@ -1352,29 +1443,31 @@ fn draw_inline_row(
                         badge_width,
                         20.0,
                         10.0,
-                        Color::from_rgba8(196, 181, 253, 45),
+                        Color::from_rgba8(196, 181, 253, (45.0 * alpha).round() as u8),
                         scale,
                     );
-                    draw_text(
-                        pixmap,
-                        font,
-                        text,
-                        x + CELL_PADDING / 2.0,
-                        label_baseline,
-                        LABEL_FONT_PX,
-                        TEXT_COLOR,
-                        1.0,
-                        scale,
-                    );
+                    if alpha > 0.0 {
+                        draw_text(
+                            pixmap,
+                            font,
+                            text,
+                            x + CELL_PADDING / 2.0,
+                            label_baseline,
+                            LABEL_FONT_PX,
+                            TEXT_COLOR,
+                            alpha,
+                            scale,
+                        );
+                    }
                 }
                 DisplayPrimitive::Meter(value) => {
-                    draw_meter(pixmap, font, x, top, key, *value as f32, scale);
+                    draw_meter(pixmap, font, x, top, key, *value as f32, alpha, scale);
                 }
                 DisplayPrimitive::Light(on) => {
                     let color = if *on {
-                        (74, 222, 128, 255)
+                        (74, 222, 128, (255.0 * alpha).round() as u8)
                     } else {
-                        (75, 85, 99, 100)
+                        (75, 85, 99, (100.0 * alpha).round() as u8)
                     };
                     draw_dot(
                         pixmap,
@@ -1396,14 +1489,16 @@ fn render_overlay(
     fonts: &OverlayFonts,
     panel: &PanelModel,
     draft: Option<&DraftRender<'_>>,
-    form: OverlayForm,
+    _form: OverlayForm,
     layout: &OverlayLayout,
     scale: f32,
+    expansion: f32,
 ) {
     let row_width = inline_row_width(&fonts.ui, &panel.items);
     let handle_center_x = layout.handle_rect.x as f32 + layout.handle_rect.width as f32 / 2.0;
     let handle_center_y = layout.handle_rect.y as f32 + layout.handle_rect.height as f32 / 2.0;
-    if form == OverlayForm::Dot {
+    let expansion = expansion.clamp(0.0, 1.0);
+    if expansion <= 0.0 {
         let dot = palette(&panel.style).dot;
         for (grow, alpha, offset_y) in [(4.0_f32, 10_u8, 2.0_f32), (2.0, 16, 1.0)] {
             draw_dot(
@@ -1425,8 +1520,12 @@ fn render_overlay(
         );
         return;
     }
-    let pill_x = layout.handle_rect.x as f32;
-    let pill_y = layout.handle_rect.y as f32;
+    let pill_rect = layout.handle_rect;
+    let pill_x = pill_rect.x as f32;
+    let pill_y = pill_rect.y as f32;
+    let pill_width = pill_rect.width as f32;
+    let pill_height = pill_rect.height as f32;
+    let pill_radius = (pill_height / 2.0).min(PILL_RADIUS);
 
     if let (Some(draft), Some(card_rect)) = (draft, layout.card_rect) {
         let open = draft.open.clamp(0.0, 1.0);
@@ -1496,18 +1595,41 @@ fn render_overlay(
     }
 
     draw_shadow(
-        pixmap, pill_x, pill_y, row_width, ROW_HEIGHT as f32, PILL_RADIUS, 1.0, scale,
+        pixmap, pill_x, pill_y, pill_width, pill_height, pill_radius, 1.0, scale,
     );
     draw_panel_frame(
         pixmap,
         pill_x,
         pill_y,
-        row_width,
-        ROW_HEIGHT as f32,
-        PILL_RADIUS,
+        pill_width,
+        pill_height,
+        pill_radius,
         scale,
     );
-    draw_inline_row(pixmap, &fonts.ui, &panel.items, pill_y, pill_x, scale);
+    let content_alpha = if expansion >= 1.0 {
+        1.0
+    } else {
+        form_content_alpha(expansion)
+    };
+    let content_offset = if expansion >= 1.0 {
+        0.0
+    } else {
+        form_content_offset(expansion)
+    };
+    let handle_center_x = pill_x + pill_width / 2.0;
+    let state_dot_center_x = inline_state_slot_center(&fonts.ui, &panel.items, pill_x)
+        .map(|slot| form_dot_center_x(expansion, handle_center_x, slot));
+    draw_inline_row(
+        pixmap,
+        &fonts.ui,
+        &panel.items,
+        pill_y,
+        pill_x,
+        scale,
+        content_alpha,
+        content_offset,
+        state_dot_center_x,
+    );
 }
 
 impl App {
@@ -1554,23 +1676,25 @@ impl App {
         region.destroy();
     }
 
-    fn sync_layout(&mut self, qh: &QueueHandle<Self>) -> bool {
+    fn sync_layout(&mut self, qh: &QueueHandle<Self>, now: Instant) -> bool {
         let output_size = self.current_output_size().unwrap_or(self.output_size);
         let row_width = inline_row_width(&self.fonts.ui, &self.panel.items);
-        let handle_size = handle_size_for(self.form, row_width);
+        let stable_size = stable_handle_size(row_width);
         let anchor = resolve_anchor(
             self.anchor_explicit.then_some(self.preferred_anchor),
-            handle_size,
+            stable_size,
             output_size,
         );
         self.anchor = anchor;
         self.output_size = output_size;
-        let layout = layout_overlay(
+        let expansion = self.form_anim.expansion(now);
+        let layout = layout_overlay_animated(
             anchor,
             output_size,
             self.form,
             row_width,
             self.reserve_draft,
+            expansion,
         );
         if layout == self.layout {
             return false;
@@ -1600,26 +1724,33 @@ impl App {
                 self.committed_surface_pos,
                 self.anchor,
             ));
+            self.debug_drag("press", Instant::now());
         }
     }
 
     fn pointer_moved(&mut self, qh: &QueueHandle<Self>) {
-        let Some(drag) = self.drag.as_mut() else {
+        if self.drag.is_none() {
             return;
-        };
+        }
+        let now = Instant::now();
         let handle_size = (self.layout.handle_rect.width, self.layout.handle_rect.height);
-        let new_anchor = drag.motion(
-            self.pointer_pos,
-            self.committed_surface_pos,
-            handle_size,
-            self.output_size,
-        );
-        let moved = drag.moved;
+        let new_anchor = self
+            .drag
+            .as_mut()
+            .expect("checked drag above")
+            .motion(
+                self.pointer_pos,
+                self.committed_surface_pos,
+                handle_size,
+                self.output_size,
+            );
+        let moved = self.drag.as_ref().expect("checked drag above").moved;
+        self.debug_drag("motion", now);
         if moved && new_anchor != self.anchor {
             self.anchor = new_anchor;
             self.preferred_anchor = new_anchor;
             self.anchor_explicit = true;
-            self.sync_layout(qh);
+            self.sync_layout(qh, now);
             self.needs_redraw = true;
         }
     }
@@ -1628,6 +1759,10 @@ impl App {
         if button != BTN_LEFT {
             return;
         }
+        if self.drag.is_none() {
+            return;
+        }
+        self.debug_drag("release", Instant::now());
         let Some(drag) = self.drag.take() else {
             return;
         };
@@ -1637,6 +1772,32 @@ impl App {
             self.anchor_explicit = true;
             self.save_anchor();
         }
+    }
+
+    fn debug_drag(&mut self, event: &str, now: Instant) {
+        if !self.debug {
+            return;
+        }
+        if event == "motion" {
+            if let Some(last) = self.last_drag_log {
+                if now.saturating_duration_since(last) < DRAG_LOG_INTERVAL {
+                    return;
+                }
+            }
+        }
+        self.last_drag_log = Some(now);
+        eprintln!(
+            "sttpipe overlay: drag {event} pointer_local=({:.2},{:.2}) committed_surface_pos=({},{}) anchor=({},{}) output_logical={}x{} scale={}",
+            self.pointer_pos.0,
+            self.pointer_pos.1,
+            self.committed_surface_pos.0,
+            self.committed_surface_pos.1,
+            self.anchor.0,
+            self.anchor.1,
+            self.output_size.0,
+            self.output_size.1,
+            self.output_scale(),
+        );
     }
 
     fn draw(&mut self, _qh: &QueueHandle<Self>, now: Instant) -> Result<(), String> {
@@ -1663,6 +1824,7 @@ impl App {
             height: self.anim.height(now),
             text_alpha: self.anim.text_alpha(now),
         });
+        let expansion = self.form_anim.expansion(now);
         render_overlay(
             &mut pixmap,
             &self.fonts,
@@ -1671,6 +1833,7 @@ impl App {
             self.form,
             &self.layout,
             scale_f,
+            expansion,
         );
         let stride = (width * 4) as i32;
         let (buffer, canvas) = self
@@ -1763,12 +1926,12 @@ pub fn run(config: &Config) -> Result<(), String> {
     let position_path = position_file_path();
     let saved = position_path.as_deref().and_then(load_position);
     let anchor_explicit = saved.is_some();
-    let handle_size = handle_size_for(form, row_width);
+    let stable_size = stable_handle_size(row_width);
     let preferred_anchor =
-        saved.unwrap_or_else(|| resolve_anchor(None, handle_size, initial_output));
+        saved.unwrap_or_else(|| resolve_anchor(None, stable_size, initial_output));
     let anchor = resolve_anchor(
         anchor_explicit.then_some(preferred_anchor),
-        handle_size,
+        stable_size,
         initial_output,
     );
     let layout = layout_overlay(
@@ -1813,6 +1976,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         snapshot,
         panel,
         form,
+        form_anim: FormAnimation::new(form == OverlayForm::Pill),
         anim: DraftAnimation::new(),
         draft_gate: DraftGate::default(),
         shown_draft: None,
@@ -1833,6 +1997,8 @@ pub fn run(config: &Config) -> Result<(), String> {
         layout,
         committed_surface_pos: layout.surface_pos,
         position_path,
+        debug,
+        last_drag_log: None,
     };
 
     let mut next_poll = Instant::now();
@@ -1861,6 +2027,7 @@ pub fn run(config: &Config) -> Result<(), String> {
                 );
                 let panel = build_panel(&fetched, &app.items);
                 let form = overlay_form(&fetched, &panel);
+                app.form_anim.update(form == OverlayForm::Pill, now);
                 let recording = fetched.connected && fetched.state == "recording";
                 let has_content = panel.draft.is_some();
                 let present = app.draft_gate.update(recording, has_content);
@@ -1874,14 +2041,13 @@ pub fn run(config: &Config) -> Result<(), String> {
                 } else if app.shown_draft.is_some() {
                     app.anim.update(false, 0.0, now);
                 }
-                app.next_frame = app
-                    .anim
-                    .is_animating(now)
-                    .then_some(now + FRAME_INTERVAL);
+                app.next_frame = (app.anim.is_animating(now)
+                    || app.form_anim.is_animating(now))
+                .then_some(now + FRAME_INTERVAL);
                 app.panel = panel;
                 app.form = form;
                 app.snapshot = fetched;
-                app.sync_layout(&qh);
+                app.sync_layout(&qh, now);
                 app.needs_redraw = true;
             }
             next_poll = now + POLL_INTERVAL;
@@ -1890,19 +2056,18 @@ pub fn run(config: &Config) -> Result<(), String> {
         if let Some(frame_at) = app.next_frame {
             if now >= frame_at {
                 app.needs_redraw = true;
-                app.next_frame = app
-                    .anim
-                    .is_animating(now)
-                    .then_some(now + FRAME_INTERVAL);
+                app.next_frame = (app.anim.is_animating(now)
+                    || app.form_anim.is_animating(now))
+                .then_some(now + FRAME_INTERVAL);
             }
         }
 
-        if app.sync_layout(&qh) {
+        let draw_now = Instant::now();
+        if app.sync_layout(&qh, draw_now) {
             app.needs_redraw = true;
         }
 
         if app.configured && app.needs_redraw {
-            let draw_now = Instant::now();
             let visible = app.anim.is_visible(draw_now);
             app.draw(&qh, draw_now)?;
             app.needs_redraw = false;
@@ -1972,8 +2137,8 @@ mod tests {
         );
         assert_eq!(
             (
-                layout.surface_pos.0 + layout.handle_rect.x,
-                layout.surface_pos.1 + layout.handle_rect.y,
+                layout.surface_pos.0 + layout.handle_rect.x + layout.handle_rect.width / 2,
+                layout.surface_pos.1 + layout.handle_rect.y + layout.handle_rect.height / 2,
             ),
             layout.anchor
         );
@@ -2019,6 +2184,7 @@ mod tests {
             OverlayForm::Pill,
             &layout,
             scale,
+            1.0,
         );
 
         let pill_x = layout.handle_rect.x as f32;
@@ -2098,6 +2264,7 @@ mod tests {
             OverlayForm::Pill,
             &overlay_layout,
             1.0,
+            1.0,
         );
         if let Ok(path) = std::env::var("STTPIPE_PREVIEW_PNG") {
             pixmap.save_png(path).unwrap();
@@ -2175,6 +2342,7 @@ mod tests {
             OverlayForm::Pill,
             &overlay_layout,
             1.0,
+            1.0,
         );
         let card = overlay_layout.card_rect.unwrap();
         let card_x = card.x as u32;
@@ -2240,6 +2408,7 @@ mod tests {
             OverlayForm::Pill,
             &overlay_layout,
             1.0,
+            1.0,
         );
         let card = overlay_layout.card_rect.unwrap();
         let card_x = card.x as u32;
@@ -2266,6 +2435,13 @@ mod tests {
         );
     }
 
+    fn handle_center(layout: &OverlayLayout) -> (i32, i32) {
+        (
+            layout.surface_pos.0 + layout.handle_rect.x + layout.handle_rect.width / 2,
+            layout.surface_pos.1 + layout.handle_rect.y + layout.handle_rect.height / 2,
+        )
+    }
+
     #[test]
     fn layout_keeps_handle_anchored_when_form_or_draft_changes() {
         let output = (1280, 800);
@@ -2273,32 +2449,82 @@ mod tests {
         let dot = layout_overlay(anchor, output, OverlayForm::Dot, 80.0, true);
         assert_eq!(dot.form, OverlayForm::Dot);
         assert_eq!(dot.card_rect, None);
-        assert_eq!(
-            (
-                dot.surface_pos.0 + dot.handle_rect.x,
-                dot.surface_pos.1 + dot.handle_rect.y,
-            ),
-            anchor
-        );
+        assert_eq!(dot.anchor, anchor);
+        assert_eq!(handle_center(&dot), anchor);
         let pill = layout_overlay(anchor, output, OverlayForm::Pill, 180.0, true);
-        assert_eq!(
-            (
-                pill.surface_pos.0 + pill.handle_rect.x,
-                pill.surface_pos.1 + pill.handle_rect.y,
-            ),
-            anchor
-        );
+        assert_eq!(pill.anchor, anchor);
+        assert_eq!(handle_center(&pill), anchor);
         let pill_no_draft = layout_overlay(anchor, output, OverlayForm::Pill, 180.0, false);
-        assert_eq!(
-            (
-                pill_no_draft.surface_pos.0 + pill_no_draft.handle_rect.x,
-                pill_no_draft.surface_pos.1 + pill_no_draft.handle_rect.y,
-            ),
-            anchor
-        );
+        assert_eq!(pill_no_draft.anchor, anchor);
+        assert_eq!(handle_center(&pill_no_draft), anchor);
         assert!(dot.surface_size != pill.surface_size);
         assert_eq!(dot.handle_rect.width, HANDLE_HIT_SIZE);
         assert_eq!(dot.handle_rect.height, HANDLE_HIT_SIZE);
+    }
+
+    #[test]
+    fn animated_layout_grows_symmetrically_with_stable_anchor_and_hit_region() {
+        let output = (1280, 800);
+        let anchor = (640, 300);
+        let row_width = 180.0;
+        let layouts: Vec<OverlayLayout> = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .into_iter()
+            .map(|expansion| {
+                layout_overlay_animated(
+                    anchor,
+                    output,
+                    OverlayForm::Pill,
+                    row_width,
+                    true,
+                    expansion,
+                )
+            })
+            .collect();
+        assert_eq!(layouts[0].handle_rect.width, HANDLE_HIT_SIZE);
+        assert_eq!(layouts[4].handle_rect.width, 180);
+        let widths: Vec<i32> = layouts
+            .iter()
+            .map(|layout| layout.handle_rect.width)
+            .collect();
+        assert!(widths.windows(2).all(|pair| pair[1] > pair[0]), "{widths:?}");
+        let heights: Vec<i32> = layouts
+            .iter()
+            .map(|layout| layout.handle_rect.height)
+            .collect();
+        assert!(heights.windows(2).all(|pair| pair[1] >= pair[0]), "{heights:?}");
+        assert_eq!(heights.first(), Some(&(HANDLE_HIT_SIZE)));
+        assert_eq!(heights.last(), Some(&(ROW_HEIGHT as i32)));
+
+        let bare_sizes: Vec<(u32, u32)> = [0.0, 0.5, 1.0]
+            .into_iter()
+            .map(|expansion| {
+                layout_overlay_animated(
+                    anchor,
+                    output,
+                    OverlayForm::Pill,
+                    row_width,
+                    false,
+                    expansion,
+                )
+                .surface_size
+            })
+            .collect();
+        assert!(bare_sizes.windows(2).all(|pair| pair[1].0 > pair[0].0));
+
+        for layout in &layouts {
+            assert_eq!(layout.anchor, anchor);
+            assert_eq!(handle_center(layout), anchor);
+            assert_eq!(layout.hit_rect, layout.handle_rect);
+            assert_layout_within_output(layout);
+            if let Some(card) = layout.card_rect {
+                assert!(!layout
+                    .hit_rect
+                    .contains(((card.x + 2) as f64, (card.y + 2) as f64)));
+            }
+            assert!(layout
+                .hit_rect
+                .contains(((layout.handle_rect.x + 1) as f64, (layout.handle_rect.y + 1) as f64)));
+        }
     }
 
     #[test]
@@ -2306,16 +2532,28 @@ mod tests {
         let output = (1000, 600);
         let handle = (120, 28);
         let default = clamp_anchor(default_anchor(output, handle), handle, output);
-        assert_eq!(default, ((1000 - 120) / 2, OVERLAY_TOP_MARGIN as i32));
+        assert_eq!(
+            default,
+            (output.0 / 2, OVERLAY_TOP_MARGIN as i32 + handle.1 / 2)
+        );
 
         let clamped = clamp_anchor((-40, -10), handle, output);
-        assert_eq!(clamped, (0, 0));
+        assert_eq!(clamped, (handle.0 / 2, handle.1 / 2));
         let clamped = clamp_anchor((950, 590), handle, output);
-        assert_eq!(clamped, (880, 572));
+        assert_eq!(
+            clamped,
+            (output.0 - handle.0 / 2, output.1 - handle.1 / 2)
+        );
 
         let layout = layout_overlay((-40, -10), output, OverlayForm::Pill, 120.0, false);
-        assert_eq!(layout.anchor, (0, 0));
-        assert_eq!(layout.surface_pos, (-layout.handle_rect.x, -layout.handle_rect.y));
+        assert_eq!(layout.anchor, (handle.0 / 2, handle.1 / 2));
+        assert_eq!(
+            (
+                layout.surface_pos.0 + layout.handle_rect.x,
+                layout.surface_pos.1 + layout.handle_rect.y,
+            ),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -2352,7 +2590,7 @@ mod tests {
     fn draft_card_clamps_horizontally_near_output_edges() {
         let output = (1280, 800);
         let row_width = 180.0;
-        let left_anchor = (0, 200);
+        let left_anchor = (90, 200);
         let left = layout_overlay(left_anchor, output, OverlayForm::Pill, row_width, true);
         assert_eq!(left.anchor, left_anchor);
         assert_layout_within_output(&left);
@@ -2360,7 +2598,7 @@ mod tests {
         assert_eq!(left.surface_pos.0 + left_card.x, 0);
         assert_eq!(left.hit_rect, left.handle_rect);
 
-        let right_anchor = (1280 - 180, 200);
+        let right_anchor = (1280 - 90, 200);
         let right = layout_overlay(right_anchor, output, OverlayForm::Pill, row_width, true);
         assert_eq!(right.anchor, right_anchor);
         assert_layout_within_output(&right);
@@ -2376,7 +2614,7 @@ mod tests {
         assert_layout_within_output(&center);
         let center_card = center.card_rect.unwrap();
         let card_center = center.surface_pos.0 + center_card.x + center_card.width / 2;
-        let handle_center = center.anchor.0 + center.handle_rect.width / 2;
+        let handle_center = center.anchor.0;
         assert!((card_center - handle_center).abs() <= 1);
     }
 
@@ -2386,7 +2624,7 @@ mod tests {
         let row_width = 180.0;
 
         // Near the top: more space below, capped to that side instead of overlapping.
-        let below_anchor = (200, 1);
+        let below_anchor = (200, 14);
         let below = layout_overlay(below_anchor, output, OverlayForm::Pill, row_width, true);
         assert_eq!(below.placement, DraftPlacement::Below);
         assert_eq!(below.anchor, below_anchor);
@@ -2394,7 +2632,8 @@ mod tests {
         let card = below.card_rect.unwrap();
         let card_top = below.surface_pos.1 + card.y;
         let card_bottom = card_top + card.height;
-        let handle_bottom = below.anchor.1 + below.handle_rect.height;
+        let handle_bottom =
+            below.surface_pos.1 + below.handle_rect.y + below.handle_rect.height;
         assert_eq!(card_top, handle_bottom + DRAFT_GAP.ceil() as i32);
         assert_eq!(card_bottom, 130);
         assert!(card_top >= handle_bottom, "card overlaps handle: {below:?}");
@@ -2409,7 +2648,8 @@ mod tests {
         let card_top = above.surface_pos.1 + card.y;
         let card_bottom = card_top + card.height;
         assert_eq!(card_top, 0);
-        assert!(card_bottom < above.anchor.1, "card overlaps handle: {above:?}");
+        let handle_top = above.surface_pos.1 + above.handle_rect.y;
+        assert!(card_bottom < handle_top, "card overlaps handle: {above:?}");
         assert_eq!(above.hit_rect, above.handle_rect);
 
         // Too little room on either side: hide the card instead of overlapping.
@@ -2425,7 +2665,7 @@ mod tests {
         let handle = (180, 28);
         let first_output = (1280, 800);
         let initial = resolve_anchor(Some(saved), handle, first_output);
-        assert_eq!(initial, (1280 - 180, 800 - 28));
+        assert_eq!(initial, (1280 - 90, 800 - 14));
 
         let entered_output = (2560, 1440);
         let actual = resolve_anchor(Some(saved), handle, entered_output);
@@ -2457,7 +2697,7 @@ mod tests {
             true,
         );
         assert_eq!(layout.output_size, (1280, 800));
-        assert_eq!(layout.anchor, (1280 - 180, 300));
+        assert_eq!(layout.anchor, (1280 - 90, 300));
         assert_layout_within_output(&layout);
     }
 
@@ -2528,9 +2768,9 @@ mod tests {
 
         let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100));
         let anchor = drag.motion((1000.0, 600.0), (100, 100), handle, output);
-        assert_eq!(anchor, (760, 572));
+        assert_eq!(anchor, (780, 586));
         let anchor = drag.motion((-200.0, -200.0), (100, 100), handle, output);
-        assert_eq!(anchor, (0, 0));
+        assert_eq!(anchor, (20, 14));
     }
 
     #[test]
