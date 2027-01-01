@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
+use sttpipe_overlay::anim::FormAnimation;
 use sttpipe_overlay::draw::{render_overlay, OverlayFonts};
 use sttpipe_overlay::layout::{layout_overlay_animated, stable_handle_size};
 use sttpipe_overlay::metrics::inline_row_width;
@@ -15,7 +17,6 @@ const CANVAS: [u8; 3] = [14, 16, 20];
 const EDITOR_MARGIN: f32 = 24.0;
 const EDITOR_TOP: f32 = 72.0;
 const OVERLAY_TOP: i32 = 16;
-const EXPAND_MS: f32 = 180.0;
 
 pub struct FrameRenderer {
     timeline: Timeline,
@@ -110,8 +111,8 @@ impl FrameRenderer {
     }
 
     fn expansion_at(&self, time_ms: u64) -> f32 {
-        let mut expansion = 0.0_f32;
-        let mut previous_at = 0_u64;
+        let base = Instant::now();
+        let mut animation = FormAnimation::new(false);
         for event in &self.timeline.scenario().events {
             let Event::State { at_ms, state } = event else {
                 continue;
@@ -119,29 +120,12 @@ impl FrameRenderer {
             if *at_ms > time_ms {
                 break;
             }
-            let target = if *state == RunState::Recording {
-                1.0
-            } else {
-                0.0
-            };
-            expansion = approach(expansion, target, at_ms.saturating_sub(previous_at));
-            previous_at = *at_ms;
+            animation.update(
+                *state == RunState::Recording,
+                base + Duration::from_millis(*at_ms),
+            );
         }
-        let target = if self.timeline.state_at(time_ms).recording {
-            1.0
-        } else {
-            0.0
-        };
-        approach(expansion, target, time_ms.saturating_sub(previous_at))
-    }
-}
-
-fn approach(current: f32, target: f32, elapsed_ms: u64) -> f32 {
-    let step = elapsed_ms as f32 / EXPAND_MS;
-    if target > current {
-        (current + step).min(target)
-    } else {
-        (current - step).max(target)
+        animation.expansion(base + Duration::from_millis(time_ms))
     }
 }
 

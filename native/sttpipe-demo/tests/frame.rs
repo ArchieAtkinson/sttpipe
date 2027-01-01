@@ -70,6 +70,33 @@ fn recording_expands_the_real_overlay_and_stopping_collapses_it() {
 }
 
 #[test]
+fn the_overlay_expands_gradually_after_recording_starts() {
+    let renderer = renderer(
+        r##"[
+            {"at_ms": 0, "kind": "tag", "tag": "prose"},
+            {"at_ms": 150, "kind": "state", "state": "recording"}
+        ]"##,
+    );
+
+    let idle = renderer.render(100).unwrap();
+    let early = renderer.render(155).unwrap();
+    let settled = renderer.render(450).unwrap();
+
+    let early_change = changed_pixels(&idle, &early, 0, 70);
+    let settled_change = changed_pixels(&idle, &settled, 0, 70);
+    assert!(early_change > 0, "the overlay should begin expanding");
+    assert_ne!(
+        early.data(),
+        settled.data(),
+        "the overlay must not snap open on the first frame"
+    );
+    assert!(
+        early_change * 2 < settled_change,
+        "5 ms into the expansion the pill should still be much smaller than settled"
+    );
+}
+
+#[test]
 fn frames_are_deterministic_and_a_tag_change_repaints_the_panel() {
     let renderer = renderer(
         r##"[

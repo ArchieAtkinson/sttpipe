@@ -35,7 +35,8 @@
           cargoRoot = "native";
           buildAndTestSubdir = "native";
           cargoLock.lockFile = ./native/Cargo.lock;
-          cargoBuildFlags = [ "--workspace" ];
+          # sttpipe-demo is a development-only GIF generator; keep it out of the package.
+          cargoBuildFlags = [ "-p" "sttpipe" "-p" "sttpipe-worker" ];
           nativeBuildInputs = [
             pkgs.cmake
             pkgs.ninja
