@@ -21,7 +21,9 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSTimer};
 use sttpipe_overlay::anim::{DraftAnimation, FormAnimation, FRAME_INTERVAL};
-use sttpipe_overlay::draft::{draft_box_height, draft_layout, DraftGate, DraftRender};
+use sttpipe_overlay::draft::{
+    cursor_visible, draft_box_height, draft_layout, next_cursor_flip, DraftGate, DraftRender,
+};
 use sttpipe_overlay::drag::{
     apply_absolute_drag_motion, drag_mode, finish_active_drag, DragMode, DragState,
 };
@@ -506,8 +508,11 @@ impl App {
                 } else if self.shown_draft.is_some() {
                     self.anim.update(false, 0.0, now);
                 }
-                self.next_frame = (self.anim.is_animating(now) || self.form_anim.is_animating(now))
-                    .then_some(now + FRAME_INTERVAL);
+                let animation_frame = (self.anim.is_animating(now)
+                    || self.form_anim.is_animating(now))
+                .then_some(now + FRAME_INTERVAL);
+                let cursor_frame = self.anim.is_visible(now).then(|| next_cursor_flip(now));
+                self.next_frame = animation_frame.into_iter().chain(cursor_frame).min();
                 self.panel = panel;
                 self.form = form;
                 self.snapshot = fetched;
@@ -520,8 +525,11 @@ impl App {
         if let Some(frame_at) = self.next_frame {
             if now >= frame_at {
                 self.needs_redraw = true;
-                self.next_frame = (self.anim.is_animating(now) || self.form_anim.is_animating(now))
-                    .then_some(now + FRAME_INTERVAL);
+                let animation_frame = (self.anim.is_animating(now)
+                    || self.form_anim.is_animating(now))
+                .then_some(now + FRAME_INTERVAL);
+                let cursor_frame = self.anim.is_visible(now).then(|| next_cursor_flip(now));
+                self.next_frame = animation_frame.into_iter().chain(cursor_frame).min();
             }
         }
         if !self.removed_display.is_empty()
@@ -584,6 +592,7 @@ impl App {
             open: self.anim.open_fraction(now),
             height: self.anim.height(now),
             text_alpha: self.anim.text_alpha(now),
+            cursor_visible: cursor_visible(now),
         });
         let expansion = self.form_anim.expansion(now);
         let closing = self.form_anim.is_closing(now);

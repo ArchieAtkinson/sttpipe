@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use sttpipe_overlay::anim::{DraftAnimation, FormAnimation, FRAME_INTERVAL};
-use sttpipe_overlay::draft::{draft_box_height, draft_layout, DraftGate, DraftRender};
+use sttpipe_overlay::draft::{
+    cursor_on_phase, draft_box_height, draft_layout, DraftGate, DraftRender,
+};
 use sttpipe_overlay::draw::{render_overlay, OverlayFonts};
 use sttpipe_overlay::layout::{
     draft_card_reserved, layout_overlay_animated, stable_handle_size, DRAFT_MAX_WIDTH,
@@ -128,6 +130,7 @@ impl FrameRenderer {
             open: draft_paint.open,
             height: draft_paint.height,
             text_alpha: draft_paint.text_alpha,
+            cursor_visible: cursor_on_phase(time_ms),
         });
 
         let row_width = inline_row_width(&self.fonts.ui, &panel.items);

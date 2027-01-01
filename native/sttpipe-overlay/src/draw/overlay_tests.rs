@@ -727,6 +727,7 @@ fn draft_block_grows_panel_and_render_preview_png() {
         open: 1.0,
         height: draft_height,
         text_alpha: 1.0,
+        cursor_visible: false,
     };
     let mut pixmap = Pixmap::new(width, height).unwrap();
     render_overlay(
@@ -801,6 +802,7 @@ fn clipped_draft_fade_stays_inside_rounded_card() {
         open: 1.0,
         height: draft_height,
         text_alpha: 1.0,
+        cursor_visible: false,
     };
     let mut pixmap = Pixmap::new(width, height).unwrap();
     render_overlay(
@@ -850,6 +852,7 @@ fn empty_recording_card_draws_a_blank_box() {
         open: 1.0,
         height: draft_box_height(1),
         text_alpha: 0.0,
+        cursor_visible: false,
     };
     render_overlay(
         &mut pixmap,
@@ -868,5 +871,178 @@ fn empty_recording_card_draws_a_blank_box() {
     assert!(
         inside[3] > 200,
         "an empty recording card should still draw its frame: {inside:?}"
+    );
+}
+
+#[test]
+fn draft_cursor_bar_is_painted_only_when_visible() {
+    let fonts = OverlayFonts::load().unwrap();
+    let items = parse_overlay_items(&["state".to_string(), "draft".to_string()]).items;
+    let snapshot = snapshot_from_reply(&json!({
+        "ok": true,
+        "state": "recording",
+        "tag": "prose",
+        "input_level": 0.3,
+        "display": {},
+        "draft": {
+            "text": "Hello cursor",
+            "preview": "",
+            "tentative": ""
+        }
+    }));
+    let panel = build_panel(&snapshot, &items);
+    let row_width = inline_row_width(&fonts.ui, &panel.items);
+    let overlay_layout = test_layout(row_width, true);
+    let (width, height) = overlay_layout.surface_size;
+    let layout = draft_layout(
+        &fonts.draft,
+        panel.draft.as_ref().unwrap(),
+        DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0,
+    );
+    let draft_height = draft_box_height(layout.lines.len().max(1));
+    let render = |cursor_visible: bool| {
+        let mut pixmap = Pixmap::new(width, height).unwrap();
+        let draft = DraftRender {
+            layout: &layout,
+            open: 1.0,
+            height: draft_height,
+            text_alpha: 1.0,
+            cursor_visible,
+        };
+        render_overlay(
+            &mut pixmap,
+            &fonts,
+            &panel,
+            Some(&draft),
+            &overlay_layout,
+            1.0,
+            1.0,
+            false,
+        );
+        pixmap
+    };
+    let hidden = render(false);
+    let shown = render(true);
+
+    let card = overlay_layout.card_rect.unwrap();
+    let target_width = (DRAFT_MAX_WIDTH as f32)
+        .max(row_width)
+        .min(card.width as f32);
+    let card_x = card.x as f32 + card.width as f32 / 2.0 - target_width / 2.0;
+    let card_y = match overlay_layout.placement {
+        DraftPlacement::Above => card.y as f32 + card.height as f32 - draft_height,
+        DraftPlacement::Below => card.y as f32,
+    };
+    let last_line = layout.lines.last().unwrap();
+    let end_x = card_x
+        + SIDE_PADDING
+        + last_line
+            .spans
+            .iter()
+            .map(|span| text_width(&fonts.draft, &span.text, DRAFT_FONT_PX))
+            .sum::<f32>();
+    let center_y =
+        card_y + DRAFT_PADDING_TOP + (layout.lines.len() as f32 - 1.0 + 0.5) * DRAFT_LINE_HEIGHT;
+    let band_x0 = end_x.floor() as u32;
+    let band_x1 = (end_x + CURSOR_WIDTH).ceil() as u32;
+    let band_y0 = (center_y - CURSOR_HEIGHT / 2.0).floor() as u32;
+    let band_y1 = (center_y + CURSOR_HEIGHT / 2.0).ceil() as u32;
+
+    let mut shown_lit = false;
+    let mut hidden_lit = false;
+    for y in band_y0..band_y1 {
+        for x in band_x0..band_x1 {
+            let off = pixel(&hidden, x, y);
+            let on = pixel(&shown, x, y);
+            let off_sum: u32 = off[..3].iter().map(|c| *c as u32).sum();
+            let on_sum: u32 = on[..3].iter().map(|c| *c as u32).sum();
+            if on_sum > off_sum + 60 {
+                shown_lit = true;
+            }
+            if off_sum > 150 {
+                hidden_lit = true;
+            }
+        }
+    }
+    assert!(
+        shown_lit,
+        "cursor bar should be lit when cursor_visible is true"
+    );
+    assert!(!hidden_lit, "cursor bar area should be dark when hidden");
+}
+
+#[test]
+fn empty_draft_cursor_sits_at_text_start_on_line_zero() {
+    let fonts = OverlayFonts::load().unwrap();
+    let items = parse_overlay_items(&["state".to_string(), "draft".to_string()]).items;
+    let snapshot = snapshot_from_reply(&json!({
+        "ok": true,
+        "state": "recording",
+        "tag": "prose",
+        "input_level": 0.0,
+        "display": {}
+    }));
+    let panel = build_panel(&snapshot, &items);
+    let row_width = inline_row_width(&fonts.ui, &panel.items);
+    let overlay_layout = test_layout(row_width, true);
+    let (width, height) = overlay_layout.surface_size;
+    let layout = DraftLayout {
+        lines: Vec::new(),
+        clipped: false,
+    };
+    let draft_height = draft_box_height(1);
+    let render = |cursor_visible: bool| {
+        let mut pixmap = Pixmap::new(width, height).unwrap();
+        let draft = DraftRender {
+            layout: &layout,
+            open: 1.0,
+            height: draft_height,
+            text_alpha: 1.0,
+            cursor_visible,
+        };
+        render_overlay(
+            &mut pixmap,
+            &fonts,
+            &panel,
+            Some(&draft),
+            &overlay_layout,
+            1.0,
+            1.0,
+            false,
+        );
+        pixmap
+    };
+    let hidden = render(false);
+    let shown = render(true);
+    let card = overlay_layout.card_rect.unwrap();
+    let target_width = (DRAFT_MAX_WIDTH as f32)
+        .max(row_width)
+        .min(card.width as f32);
+    let card_x = card.x as f32 + card.width as f32 / 2.0 - target_width / 2.0;
+    let card_y = match overlay_layout.placement {
+        DraftPlacement::Above => card.y as f32 + card.height as f32 - draft_height,
+        DraftPlacement::Below => card.y as f32,
+    };
+    let end_x = card_x + SIDE_PADDING;
+    let center_y = card_y + DRAFT_PADDING_TOP + 0.5 * DRAFT_LINE_HEIGHT;
+    let band_x0 = end_x.floor() as u32;
+    let band_x1 = (end_x + CURSOR_WIDTH).ceil() as u32;
+    let band_y0 = (center_y - CURSOR_HEIGHT / 2.0).floor() as u32;
+    let band_y1 = (center_y + CURSOR_HEIGHT / 2.0).ceil() as u32;
+    let mut shown_lit = false;
+    for y in band_y0..band_y1 {
+        for x in band_x0..band_x1 {
+            let off = pixel(&hidden, x, y);
+            let on = pixel(&shown, x, y);
+            let off_sum: u32 = off[..3].iter().map(|c| *c as u32).sum();
+            let on_sum: u32 = on[..3].iter().map(|c| *c as u32).sum();
+            if on_sum > off_sum + 60 {
+                shown_lit = true;
+            }
+        }
+    }
+    assert!(
+        shown_lit,
+        "empty card cursor should be lit at the text start on line zero"
     );
 }

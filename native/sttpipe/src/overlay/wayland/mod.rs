@@ -18,7 +18,9 @@ use std::os::fd::AsRawFd;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use sttpipe_overlay::anim::{DraftAnimation, FormAnimation, FRAME_INTERVAL};
-use sttpipe_overlay::draft::{draft_box_height, draft_layout, DraftGate, DraftRender};
+use sttpipe_overlay::draft::{
+    cursor_visible, draft_box_height, draft_layout, next_cursor_flip, DraftGate, DraftRender,
+};
 use sttpipe_overlay::drag::{
     apply_absolute_drag_motion, apply_relative_drag_motion, clear_pointer_interaction, drag_mode,
     finish_active_drag, DragMode, DragState,
@@ -419,6 +421,7 @@ impl App {
             open: self.anim.open_fraction(now),
             height: self.anim.height(now),
             text_alpha: self.anim.text_alpha(now),
+            cursor_visible: cursor_visible(now),
         });
         let expansion = self.form_anim.expansion(now);
         let closing = self.form_anim.is_closing(now);
@@ -667,8 +670,11 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
                 } else if app.shown_draft.is_some() {
                     app.anim.update(false, 0.0, now);
                 }
-                app.next_frame = (app.anim.is_animating(now) || app.form_anim.is_animating(now))
-                    .then_some(now + FRAME_INTERVAL);
+                let animation_frame = (app.anim.is_animating(now)
+                    || app.form_anim.is_animating(now))
+                .then_some(now + FRAME_INTERVAL);
+                let cursor_frame = app.anim.is_visible(now).then(|| next_cursor_flip(now));
+                app.next_frame = animation_frame.into_iter().chain(cursor_frame).min();
                 app.panel = panel;
                 app.form = form;
                 app.snapshot = fetched;
@@ -681,8 +687,11 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
         if let Some(frame_at) = app.next_frame {
             if now >= frame_at {
                 app.needs_redraw = true;
-                app.next_frame = (app.anim.is_animating(now) || app.form_anim.is_animating(now))
-                    .then_some(now + FRAME_INTERVAL);
+                let animation_frame = (app.anim.is_animating(now)
+                    || app.form_anim.is_animating(now))
+                .then_some(now + FRAME_INTERVAL);
+                let cursor_frame = app.anim.is_visible(now).then(|| next_cursor_flip(now));
+                app.next_frame = animation_frame.into_iter().chain(cursor_frame).min();
             }
         }
         if !app.removed_display.is_empty()

@@ -1,6 +1,39 @@
 use crate::metrics::{text_width, MUTED_TEXT_COLOR, TEXT_COLOR};
 use crate::model::DraftView;
 use fontdue::Font;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+pub const CURSOR_BLINK_PERIOD_MS: u64 = 530;
+pub const CURSOR_WIDTH: f32 = 2.0;
+pub const CURSOR_HEIGHT: f32 = DRAFT_FONT_PX;
+pub const CURSOR_RADIUS: f32 = CURSOR_WIDTH / 2.0;
+
+fn cursor_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn cursor_elapsed_ms(now: Instant) -> u64 {
+    now.saturating_duration_since(cursor_epoch())
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+pub fn cursor_on_phase(ms: u64) -> bool {
+    (ms / CURSOR_BLINK_PERIOD_MS) % 2 == 0
+}
+
+pub fn cursor_visible(now: Instant) -> bool {
+    cursor_on_phase(cursor_elapsed_ms(now))
+}
+
+pub fn next_cursor_flip(now: Instant) -> Instant {
+    let elapsed = cursor_elapsed_ms(now);
+    let remainder = elapsed % CURSOR_BLINK_PERIOD_MS;
+    let delta = CURSOR_BLINK_PERIOD_MS - remainder;
+    now + Duration::from_millis(delta)
+}
 
 pub(crate) const DRAFT_FONT_PX: f32 = 15.0;
 pub(crate) const DRAFT_LINE_HEIGHT: f32 = 22.0;
@@ -32,6 +65,7 @@ pub struct DraftRender<'a> {
     pub open: f32,
     pub height: f32,
     pub text_alpha: f32,
+    pub cursor_visible: bool,
 }
 
 #[derive(Default)]
@@ -249,6 +283,7 @@ mod tests {
     use crate::layout::DRAFT_MAX_WIDTH;
     use crate::metrics::SIDE_PADDING;
     use fontdue::FontSettings;
+    use std::time::{Duration, Instant};
 
     fn draft_view(text: &str, preview: &str, tentative: &str) -> DraftView {
         DraftView {
@@ -339,6 +374,38 @@ mod tests {
         assert!(layout.lines.len() > 1);
         let combined: String = layout.lines.iter().map(line_text).collect();
         assert_eq!(combined, "hi supercalifragilistic");
+    }
+
+    #[test]
+    fn cursor_blinks_hard_on_and_off_each_period() {
+        assert!(cursor_on_phase(0));
+        assert!(cursor_on_phase(CURSOR_BLINK_PERIOD_MS - 1));
+        assert!(!cursor_on_phase(CURSOR_BLINK_PERIOD_MS));
+        assert!(!cursor_on_phase(CURSOR_BLINK_PERIOD_MS * 2 - 1));
+        assert!(cursor_on_phase(CURSOR_BLINK_PERIOD_MS * 2));
+    }
+
+    #[test]
+    fn next_cursor_flip_lands_on_the_next_boundary_and_skips_the_current_one() {
+        // Anchor the cursor clock before capturing `now` so `now` is on its origin.
+        let _ = cursor_visible(Instant::now());
+        let now = Instant::now();
+        let first = next_cursor_flip(now);
+        assert!(first > now, "flip must be strictly after now");
+        assert!(
+            first.saturating_duration_since(now) <= Duration::from_millis(CURSOR_BLINK_PERIOD_MS),
+            "flip must be at most one period away"
+        );
+        assert_ne!(cursor_visible(first), cursor_visible(now));
+        assert_eq!(
+            cursor_visible(first + Duration::from_millis(CURSOR_BLINK_PERIOD_MS - 1)),
+            cursor_visible(first)
+        );
+        let second = next_cursor_flip(first);
+        assert_eq!(
+            second,
+            first + Duration::from_millis(CURSOR_BLINK_PERIOD_MS)
+        );
     }
 
     #[test]
