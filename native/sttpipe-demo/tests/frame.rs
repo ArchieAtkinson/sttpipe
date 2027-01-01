@@ -61,7 +61,7 @@ fn recording_expands_the_real_overlay_and_stopping_collapses_it() {
         changed_pixels(&idle, &recording, 0, 70) > 500,
         "the recording pill should occupy visibly more pixels than the idle dot"
     );
-    assert_eq!(changed_pixels(&recording, &stopped, 0, 70) > 500, true);
+    assert!(changed_pixels(&recording, &stopped, 0, 70) > 500);
     assert_eq!(
         idle.data(),
         stopped.data(),
