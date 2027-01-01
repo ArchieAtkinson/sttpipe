@@ -49,8 +49,8 @@
           doCheck = false;
           installPhase = ''
             runHook preInstall
-            install -Dm755 target/release/sttpipe $out/bin/sttpipe
-            install -Dm755 target/release/sttpipe-worker $out/bin/sttpipe-worker
+            install -Dm755 native/target/release/sttpipe $out/bin/sttpipe
+            install -Dm755 native/target/release/sttpipe-worker $out/bin/sttpipe-worker
             runHook postInstall
           '';
         };
