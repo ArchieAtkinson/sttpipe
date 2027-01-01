@@ -2,6 +2,19 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use voice_bridge_toolkit::display::DisplayPrimitive;
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DraftView {
+    pub text: String,
+    pub preview: String,
+    pub tentative: String,
+}
+
+impl DraftView {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.preview.is_empty() && self.tentative.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlaySnapshot {
     pub connected: bool,
@@ -12,6 +25,7 @@ pub struct OverlaySnapshot {
     pub tag: Option<String>,
     pub input_level: f32,
     pub display: BTreeMap<String, DisplayPrimitive>,
+    pub draft: Option<DraftView>,
 }
 
 impl OverlaySnapshot {
@@ -22,6 +36,7 @@ impl OverlaySnapshot {
             tag: None,
             input_level: 0.0,
             display: BTreeMap::new(),
+            draft: None,
         }
     }
 }
@@ -99,7 +114,20 @@ pub fn snapshot_from_reply(reply: &Value) -> OverlaySnapshot {
         tag,
         input_level: level(object.get("input_level")),
         display,
+        draft: parse_draft(object.get("draft")),
     }
+}
+
+fn parse_draft(raw: Option<&Value>) -> Option<DraftView> {
+    let object = raw?.as_object()?;
+    let text = object.get("text")?.as_str()?;
+    let preview = object.get("preview").and_then(Value::as_str).unwrap_or("");
+    let tentative = object.get("tentative").and_then(Value::as_str).unwrap_or("");
+    Some(DraftView {
+        text: text.to_string(),
+        preview: preview.to_string(),
+        tentative: tentative.to_string(),
+    })
 }
 
 /// Parses a `display` query reply (`{"ok":true,"items":{...}}`).
@@ -115,6 +143,7 @@ pub fn display_items_from_reply(reply: &Value) -> Option<BTreeMap<String, Displa
 pub enum OverlayItem {
     State,
     Tag,
+    Draft,
     Plugin(String),
 }
 
@@ -142,8 +171,8 @@ fn is_plugin_key(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Resolves configured item names in order. Built-ins are `state` and `tag`;
-/// any other valid `<plugin>.<item>` name selects a plugin-published item.
+/// Resolves configured item names in order. Built-ins are `state`, `tag` and
+/// `draft`; any other valid `<plugin>.<item>` name selects a plugin-published item.
 /// Unknown names are returned in `skipped` so the overlay can log them once at
 /// startup, and they are not rendered.
 pub fn parse_overlay_items(names: &[String]) -> SelectedOverlayItems {
@@ -152,6 +181,7 @@ pub fn parse_overlay_items(names: &[String]) -> SelectedOverlayItems {
         match name.as_str() {
             "state" => selected.items.push(OverlayItem::State),
             "tag" => selected.items.push(OverlayItem::Tag),
+            "draft" => selected.items.push(OverlayItem::Draft),
             other if is_plugin_key(other) => selected
                 .items
                 .push(OverlayItem::Plugin(other.to_string())),
@@ -172,6 +202,7 @@ pub enum InlineItem {
 pub struct PanelModel {
     pub style: String,
     pub items: Vec<InlineItem>,
+    pub draft: Option<DraftView>,
 }
 
 fn state_label(connected: bool, state: &str) -> &'static str {
@@ -194,6 +225,7 @@ pub fn build_panel(snapshot: &OverlaySnapshot, items: &[OverlayItem]) -> PanelMo
         "offline".to_string()
     };
     let mut row = Vec::new();
+    let mut draft = None;
     for item in items {
         match item {
             OverlayItem::State => row.push(InlineItem::State {
@@ -207,6 +239,14 @@ pub fn build_panel(snapshot: &OverlaySnapshot, items: &[OverlayItem]) -> PanelMo
                     }
                 }
             }
+            OverlayItem::Draft => {
+                let active = snapshot.connected && snapshot.state == "recording";
+                match &snapshot.draft {
+                    Some(view) if !view.is_empty() => draft = Some(view.clone()),
+                    _ if active => draft = Some(DraftView::default()),
+                    _ => {}
+                }
+            }
             OverlayItem::Plugin(key) => {
                 if let Some(primitive) = snapshot.display.get(key) {
                     row.push(InlineItem::Plugin {
@@ -217,7 +257,11 @@ pub fn build_panel(snapshot: &OverlaySnapshot, items: &[OverlayItem]) -> PanelMo
             }
         }
     }
-    PanelModel { style, items: row }
+    PanelModel {
+        style,
+        items: row,
+        draft,
+    }
 }
 
 /// Resolves the `keybinds` item from the Niri config, falling back to the
@@ -264,6 +308,7 @@ mod tests {
                 tag: Some("thought".to_string()),
                 input_level: 0.5,
                 display: BTreeMap::new(),
+                draft: None,
             }
         );
 
@@ -663,5 +708,101 @@ mod tests {
         let snapshot = crate::overlay::client::fetch_snapshot(&socket, Duration::from_secs(1));
         second.join().unwrap();
         assert!(snapshot.connected);
+    }
+
+    #[test]
+    fn overlay_parses_draft_status_field() {
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.2,
+            "display": {},
+            "draft": {"text": "hello ", "preview": "world", "tentative": " again"}
+        }));
+        assert_eq!(
+            snapshot.draft,
+            Some(DraftView {
+                text: "hello ".to_string(),
+                preview: "world".to_string(),
+                tentative: " again".to_string(),
+            })
+        );
+        let empty = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": null,
+            "input_level": 0.0,
+            "display": {},
+            "draft": {"text": "", "preview": ""}
+        }));
+        assert_eq!(empty.draft, Some(DraftView::default()));
+        let without_field = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": null,
+            "input_level": 0.0,
+            "display": {}
+        }));
+        assert_eq!(without_field.draft, None);
+        let malformed = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": null,
+            "input_level": 0.0,
+            "display": {},
+            "draft": {"text": 3}
+        }));
+        assert_eq!(malformed.draft, None);
+    }
+
+    #[test]
+    fn overlay_draft_item_is_selected_and_skipped_when_empty() {
+        let selected = parse_overlay_items(&[
+            "state".to_string(),
+            "draft".to_string(),
+            "tag".to_string(),
+        ]);
+        assert_eq!(
+            selected.items,
+            vec![OverlayItem::State, OverlayItem::Draft, OverlayItem::Tag]
+        );
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.1,
+            "display": {},
+            "draft": {"text": "draft text ", "preview": "still speaking", "tentative": " more"}
+        }));
+        let panel = build_panel(&snapshot, &selected.items);
+        assert_eq!(
+            panel.draft,
+            Some(DraftView {
+                text: "draft text ".to_string(),
+                preview: "still speaking".to_string(),
+                tentative: " more".to_string(),
+            })
+        );
+        assert!(panel
+            .items
+            .iter()
+            .all(|item| !matches!(item, InlineItem::Tag { text } if text == "draft")));
+
+        let without_item = build_panel(
+            &snapshot,
+            &parse_overlay_items(&["state".to_string(), "tag".to_string()]).items,
+        );
+        assert_eq!(without_item.draft, None);
+
+        let empty = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": "prose",
+            "input_level": 0.0,
+            "display": {},
+            "draft": {"text": "", "preview": ""}
+        }));
+        assert_eq!(build_panel(&empty, &selected.items).draft, None);
     }
 }

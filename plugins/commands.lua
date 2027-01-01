@@ -9,6 +9,19 @@ local DEFAULT_PHRASES = {
   prose = { "norm", "text", "prose", "pros" },
   comment = { "note", "comment" },
   thought = { "thought", "think" },
+  delete_word = { "scratch that", "delete last word", "delete word" },
+  delete_word2 = { "delete last two words", "delete two words" },
+  delete_word3 = { "delete last three words", "delete three words" },
+  delete_sentence = { "delete last sentence", "delete sentence" },
+  delete_sentence2 = { "delete last two sentences", "delete two sentences" },
+  delete_sentence3 = { "delete last three sentences", "delete three sentences" },
+  delete_char = { "delete last character", "delete character" },
+  delete_paragraph = { "delete last paragraph", "delete paragraph", "drop paragraph" },
+  delete_segment = { "delete last segment", "delete segment", "delete last utterance" },
+  delete_all = { "delete everything", "clear draft", "clear everything", "erase draft", "wipe draft" },
+  accept_draft = { "send it", "send draft", "accept draft" },
+  discard_draft = { "discard draft", "drop draft" },
+  undo_draft = { "undo last", "undo draft" },
 }
 
 local ALLOWED_PHRASE_KEYS = {
@@ -17,6 +30,35 @@ local ALLOWED_PHRASE_KEYS = {
   prose = true,
   comment = true,
   thought = true,
+  delete_word = true,
+  delete_word2 = true,
+  delete_word3 = true,
+  delete_sentence = true,
+  delete_sentence2 = true,
+  delete_sentence3 = true,
+  delete_char = true,
+  delete_paragraph = true,
+  delete_segment = true,
+  delete_all = true,
+  accept_draft = true,
+  discard_draft = true,
+  undo_draft = true,
+}
+
+local DRAFT_COMMANDS = {
+  delete_word = { command = "draft.delete_word" },
+  delete_word2 = { command = "draft.delete_word", args = { count = "2" } },
+  delete_word3 = { command = "draft.delete_word", args = { count = "3" } },
+  delete_sentence = { command = "draft.delete_sentence" },
+  delete_sentence2 = { command = "draft.delete_sentence", args = { count = "2" } },
+  delete_sentence3 = { command = "draft.delete_sentence", args = { count = "3" } },
+  delete_char = { command = "draft.delete_char" },
+  delete_paragraph = { command = "draft.delete_paragraph" },
+  delete_segment = { command = "draft.delete_segment" },
+  delete_all = { command = "draft.delete_all" },
+  accept_draft = { command = "draft.accept" },
+  discard_draft = { command = "draft.discard" },
+  undo_draft = { command = "draft.undo" },
 }
 
 local function normalize(text)
@@ -212,6 +254,10 @@ local function command_action(command)
   if command == "paragraph" then
     return { op = "command", name = "end-paragraph", args = {} }
   end
+  local draft = DRAFT_COMMANDS[command]
+  if draft ~= nil then
+    return { op = "command", name = draft.command, args = draft.args or {} }
+  end
   return { op = "trigger", command = "tag", args = { name = command } }
 end
 
@@ -265,7 +311,7 @@ local function handle_token(token, normalized)
     drop_punctuation_segment = segment
     local creates_boundary = command == "marker"
       or command == "paragraph"
-      or command ~= token.tag
+      or (DRAFT_COMMANDS[command] == nil and command ~= token.tag)
     if creates_boundary then
       after_command = { segment = segment, flushes = 0, tokens = {} }
     end

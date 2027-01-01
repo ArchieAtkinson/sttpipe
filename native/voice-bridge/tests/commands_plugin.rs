@@ -463,3 +463,48 @@ fn validate_rejects_bad_commands_config() {
         );
     }
 }
+
+
+#[test]
+fn draft_phrase_sets_emit_draft_commands_with_counts() {
+    let cases: &[(&[&str], &str, Option<&str>)] = &[
+        (&["scratch", "that"], "draft.delete_word", None),
+        (&["delete", "last", "word"], "draft.delete_word", None),
+        (&["delete", "last", "two", "words"], "draft.delete_word", Some("2")),
+        (&["delete", "three", "words"], "draft.delete_word", Some("3")),
+        (&["delete", "last", "sentence"], "draft.delete_sentence", None),
+        (&["delete", "last", "two", "sentences"], "draft.delete_sentence", Some("2")),
+        (&["delete", "last", "three", "sentences"], "draft.delete_sentence", Some("3")),
+        (&["delete", "character"], "draft.delete_char", None),
+        (&["delete", "last", "paragraph"], "draft.delete_paragraph", None),
+        (&["delete", "last", "segment"], "draft.delete_segment", None),
+        (&["delete", "everything"], "draft.delete_all", None),
+        (&["clear", "draft"], "draft.delete_all", None),
+        (&["undo", "draft"], "draft.undo", None),
+        (&["send", "draft"], "draft.accept", None),
+        (&["drop", "draft"], "draft.discard", None),
+    ];
+    for (words, expected_name, count) in cases {
+        let dir = temp_dir(expected_name);
+        let mut parser = transformer(&dir, json!({}));
+        assert!(feed(&mut parser, "vex ", 0).tokens.is_empty());
+        let mut done = None;
+        for word in *words {
+            done = Some(feed(&mut parser, &format!("{word} "), 0));
+        }
+        let done = done.unwrap();
+        assert!(done.tokens.is_empty(), "phrase {words:?}");
+        let mut expected_args = empty_args();
+        if let Some(count) = count {
+            expected_args.insert("count".to_string(), json!(count));
+        }
+        assert_eq!(
+            done.actions,
+            vec![Action::Command {
+                name: expected_name.to_string(),
+                args: expected_args,
+            }],
+            "phrase {words:?}"
+        );
+    }
+}

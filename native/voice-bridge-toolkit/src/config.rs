@@ -1,3 +1,4 @@
+use crate::dictation::OutputMode;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -43,7 +44,7 @@ pub struct Config {
     pub stt_left_ms: i64,
     pub stt_chunk_ms: i64,
     pub stt_right_ms: i64,
-    pub stream_output: bool,
+    pub output_mode: OutputMode,
     pub overlay_items: Vec<String>,
     pub plugin_dir: PathBuf,
     pub plugins: Vec<String>,
@@ -307,7 +308,7 @@ fn default_config(env: &Env) -> Config {
         stt_left_ms: 5600,
         stt_chunk_ms: 1040,
         stt_right_ms: 1040,
-        stream_output: true,
+        output_mode: OutputMode::Stream,
         overlay_items: DEFAULT_OVERLAY_ITEMS.iter().map(|s| s.to_string()).collect(),
         plugin_dir: config_home.join("voice-bridge").join("plugins"),
         plugins: DEFAULT_PLUGINS.iter().map(|s| s.to_string()).collect(),
@@ -342,10 +343,12 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     let Some(data) = value.as_table() else {
         return Err(ConfigError("config root must be a table".to_string()));
     };
-    if data.contains_key("live_typing") {
-        return Err(ConfigError(
-            "live_typing was renamed to stream_output; use stream_output instead".to_string(),
-        ));
+    for legacy in ["live_typing", "stream_output"] {
+        if data.contains_key(legacy) {
+            return Err(ConfigError(format!(
+                "{legacy} was replaced by output_mode (\"stream\", \"segment\" or \"draft\"); use output_mode instead"
+            )));
+        }
     }
 
     for key in [
@@ -525,8 +528,17 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
             }
         }
     }
-    if let Some(value) = bool_field(data, "stream_output")? {
-        config.stream_output = value;
+    if let Some(value) = string_field(data, "output_mode")? {
+        config.output_mode = match value {
+            "stream" => OutputMode::Stream,
+            "segment" => OutputMode::Segment,
+            "draft" => OutputMode::Draft,
+            _ => {
+                return Err(ConfigError(
+                    "output_mode must be \"stream\", \"segment\" or \"draft\"".to_string(),
+                ))
+            }
+        };
     }
     if let Some(value) = bool_field(data, "stt_perf_log")? {
         config.stt_perf_log = value;
@@ -577,7 +589,7 @@ impl Config {
             "stt_left_ms": self.stt_left_ms,
             "stt_chunk_ms": self.stt_chunk_ms,
             "stt_right_ms": self.stt_right_ms,
-            "stream_output": self.stream_output,
+            "output_mode": self.output_mode.as_str(),
             "overlay_items": self.overlay_items,
             "plugin_dir": self.plugin_dir.to_string_lossy().into_owned(),
             "plugins": self.plugins,
@@ -608,7 +620,7 @@ impl Config {
             stt_right_ms: self.stt_right_ms,
             stt_backend: self.stt_backend.clone(),
             stt_perf_log: self.stt_perf_log,
-            stream_output: self.stream_output,
+            output_mode: self.output_mode,
         }
     }
 }
@@ -709,7 +721,7 @@ mod tests {
             (config.stt_left_ms, config.stt_chunk_ms, config.stt_right_ms),
             (5600, 1040, 1040)
         );
-        assert!(config.stream_output);
+        assert_eq!(config.output_mode, OutputMode::Stream);
         assert_eq!(
             config.overlay_items,
             vec![
@@ -732,7 +744,7 @@ mod tests {
              model_path = \"~/model.gguf\"\n\
              capture_target = \"alsa_input.usb-mic\"\n\
              player_cmd = [\"paplay\"]\n\
-             stream_output = true\n\
+             output_mode = \"draft\"\n\
              stt_stream_mode = \"buffered\"\n\
              stt_att_right = 13\n\
              stt_feed_ms = 80\n\
@@ -748,7 +760,7 @@ mod tests {
         assert_eq!(config.model_path, root.join("home").join("model.gguf"));
         assert_eq!(config.capture_target.as_deref(), Some("alsa_input.usb-mic"));
         assert_eq!(config.player_cmd, vec!["paplay".to_string()]);
-        assert!(config.stream_output);
+        assert_eq!(config.output_mode, OutputMode::Draft);
         assert_eq!(config.stt_stream_mode, "buffered");
         assert_eq!(config.stt_att_right, 13);
         assert_eq!(config.stt_feed_ms, 80);
@@ -1025,7 +1037,7 @@ mod tests {
             "stt_left_ms",
             "stt_chunk_ms",
             "stt_right_ms",
-            "stream_output",
+            "output_mode",
             "overlay_items",
             "plugin_dir",
             "plugins",
@@ -1047,7 +1059,7 @@ mod tests {
         );
         assert_eq!(view["player_cmd"], json!(["pw-play"]));
         assert_eq!(view["stt_stream_mode"], json!("cache_aware"));
-        assert_eq!(view["stream_output"], json!(true));
+        assert_eq!(view["output_mode"], json!("stream"));
     }
 
     #[test]
@@ -1139,13 +1151,25 @@ mod tests {
     }
 
     #[test]
-    fn old_live_typing_key_is_rejected_with_migration_hint() {
-        let root = temp_dir("live-typing");
+    fn legacy_output_keys_are_rejected_with_migration_hint() {
+        let root = temp_dir("legacy-output");
         let env = fixture(&root);
-        let path = write_config(&root, "live_typing = false\n");
+        for legacy in ["live_typing = false\n", "stream_output = false\n"] {
+            let path = write_config(&root, legacy);
+            let err = load_config(Some(&path), &env).unwrap_err();
+            let key = legacy.split(' ').next().unwrap();
+            assert!(err.0.contains(key), "{err}");
+            assert!(err.0.contains("output_mode"), "{err}");
+        }
+    }
+
+    #[test]
+    fn invalid_output_mode_rejected() {
+        let root = temp_dir("output-mode-invalid");
+        let env = fixture(&root);
+        let path = write_config(&root, "output_mode = \"nope\"\n");
         let err = load_config(Some(&path), &env).unwrap_err();
-        assert!(err.0.contains("live_typing"), "{err}");
-        assert!(err.0.contains("stream_output"), "{err}");
+        assert!(err.0.contains("output_mode"), "{err}");
     }
 
     #[test]

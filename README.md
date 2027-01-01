@@ -27,8 +27,8 @@ The binaries are at `native/target/release/voice-bridge` and `native/target/rele
 ```toml
 # optional: set only if the worker is not found automatically
 # stt_worker_bin = "/path/to/voice-bridge-stt-worker"
-# stream_output defaults to true; false types each segment only when it ends
-# stream_output = true
+# output_mode = "stream" (default), "segment" (type at segment end), or "draft" (hold in the notepad overlay)
+# output_mode = "stream"
 # optional: choose a PipeWire source instead of the default microphone
 # capture_target = "alsa_input.usb-your-mic"
 ```
@@ -115,7 +115,7 @@ I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue
 
 ### Streaming output and typing
 
-The STT worker streams append-only `committed` text and volatile `tentative` text. With `stream_output = true` (default), only committed extensions are typed as text grows; tentative text is never typed. At a segment boundary the remaining final suffix is typed, the wrapper is closed and the separator is added. With `stream_output = false`, text is typed only when each segment ends; formatters and transformers still run. The `helix` plugin types with `wtype` and does not send `Esc`, `Esc`, `i` first: leave Helix in insert mode at the caret where dictation should go. Queued text deltas are coalesced into one `wtype` call while preserving order around markers and boundaries. Each consumer plugin has its own serial worker, so capture and STT never wait for typing.
+The STT worker streams append-only `committed` text and volatile `tentative` text. With `output_mode = "stream"` (default), only committed extensions are typed as text grows; tentative text is never typed. At a segment boundary the remaining final suffix is typed, the wrapper is closed and the separator is added. With `output_mode = "segment"`, text is typed only when each segment ends; formatters and transformers still run. With `output_mode = "draft"`, finalized text is held in a draft buffer instead of being typed until you accept it (see [Draft mode](#draft-mode)). The `helix` plugin types with `wtype` and does not send `Esc`, `Esc`, `i` first: leave Helix in insert mode at the caret where dictation should go. Queued text deltas are coalesced into one `wtype` call while preserving order around markers and boundaries. Each consumer plugin has its own serial worker, so capture and STT never wait for typing.
 
 ### Markers and the marker log
 
@@ -182,6 +182,15 @@ Default vocabulary (case and surrounding punctuation ignored):
 | `vex norm` / `vex text` / `vex prose` / `vex pros` | sets tag to `prose` |
 | `vex note` / `vex comment` | sets tag to `comment` |
 | `vex thought` / `vex think` | sets tag to `thought` |
+| `vex scratch that` / `vex delete last word` / `vex delete word` | `draft.delete_word` (plus `delete last two/three words` count variants) |
+| `vex delete last sentence` / `vex delete last two/three sentences` | `draft.delete_sentence` |
+| `vex delete character` | `draft.delete_char` |
+| `vex delete last paragraph` / `vex delete paragraph` | `draft.delete_paragraph` |
+| `vex delete last segment` / `vex delete last utterance` | `draft.delete_segment` |
+| `vex delete everything` / `vex clear draft` / `vex wipe draft` | `draft.delete_all` |
+| `vex undo last` / `vex undo draft` | `draft.undo` |
+| `vex send draft` / `vex send it` / `vex accept draft` | `draft.accept` |
+| `vex discard draft` / `vex drop draft` | `draft.discard` |
 
 The short one-syllable words are the defaults; longer alternatives remain aliases. The guard may appear anywhere; only `guard + phrase` is consumed. Ordinary sentences pass through unchanged. On a prefix mismatch the held tokens are released in order; segment end (`flush`) releases held tokens without triggering. Override the guard or phrase lists under `[commands]`:
 
@@ -232,6 +241,7 @@ The panel renders a fixed set of items chosen by `overlay_items` in order. Defau
 
 - `state`: a recording dot plus `REC` (recording), `IDLE`, or `OFF` (offline/unreachable).
 - `tag`: the active tag (omitted when none is active).
+- `draft`: the draft notepad block (finalized draft text and the live preview), shown below the row only while it has content. Only useful with `output_mode = "draft"`.
 - `<plugin>.<item>`: a display item published by a plugin. The default `silence.speaking` is a light that is lit while you are talking and dim while silent; it is omitted outside recording. Missing or unpublished items are skipped.
 
 Unknown item names are skipped and logged once at startup. There is no stylesheet, script module, click handling or free-form bar configuration in this pass.
@@ -241,6 +251,21 @@ overlay_items = ["state", "tag", "silence.speaking"]
 ```
 
 For example, `overlay_items = ["state", "tag", "silence.speaking", "myplugin.status"]` adds a plugin item after the defaults. The available plugin display types are listed in [docs/api.md](docs/api.md#display-items).
+
+### Draft mode
+
+With `output_mode = "draft"`, tokens are processed live through the transformer/formatter pipeline (so spoken commands, tags and paragraph boundaries take effect as you speak), but formatted output is held in the toolkit's draft buffer instead of being typed into Helix. Add `"draft"` to `overlay_items` to show it; the panel keeps its compact pill and shows a separate wider draft box below it: finalized draft text, then the corrected committed text of the in-progress segment, then its tentative tail in a slightly dimmer shade. As the STT commits, the corrected committed text replaces the tentative tail and command words disappear from the preview; at segment end the final-pass text is used for the segment (for segments without transformer edits; final suffix corrections apply normally). The draft box appears as soon as the session starts (even before text arrives) and collapses back to the one-row strip when idle with no draft. The daemon logs `draft final pass: segment N streamed=... final=... changed=...` for each segment so the streamed vs final-pass text can be compared.
+
+Draft commands work through `voice-bridge command <name>` (and are mapped to spoken phrases by the opt-in `commands` plugin):
+
+- `draft.accept` — type the draft into the focused window immediately (through the normal output consumers, e.g. Helix) and clear it. Stopping a session with `session-toggle` does the same automatically.
+- `draft.discard` — drop the draft (including the active in-progress segment text).
+- `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all` (optional `count=N`, default 1) — delete from the end of the visible draft, spanning the active in-progress segment and earlier finalized segments. `delete_all` (also the `clear draft` phrase) empties everything without stopping the session.
+- `draft.undo` — restore the draft (finalized entries and active segment text) before the last edit.
+
+Spoken phrases added by `commands` (in addition to `scratch that`, `delete last word`, `delete last sentence`, `delete character`, `send draft`, `discard draft`, `undo draft`): `delete last two / three words`, `delete last two / three sentences`, `delete last paragraph`, `delete last segment`, `delete everything` / `clear draft`. Count phrases pass `count=2` or `count=3` to the matching `draft.delete_*` command.
+
+While recording, the draft is held and can be edited; `session-toggle` stop writes out whatever remains in the draft and clears it. Starting a session with an empty draft leaves nothing pending. Marker commands (`vex mark`, `command marker`) are held in the draft as `[Mn] ` at their position while `markdown` still allocates numbers and writes the marker log; in draft mode the `type_marker` action is not sent to Helix (no `[Mn] ` typing or jumplist step) and `helix` receives no marker insertion for it.
 
 ## CLI
 
@@ -279,7 +304,7 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 | `stt_backend` | `auto` | `auto`, `vulkan` or `cpu`. |
 | `stt_perf_log` | `false` | Log `stream perf:` lines. |
 | `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` | Buffered-mode geometry. |
-| `stream_output` | `true` | Emit committed text as segments grow; `false` emits at segment end. |
+| `output_mode` | `"stream"` | `"stream"` emits committed text as segments grow; `"segment"` emits final text at segment end; `"draft"` holds final text in the draft buffer until accepted. |
 | `overlay_items` | `["state", "tag", "silence.speaking"]` | Ordered overlay display items. |
 | `plugin_dir` | `$XDG_CONFIG_HOME/voice-bridge/plugins` | User plugin override directory. |
 | `plugins` | `["dictation", "markdown", "helix", "hooks", "cues", "silence"]` | Ordered plugin list; `plugins = []` disables all. |
@@ -288,7 +313,7 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 | `commands` | `{}` | Optional `guard` and `phrases` overrides for the `commands` plugin. |
 | `plugin_config` | `{}` | Per-plugin settings; sections for unloaded plugins are ignored. |
 
-`live_typing` was renamed to `stream_output`; a config that still sets `live_typing` is rejected at startup with a migration error.
+`live_typing` and `stream_output` were replaced by `output_mode`; a config that still sets either is rejected at startup with a migration error.
 
 Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by each loaded plugin. The bundled settings are `plugin_config.cues` (`tag_cues`), `plugin_config.silence` (`threshold`, `tick_ms`) and `plugin_config.pause` (`pause_ms`, `action`, `tag`, `emit_marker`). Unknown keys in a loaded plugin's section abort startup. `hooks` and `commands` are top-level tables for their plugins, not `plugin_config` sections.
 
@@ -296,8 +321,8 @@ Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by e
 
 - **Daemon status.** `voice-bridge serve` logs to stderr; `voice-bridge status` prints the current state and tag over the socket. Check the configured `socket_path` and that `serve` is actually running.
 - **Worker or model errors.** Look for `worker model ready: ...` on startup. Wrong model path or the wrong GGUF conversion produces a worker error and an error event/tone. `config.toml` (including `model_path`) is loaded once at `serve` startup; restart `serve` after changing it or after rebuilding. A healthy worker is reused across sessions and is restarted (reloading the model) only after a worker failure or stop timeout.
-- **No text is typed.** Check that `helix` is in `plugins`, `wtype` is on `PATH` (or `wtype_bin`), Helix is focused in insert mode at the caret, and `stream_output` matches what you expect. A `wtype` failure calls `vb.fail`, which ends the session with a plugin error.
-- **Streaming text is irreversible.** With `stream_output = true`, only the append-only committed prefix is typed. If the final segment text revises that prefix, voice-bridge does not repair Helix: it keeps already typed text, logs the divergence, emits an `stt-final` error event and plays the error tone. Set `stream_output = false` if your backend/preset revises final text; then the final text is typed once at segment end.
+- **No text is typed.** Check that `helix` is in `plugins`, `wtype` is on `PATH` (or `wtype_bin`), Helix is focused in insert mode at the caret, and `output_mode` matches what you expect (`"draft"` holds text until `draft.accept`). A `wtype` failure calls `vb.fail`, which ends the session with a plugin error.
+- **Streaming text is irreversible.** With `output_mode = "stream"`, only the append-only committed prefix is typed. If the final segment text revises that prefix, voice-bridge does not repair Helix: it keeps already typed text, logs the divergence, emits an `stt-final` error event and plays the error tone. Set `output_mode = "segment"` if your backend/preset revises final text; then the final text is typed once at segment end. Use `"draft"` to review or edit it before it is typed.
 - **English-only and accuracy.** The cache-aware live engine is English-only and has slightly lower accuracy than Parakeet Unified. Its committed text is final in Helix; it is not replaced by a later Parakeet pass.
 - **Focused window and caret.** All typing targets the focused window. Moving the caret mid-utterance moves subsequent text too. Do not press another dictation tool's hotkey during a session; both would record and type independently.
 - **Boundary timing.** Tag changes and boundaries land on 80 ms capture frames, so audio ownership has up to that quantisation plus PipeWire latency. A sentence already in flight may cross a late key.

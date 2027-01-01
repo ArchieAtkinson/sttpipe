@@ -68,6 +68,31 @@ pub enum SttStreamMode {
     Buffered,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    Stream,
+    Segment,
+    Draft,
+}
+
+impl OutputMode {
+    pub fn is_stream(self) -> bool {
+        self == Self::Stream
+    }
+
+    pub fn is_draft(self) -> bool {
+        self == Self::Draft
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::Segment => "segment",
+            Self::Draft => "draft",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
     pub socket_path: PathBuf,
@@ -83,7 +108,7 @@ pub struct CoreConfig {
     pub stt_right_ms: i64,
     pub stt_backend: String,
     pub stt_perf_log: bool,
-    pub stream_output: bool,
+    pub output_mode: OutputMode,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +133,25 @@ struct Segment {
     start_sample: i64,
     output: SegmentOutput,
     buffered: Vec<Token>,
+    transformer_touched: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum DraftEntry {
+    Text {
+        tag: Option<Tag>,
+        raw: String,
+        separator: String,
+    },
+    Literal {
+        text: String,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+struct DraftSnapshot {
+    entries: Vec<DraftEntry>,
+    active_raw: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,6 +223,10 @@ struct Inner {
     boundaries: VecDeque<Boundary>,
     final_tokens: Vec<(String, i64, i64)>,
     committed: String,
+    tentative: String,
+    draft: Vec<DraftEntry>,
+    draft_undo: Vec<DraftSnapshot>,
+    session_draft_finalized: usize,
     final_text: Option<String>,
     final_timings: Vec<(String, i64, i64)>,
     final_revised: bool,
@@ -277,6 +325,10 @@ impl Daemon {
             boundaries: VecDeque::new(),
             final_tokens: Vec::new(),
             committed: String::new(),
+            tentative: String::new(),
+            draft: Vec::new(),
+            draft_undo: Vec::new(),
+            session_draft_finalized: 0,
             final_text: None,
             final_timings: Vec::new(),
             final_revised: false,
@@ -402,11 +454,12 @@ impl Daemon {
                 } => Ok(()),
                 EngineEvent::Tokens {
                     committed,
+                    tentative,
                     timings,
                     final_text,
                     final_timings,
                     ..
-                } => inner.on_tokens(committed, timings, final_text, final_timings),
+                } => inner.on_tokens(committed, tentative, timings, final_text, final_timings),
                 EngineEvent::Level { level, at_sample } => {
                     inner.on_level(level, at_sample);
                     Ok(())
@@ -738,12 +791,26 @@ impl Daemon {
             };
             return self.tag(&tag_name);
         }
+        if name.starts_with("draft.") {
+            return self.draft_command(name, &args);
+        }
         let mut inner = self.lock();
         if inner.closed {
             return inner.reply(false, Some("daemon is closed"), Map::new());
         }
         inner.dispatch_command(name, args);
         inner.reply(true, None, Map::new())
+    }
+
+    fn draft_command(&self, name: &str, args: &Map<String, Value>) -> Value {
+        let mut inner = self.lock();
+        if inner.closed {
+            return inner.reply(false, Some("daemon is closed"), Map::new());
+        }
+        match inner.apply_draft_command(name, args) {
+            Ok(()) => inner.reply(true, None, Map::new()),
+            Err(error) => inner.reply(false, Some(&error), Map::new()),
+        }
     }
 
     pub fn apply_actions(&self, actions: Vec<Action>) {
@@ -809,6 +876,17 @@ impl Inner {
         let level = ((self.input_level as f64) * 1000.0).round() / 1000.0;
         reply.insert("input_level".to_string(), json!(level));
         reply.insert("display".to_string(), Value::Object(self.display.payload()));
+        if self.config.output_mode.is_draft() {
+            let (preview, tentative) = self.draft_preview_parts();
+            reply.insert(
+                "draft".to_string(),
+                json!({
+                    "text": self.draft_text(),
+                    "preview": preview,
+                    "tentative": tentative,
+                }),
+            );
+        }
         if let Some(error) = error {
             reply.insert("error".to_string(), Value::String(error.to_string()));
         }
@@ -816,6 +894,451 @@ impl Inner {
             reply.insert(key, value);
         }
         Value::Object(reply)
+    }
+
+    fn apply_draft_command(
+        &mut self,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<(), String> {
+        let count = match args.get("count") {
+            None | Some(Value::Null) => 1usize,
+            Some(Value::String(text)) => text.parse::<usize>().unwrap_or(0),
+            Some(Value::Number(number)) => number.as_u64().map(|n| n as usize).unwrap_or(0),
+            Some(_) => 0,
+        };
+        if count == 0 {
+            return Err("count must be a positive integer".to_string());
+        }
+        match name {
+            "draft.accept" => {
+                if self.draft_write_out() {
+                    (self.log)("draft accepted");
+                }
+            }
+            "draft.discard" => {
+                self.draft_clear_all();
+                self.draft_undo.clear();
+            }
+            "draft.undo" => {
+                if let Some(previous) = self.draft_undo.pop() {
+                    self.restore_draft_snapshot(previous);
+                }
+            }
+            "draft.delete_word"
+            | "draft.delete_sentence"
+            | "draft.delete_char"
+            | "draft.delete_paragraph"
+            | "draft.delete_segment"
+            | "draft.delete_all" => {
+                let before = self.draft_snapshot();
+                let changed = match name {
+                    "draft.delete_word" => self.draft_delete_words(count),
+                    "draft.delete_sentence" => self.draft_delete_sentences(count),
+                    "draft.delete_char" => self.draft_delete_chars(count),
+                    "draft.delete_paragraph" => self.draft_delete_paragraphs(count),
+                    "draft.delete_segment" => self.draft_delete_segments(count),
+                    _ => {
+                        self.draft_clear_all();
+                        self.draft_snapshot() != before
+                    }
+                };
+                if changed {
+                    if self.config.output_mode.is_draft() {
+                        if let Some(segment) = self.segment.as_mut() {
+                            segment.transformer_touched = true;
+                        }
+                    }
+                    self.draft_undo.push(before);
+                    if self.draft_undo.len() > 64 {
+                        self.draft_undo.remove(0);
+                    }
+                }
+            }
+            other => return Err(format!("unknown draft command: {other}")),
+        }
+        Ok(())
+    }
+
+    fn draft_active_raw(&self) -> Option<String> {
+        if !self.config.output_mode.is_draft() || self.state != RECORDING {
+            return None;
+        }
+        self.segment
+            .as_ref()
+            .map(|segment| segment.output.raw().to_string())
+    }
+
+    fn set_draft_active_raw(&mut self, raw: &str) {
+        if !self.config.output_mode.is_draft() || self.state != RECORDING {
+            return;
+        }
+        if let Some(segment) = self.segment.as_mut() {
+            segment.output.set_raw_for_draft(raw);
+        }
+    }
+
+    fn draft_snapshot(&self) -> DraftSnapshot {
+        DraftSnapshot {
+            entries: self.draft.clone(),
+            active_raw: self.draft_active_raw().unwrap_or_default(),
+        }
+    }
+
+    fn restore_draft_snapshot(&mut self, snapshot: DraftSnapshot) {
+        self.draft = snapshot.entries;
+        self.set_draft_active_raw(&snapshot.active_raw);
+    }
+
+    fn draft_format(&self, tag: &Option<Tag>, raw: &str, final_: bool) -> String {
+        let tag_name = tag.as_ref().map(|t| t.as_str()).unwrap_or("");
+        self.formatter
+            .format(tag_name, raw, final_)
+            .unwrap_or_else(|| raw.trim().to_string())
+    }
+
+    fn draft_text(&self) -> String {
+        let mut out = String::new();
+        for entry in &self.draft {
+            match entry {
+                DraftEntry::Text {
+                    tag,
+                    raw,
+                    separator,
+                } => {
+                    let formatted = self.draft_format(tag, raw, true);
+                    if !formatted.is_empty() {
+                        out.push_str(&formatted);
+                        out.push_str(separator);
+                    }
+                }
+                DraftEntry::Literal { text } => out.push_str(text),
+            }
+        }
+        out
+    }
+
+    fn draft_write_out(&mut self) -> bool {
+        let mut text = self.draft_text();
+        if let Some(raw) = self.draft_active_raw() {
+            if !raw.trim().is_empty() {
+                let tag = self.segment.as_ref().and_then(|segment| segment.tag.clone());
+                let formatted = self.draft_format(&tag, &raw, true);
+                if !formatted.is_empty() {
+                    if !text.is_empty() && !text.ends_with(|c: char| c.is_whitespace()) {
+                        text.push(' ');
+                    }
+                    text.push_str(&formatted);
+                }
+            }
+        }
+        self.set_draft_active_raw("");
+        self.draft.clear();
+        self.draft_undo.clear();
+        if text.is_empty() {
+            return false;
+        }
+        self.sink.output(OutputOp::Append {
+            segment: None,
+            text,
+        });
+        true
+    }
+
+    fn draft_preview_parts(&self) -> (String, String) {
+        if self.state != RECORDING {
+            return (String::new(), String::new());
+        }
+        let Some(segment) = self.segment.as_ref() else {
+            return (String::new(), String::new());
+        };
+        let processed = segment.output.raw().to_string();
+        if processed.trim().is_empty() && self.tentative.trim().is_empty() {
+            return (String::new(), String::new());
+        }
+        let committed = self.draft_format(&segment.tag, &processed, false);
+        if self.tentative.is_empty() {
+            return (committed, String::new());
+        }
+        let mut combined_raw = processed;
+        combined_raw.push_str(&self.tentative);
+        let combined = self.draft_format(&segment.tag, &combined_raw, false);
+        let suffix = combined
+            .strip_prefix(&committed)
+            .map(|rest| rest.to_string())
+            .unwrap_or_else(|| self.tentative.clone());
+        (committed, suffix)
+    }
+
+    fn draft_apply_final_revision(&mut self) {
+        if self.session_draft_finalized > 0 {
+            (self.log)("draft final revision skipped: earlier segments finalized");
+            return;
+        }
+        let Some(final_text) = self.final_text.clone() else {
+            return;
+        };
+        let touched = self
+            .segment
+            .as_ref()
+            .map(|segment| segment.transformer_touched)
+            .unwrap_or(false);
+        if touched {
+            (self.log)("draft final revision kept live text: transformer touched segment");
+            return;
+        }
+        let streamed = self
+            .segment
+            .as_ref()
+            .map(|segment| segment.output.raw().to_string())
+            .unwrap_or_default();
+        if let Some(segment) = self.segment.as_mut() {
+            segment.output.set_raw_for_draft(final_text.trim());
+        }
+        (self.log)(&format!(
+            "draft final pass applied: streamed={streamed:?} final={:?} changed={}",
+            final_text.trim(),
+            streamed.trim() != final_text.trim()
+        ));
+    }
+
+    fn strip_last_sentence(raw: &str) -> String {
+        let trimmed = raw.trim_end();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let ends_with_term = matches!(trimmed.as_bytes().last(), Some(b'.' | b'!' | b'?'));
+        let search_end = if ends_with_term {
+            trimmed.len().saturating_sub(1)
+        } else {
+            trimmed.len()
+        };
+        match trimmed[..search_end]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| matches!(ch, '.' | '!' | '?'))
+        {
+            Some((index, _)) => trimmed[..=index].to_string(),
+            None => String::new(),
+        }
+    }
+
+    fn draft_delete_chars(&mut self, mut count: usize) -> bool {
+        let before = self.draft_snapshot();
+        while count > 0 {
+            if self.config.output_mode.is_draft() && self.state == RECORDING {
+                if let Some(segment) = self.segment.as_mut() {
+                    let mut raw = segment.output.raw().to_string();
+                    if !raw.is_empty() {
+                        raw.pop();
+                        segment.output.set_raw_for_draft(&raw);
+                        count -= 1;
+                        continue;
+                    }
+                }
+            }
+            let Some(pos) = self.draft.iter().rposition(|entry| {
+                matches!(entry, DraftEntry::Text { .. } | DraftEntry::Literal { .. })
+            }) else {
+                break;
+            };
+            let remove = match &mut self.draft[pos] {
+                DraftEntry::Text { raw, .. } => {
+                    raw.pop();
+                    raw.is_empty()
+                }
+                DraftEntry::Literal { text } => {
+                    text.pop();
+                    text.is_empty()
+                }
+            };
+            if remove {
+                self.draft.remove(pos);
+            }
+            count -= 1;
+        }
+        self.draft_snapshot() != before
+    }
+
+    fn draft_delete_words(&mut self, count: usize) -> bool {
+        let before = self.draft_snapshot();
+        for _ in 0..count {
+            loop {
+                if self.config.output_mode.is_draft() && self.state == RECORDING {
+                    if let Some(segment) = self.segment.as_mut() {
+                        let original = segment.output.raw().to_string();
+                        let trimmed = original.trim_end().to_string();
+                        if trimmed.is_empty() {
+                            if !original.is_empty() {
+                                segment.output.set_raw_for_draft("");
+                            }
+                        } else {
+                            let cut = trimmed
+                                .char_indices()
+                                .rev()
+                                .find(|(_, ch)| ch.is_whitespace())
+                                .map(|(index, _)| index)
+                                .unwrap_or(0);
+                            let remaining = trimmed[..cut].trim_end().to_string();
+                            segment.output.set_raw_for_draft(&remaining);
+                            break;
+                        }
+                    }
+                }
+                let Some(pos) = self.draft.iter().rposition(|entry| {
+                    matches!(entry, DraftEntry::Text { .. } | DraftEntry::Literal { .. })
+                }) else {
+                    break;
+                };
+                let (remove, done) = match &mut self.draft[pos] {
+                    DraftEntry::Text { raw, .. } => {
+                        let trimmed = raw.trim_end().to_string();
+                        *raw = trimmed;
+                        if raw.is_empty() {
+                            (true, false)
+                        } else {
+                            let cut = raw
+                                .char_indices()
+                                .rev()
+                                .find(|(_, ch)| ch.is_whitespace())
+                                .map(|(index, _)| index)
+                                .unwrap_or(0);
+                            let remaining = raw[..cut].trim_end().to_string();
+                            *raw = remaining;
+                            (raw.is_empty(), true)
+                        }
+                    }
+                    DraftEntry::Literal { text } => {
+                        let trimmed = text.trim_end().to_string();
+                        *text = trimmed;
+                        if text.is_empty() {
+                            (true, false)
+                        } else {
+                            (true, true)
+                        }
+                    }
+                };
+                if remove {
+                    self.draft.remove(pos);
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        self.draft_snapshot() != before
+    }
+
+    fn draft_delete_sentences(&mut self, count: usize) -> bool {
+        let before = self.draft_snapshot();
+        for _ in 0..count {
+            loop {
+                if self.config.output_mode.is_draft() && self.state == RECORDING {
+                    if let Some(segment) = self.segment.as_mut() {
+                        let original = segment.output.raw().to_string();
+                        let trimmed = original.trim_end().to_string();
+                        if trimmed.is_empty() {
+                            if !original.is_empty() {
+                                segment.output.set_raw_for_draft("");
+                            }
+                        } else {
+                            let remaining = Self::strip_last_sentence(&trimmed);
+                            segment.output.set_raw_for_draft(&remaining);
+                            break;
+                        }
+                    }
+                }
+                let Some(pos) = self.draft.iter().rposition(|entry| {
+                    matches!(entry, DraftEntry::Text { .. } | DraftEntry::Literal { .. })
+                }) else {
+                    break;
+                };
+                let (remove, done) = match &mut self.draft[pos] {
+                    DraftEntry::Text { raw, .. } => {
+                        let trimmed = raw.trim_end().to_string();
+                        *raw = trimmed;
+                        if raw.is_empty() {
+                            (true, false)
+                        } else {
+                            let remaining = Self::strip_last_sentence(raw);
+                            *raw = remaining;
+                            (raw.is_empty(), true)
+                        }
+                    }
+                    DraftEntry::Literal { .. } => (true, true),
+                };
+                if remove {
+                    self.draft.remove(pos);
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        self.draft_snapshot() != before
+    }
+
+    fn draft_delete_paragraphs(&mut self, count: usize) -> bool {
+        let before = self.draft_snapshot();
+        for _ in 0..count {
+            let mut changed = false;
+            if let Some(raw) = self.draft_active_raw() {
+                if !raw.is_empty() {
+                    self.set_draft_active_raw("");
+                    changed = true;
+                }
+            }
+            loop {
+                let pop = match self.draft.last() {
+                    Some(DraftEntry::Literal { .. }) => true,
+                    Some(DraftEntry::Text { separator, .. }) if separator != "\n\n" => true,
+                    _ => false,
+                };
+                if !pop {
+                    break;
+                }
+                self.draft.pop();
+                changed = true;
+            }
+            if !changed {
+                if matches!(
+                    self.draft.last(),
+                    Some(DraftEntry::Text { separator, .. }) if separator == "\n\n"
+                ) {
+                    self.draft.pop();
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.draft_snapshot() != before
+    }
+
+    fn draft_delete_segments(&mut self, count: usize) -> bool {
+        let before = self.draft_snapshot();
+        for _ in 0..count {
+            let mut did = false;
+            if let Some(raw) = self.draft_active_raw() {
+                if !raw.is_empty() {
+                    self.set_draft_active_raw("");
+                    did = true;
+                }
+            }
+            if !did && self.draft.pop().is_some() {
+                did = true;
+            }
+            if !did {
+                break;
+            }
+        }
+        self.draft_snapshot() != before
+    }
+
+    fn draft_clear_all(&mut self) {
+        self.draft.clear();
+        self.set_draft_active_raw("");
     }
 
     fn emit_event(&mut self, name: &str, at_sample: i64, data: Map<String, Value>) {
@@ -844,6 +1367,26 @@ impl Inner {
             ("args", Value::Object(args.clone())),
         ]);
         self.emit_event("command", at, data);
+        if name.starts_with("draft.") {
+            if let Err(error) = self.apply_draft_command(name, &args) {
+                (self.log)(&format!("draft command failed: {error}"));
+            }
+            return;
+        }
+        if self.config.output_mode.is_draft() && name == "type_marker" {
+            let number = args
+                .get("number")
+                .and_then(|value| match value {
+                    Value::Number(number) => number.as_u64(),
+                    Value::String(text) => text.parse::<u64>().ok(),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            self.draft.push(DraftEntry::Literal {
+                text: format!("[M{number}] "),
+            });
+            return;
+        }
         self.sink.output(OutputOp::Command {
             name: name.to_string(),
             args: Value::Object(args),
@@ -852,6 +1395,9 @@ impl Inner {
 
     fn emit_append(&mut self, segment: Option<u64>, text: &str) {
         if text.is_empty() {
+            return;
+        }
+        if self.config.output_mode.is_draft() && self.state == RECORDING {
             return;
         }
         self.sink.output(OutputOp::Append {
@@ -917,7 +1463,7 @@ impl Inner {
     }
 
     fn discard_pending_whitespace(&mut self) {
-        let stream_output = self.config.stream_output;
+        let stream_output = self.config.output_mode.is_stream();
         let Some(segment) = self.segment.as_mut() else {
             return;
         };
@@ -955,7 +1501,19 @@ impl Inner {
     }
 
     fn process_token_through_pipeline(&mut self, token: Token) -> Result<(), (String, ErrorSource)> {
+        let input_text = token.text.clone();
         let (out, actions) = self.pipeline.feed(token);
+        let touched = !actions.is_empty()
+            || out.len() != 1
+            || out
+                .first()
+                .map(|token| token.text != input_text)
+                .unwrap_or(false);
+        if touched {
+            if let Some(segment) = self.segment.as_mut() {
+                segment.transformer_touched = true;
+            }
+        }
         self.handle_pipeline_result(out, actions)
     }
 
@@ -1129,6 +1687,7 @@ impl Inner {
         self.boundaries.clear();
         self.final_tokens.clear();
         self.committed.clear();
+        self.tentative.clear();
         self.final_text = None;
         self.final_timings.clear();
         self.final_revised = false;
@@ -1146,6 +1705,7 @@ impl Inner {
     fn on_recording(&mut self) {
         self.session_generation = self.session_generation.wrapping_add(1);
         self.last_event_sample = 0;
+        self.session_draft_finalized = 0;
         self.startup_pending = true;
         self.deferred_events.clear();
         self.state = RECORDING.to_string();
@@ -1157,6 +1717,7 @@ impl Inner {
         self.boundaries.clear();
         self.final_tokens.clear();
         self.committed.clear();
+        self.tentative.clear();
         self.final_text = None;
         self.final_timings.clear();
         self.final_revised = false;
@@ -1172,6 +1733,7 @@ impl Inner {
             start_sample: 0,
             output: SegmentOutput::new(tag.clone(), self.formatter.clone()),
             buffered: Vec::new(),
+            transformer_touched: false,
         });
         self.publish_status();
         let data = value_map(vec![("tag", tag_value(&tag))]);
@@ -1217,10 +1779,12 @@ impl Inner {
     fn on_tokens(
         &mut self,
         committed: String,
+        tentative: String,
         timings: Vec<(String, i64, i64)>,
         final_text: Option<String>,
         final_timings: Vec<(String, i64, i64)>,
     ) -> Result<(), (String, ErrorSource)> {
+        self.tentative = tentative;
         let revised = final_text
             .as_ref()
             .map(|text| {
@@ -1231,7 +1795,7 @@ impl Inner {
         if let Some(text) = final_text {
             if revised {
                 self.final_revised = true;
-                if self.config.stream_output {
+                if self.config.output_mode.is_stream() {
                     let message =
                         "final text revised the typed prefix; leaving already typed text".to_string();
                     (self.log)(&message);
@@ -1247,7 +1811,7 @@ impl Inner {
             return Ok(());
         }
         if self.stopping {
-            if !(self.final_revised && !self.config.stream_output) {
+            if !(self.final_revised && self.config.output_mode == OutputMode::Segment) {
                 self.final_tokens.extend(timings);
             }
             return Ok(());
@@ -1285,7 +1849,7 @@ impl Inner {
             t0_sample: Some(t0),
             t1_sample: Some(t1),
         };
-        if !self.config.stream_output {
+        if self.config.output_mode == OutputMode::Segment {
             self.segment.as_mut().unwrap().buffered.push(token);
             return Ok(());
         }
@@ -1302,7 +1866,7 @@ impl Inner {
             self.stop_at = Some(self.sample);
         }
         let mut final_tokens = std::mem::take(&mut self.final_tokens);
-        if !self.config.stream_output && self.final_revised {
+        if self.config.output_mode == OutputMode::Segment && self.final_revised {
             let timings = std::mem::take(&mut self.final_timings);
             if let Some(segment) = self.segment.as_mut() {
                 let start = segment.start_sample;
@@ -1331,6 +1895,9 @@ impl Inner {
         for (text, t0, t1) in final_tokens {
             self.process_single_timing(text, t0, t1)?;
         }
+        if self.config.output_mode.is_draft() && self.final_revised {
+            self.draft_apply_final_revision();
+        }
         while let Some(boundary) = self.boundaries.pop_front() {
             self.complete_segment(&boundary, false)?;
         }
@@ -1346,7 +1913,11 @@ impl Inner {
         }
         self.buffering = false;
         self.pending_output = None;
+        if self.config.output_mode.is_draft() && self.draft_write_out() {
+            (self.log)("draft written on session stop");
+        }
         self.committed.clear();
+        self.tentative.clear();
         self.final_text = None;
         self.final_timings.clear();
         self.final_revised = false;
@@ -1363,7 +1934,7 @@ impl Inner {
         }
         let seg_id = self.segment.as_ref().unwrap().id;
         let prev_buffering = self.buffering;
-        if !self.config.stream_output && !prev_buffering {
+        if !self.config.output_mode.is_stream() && !prev_buffering {
             self.buffering = true;
         }
         let buffered = std::mem::take(&mut self.segment.as_mut().unwrap().buffered);
@@ -1387,7 +1958,27 @@ impl Inner {
         if content {
             pending.push_str(if boundary.paragraph_end { "\n\n" } else { " " });
         }
-        if !pending.is_empty() {
+        if self.config.output_mode.is_draft() {
+            let (seg_tag, seg_raw) = {
+                let segment = self.segment.as_ref().unwrap();
+                (segment.tag.clone(), segment.output.raw().trim().to_string())
+            };
+            if content && !seg_raw.is_empty() {
+                let separator = if boundary.paragraph_end { "\n\n" } else { " " };
+                self.draft.push(DraftEntry::Text {
+                    tag: seg_tag.clone(),
+                    raw: seg_raw.clone(),
+                    separator: separator.to_string(),
+                });
+                self.session_draft_finalized += 1;
+            }
+            let streamed = self.committed.trim().to_string();
+            (self.log)(&format!(
+                "draft final pass: segment {seg_id} streamed={streamed:?} final={seg_raw:?} changed={}",
+                streamed != seg_raw
+            ));
+            self.pending_output = None;
+        } else if !pending.is_empty() {
             self.emit_append(Some(seg_id), &pending);
         }
         let (seg_tag, seg_text) = {
@@ -1407,6 +1998,7 @@ impl Inner {
             self.boundaries.clear();
             self.final_tokens.clear();
             self.committed.clear();
+        self.tentative.clear();
             self.final_text = None;
             self.final_timings.clear();
             self.final_revised = false;
@@ -1441,6 +2033,7 @@ impl Inner {
             start_sample: boundary.at_sample,
             output: SegmentOutput::new(next_tag.clone(), self.formatter.clone()),
             buffered: Vec::new(),
+            transformer_touched: false,
         });
         self.buffering = prev_buffering;
         self.pending_output = None;
@@ -1490,6 +2083,7 @@ impl Inner {
         self.boundaries.clear();
         self.final_tokens.clear();
         self.committed.clear();
+        self.tentative.clear();
         self.final_text = None;
         self.final_timings.clear();
         self.final_revised = false;
@@ -1836,6 +2430,16 @@ mod tests {
             let segment = self.current();
             self.update_for(segment, committed, tokens);
         }
+        fn update_tentative(&self, committed: &str, tentative: &str) {
+            let segment = self.current();
+            let cb = self.callbacks();
+            (cb.on_update)(
+                segment,
+                committed.to_string(),
+                tentative.to_string(),
+                Vec::new(),
+            );
+        }
         fn final_for(&self, segment: u64, text: &str, tokens: Vec<SttToken>) {
             let cb = self.callbacks();
             (cb.on_final)(segment, text.to_string(), tokens);
@@ -1969,19 +2573,19 @@ mod tests {
     }
 
     fn make() -> Harness {
-        make_with(true, Vec::new(), |_| {})
+        make_with(OutputMode::Stream, Vec::new(), |_| {})
     }
 
     fn make_with<F: FnOnce(&mut CoreConfig)>(
-        stream_output: bool,
+        output_mode: OutputMode,
         plugins: Vec<Box<dyn Transformer>>,
         configure: F,
     ) -> Harness {
-        make_with_broadcaster(stream_output, plugins, configure, None)
+        make_with_broadcaster(output_mode, plugins, configure, None)
     }
 
     fn make_with_broadcaster<F: FnOnce(&mut CoreConfig)>(
-        stream_output: bool,
+        output_mode: OutputMode,
         plugins: Vec<Box<dyn Transformer>>,
         configure: F,
         broadcaster: Option<Arc<Broadcaster>>,
@@ -2000,7 +2604,7 @@ mod tests {
             stt_right_ms: 1040,
             stt_backend: "auto".to_string(),
             stt_perf_log: false,
-            stream_output,
+            output_mode,
         };
         configure(&mut config);
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2277,7 +2881,7 @@ mod tests {
 
     #[test]
     fn buffered_mode_geometry() {
-        let h = make_with(true, Vec::new(), |config| {
+        let h = make_with(OutputMode::Stream, Vec::new(), |config| {
             config.stt_stream_mode = SttStreamMode::Buffered;
         });
         h.start();
@@ -2292,7 +2896,7 @@ mod tests {
 
     #[test]
     fn audio_batched_to_feed_size() {
-        let h = make_with(true, Vec::new(), |config| {
+        let h = make_with(OutputMode::Stream, Vec::new(), |config| {
             config.stt_feed_ms = 160;
         });
         h.start();
@@ -2337,7 +2941,7 @@ mod tests {
 
     #[test]
     fn stream_output_off_types_at_final() {
-        let h = make_with(false, Vec::new(), |_| {});
+        let h = make_with(OutputMode::Segment, Vec::new(), |_| {});
         h.start();
         h.capture.emit(8000);
         h.stt.update("Hello");
@@ -2790,7 +3394,7 @@ mod tests {
 
     #[test]
     fn text_plugin_rewrites_live() {
-        let h = make_with(true, vec![Box::new(Upper)], |_| {});
+        let h = make_with(OutputMode::Stream, vec![Box::new(Upper)], |_| {});
         h.start();
         h.capture.emit(16000);
         h.stt.update("Hello world");
@@ -2802,7 +3406,7 @@ mod tests {
 
     #[test]
     fn stream_output_off_runs_plugins_on_final() {
-        let h = make_with(false, vec![Box::new(Upper)], |_| {});
+        let h = make_with(OutputMode::Segment, vec![Box::new(Upper)], |_| {});
         h.start();
         h.capture.emit(16000);
         h.stt.update("hello");
@@ -2816,7 +3420,7 @@ mod tests {
     #[test]
     fn failing_plugin_bypassed() {
         let (broken, _calls) = Broken::new();
-        let h = make_with(true, vec![broken], |_| {});
+        let h = make_with(OutputMode::Stream, vec![broken], |_| {});
         h.start();
         h.capture.emit(16000);
         h.stt.update("Hello");
@@ -2827,7 +3431,7 @@ mod tests {
     #[test]
     fn append_action_types_after_token() {
         let h = make_with(
-            true,
+            OutputMode::Stream,
             vec![Box::new(EchoThen {
                 action: Action::Append {
                     text: "!".to_string(),
@@ -2844,7 +3448,7 @@ mod tests {
     #[test]
     fn remove_action_backspaces() {
         let h = make_with(
-            true,
+            OutputMode::Stream,
             vec![Box::new(EchoThen {
                 action: Action::Remove { count: 2 },
             })],
@@ -2867,7 +3471,7 @@ mod tests {
     #[test]
     fn replace_action_deletes_then_inserts() {
         let h = make_with(
-            true,
+            OutputMode::Stream,
             vec![Box::new(EchoThen {
                 action: Action::Replace {
                     count: 2,
@@ -2893,7 +3497,7 @@ mod tests {
     #[test]
     fn remove_beyond_open_segment_ignored() {
         let h = make_with(
-            true,
+            OutputMode::Stream,
             vec![Box::new(EchoThen {
                 action: Action::Remove { count: 99 },
             })],
@@ -2910,7 +3514,7 @@ mod tests {
 
     #[test]
     fn trigger_action_runs_command() {
-        let h = make_with(true, vec![Box::new(ParserPlugin)], |_| {});
+        let h = make_with(OutputMode::Stream, vec![Box::new(ParserPlugin)], |_| {});
         h.start();
         h.capture.emit(8000);
         h.stt.update("marker ");
@@ -2929,7 +3533,7 @@ mod tests {
     #[test]
     fn command_action_dispatches_op() {
         let h = make_with(
-            true,
+            OutputMode::Stream,
             vec![Box::new(EchoThen {
                 action: Action::Command {
                     name: "jumplist".to_string(),
@@ -2973,7 +3577,7 @@ mod tests {
     #[test]
     fn final_append_before_finish_separator() {
         let h = make_with(
-            false,
+            OutputMode::Segment,
             vec![Box::new(EchoThen {
                 action: Action::Append {
                     text: "!".to_string(),
@@ -2998,7 +3602,7 @@ mod tests {
 
     #[test]
     fn final_result_tokens_before_actions() {
-        let h = make_with(false, vec![Box::new(WordActionPlugin)], |_| {});
+        let h = make_with(OutputMode::Segment, vec![Box::new(WordActionPlugin)], |_| {});
         h.start();
         h.capture.emit(16000);
         h.stt.update("one two");
@@ -3126,7 +3730,7 @@ mod tests {
 
     #[test]
     fn timeline_records_original_tokens_before_plugins() {
-        let h = make_with(true, vec![Box::new(Upper)], |_| {});
+        let h = make_with(OutputMode::Stream, vec![Box::new(Upper)], |_| {});
         h.start();
         h.capture.emit(8000);
         h.stt.update("Hello world");
@@ -3189,7 +3793,11 @@ mod tests {
                 ),
             ] {
                 let h = make_with(
-                    live,
+                    if live {
+                        OutputMode::Stream
+                    } else {
+                        OutputMode::Segment
+                    },
                     vec![Box::new(ConditionalAction {
                         needle: "last",
                         action,
@@ -3213,7 +3821,7 @@ mod tests {
     #[test]
     fn failed_text_plugin_stays_disabled_next_session() {
         let (broken, calls) = Broken::new();
-        let h = make_with(true, vec![broken], |_| {});
+        let h = make_with(OutputMode::Stream, vec![broken], |_| {});
         h.start();
         h.capture.emit(16000);
         h.stt.update("Hello");
@@ -3232,7 +3840,7 @@ mod tests {
     #[test]
     fn plugin_state_persists_across_sessions() {
         let (plugin, count) = CounterPlugin::new();
-        let h = make_with(true, vec![plugin], |_| {});
+        let h = make_with(OutputMode::Stream, vec![plugin], |_| {});
         h.start();
         h.capture.emit(16000);
         h.stt.update("a");
@@ -3364,7 +3972,7 @@ mod tests {
 
     #[test]
     fn stream_output_off_emits_at_segment_end() {
-        let h = make_with(false, Vec::new(), |_| {});
+        let h = make_with(OutputMode::Segment, Vec::new(), |_| {});
         h.start();
         h.capture.emit(8000);
         h.stt.update("Hello");
@@ -3461,7 +4069,7 @@ mod tests {
 
     #[test]
     fn stream_output_off_revision_types_final_text_once_without_error() {
-        let h = make_with(false, Vec::new(), |_| {});
+        let h = make_with(OutputMode::Segment, Vec::new(), |_| {});
         h.start();
         h.capture.emit(16000);
         h.stt.update("helo");
@@ -3483,7 +4091,7 @@ mod tests {
 
     #[test]
     fn stream_output_off_revision_does_not_duplicate_straddling_token() {
-        let h = make_with(false, Vec::new(), |_| {});
+        let h = make_with(OutputMode::Segment, Vec::new(), |_| {});
         h.start();
         h.capture.emit(8000);
         h.daemon.tag("prose");
@@ -3653,7 +4261,7 @@ mod tests {
     #[test]
     fn stalled_subscriber_does_not_block_recording() {
         let hub = Arc::new(Broadcaster::with_capacity(4));
-        let h = make_with_broadcaster(true, Vec::new(), |_| {}, Some(Arc::clone(&hub)));
+        let h = make_with_broadcaster(OutputMode::Stream, Vec::new(), |_| {}, Some(Arc::clone(&hub)));
         let dir = std::env::temp_dir().join(format!(
             "voice-bridge-stalled-{}-{}",
             std::process::id(),
@@ -4035,7 +4643,7 @@ mod tests {
             stt_right_ms: 1040,
             stt_backend: "auto".to_string(),
             stt_perf_log: false,
-            stream_output: true,
+            output_mode: config.output_mode,
         };
         let pipeline = TextPipeline::new(transformers, log.clone());
         let formatter: Arc<dyn Formatter> = Arc::new(FormatterChain::new(formatters));
@@ -4391,7 +4999,7 @@ mod tests {
             stt_right_ms: 1040,
             stt_backend: "auto".to_string(),
             stt_perf_log: false,
-            stream_output: true,
+            output_mode: OutputMode::Stream,
         };
         let pipeline = TextPipeline::new(transformers, log.clone());
         let formatter: Arc<dyn Formatter> =
@@ -4604,5 +5212,315 @@ mod tests {
         daemon.close();
         dispatcher.close();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn draft_mode_holds_output_and_writes_on_session_stop() {
+        let h = make_with(OutputMode::Draft, Vec::new(), |_| {});
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update_tentative("Hello", " world");
+        assert_eq!(h.rendered(), "");
+        let status = h.daemon.status();
+        assert_eq!(status["draft"]["text"], json!(""));
+        assert_eq!(status["draft"]["preview"], json!("Hello"));
+        assert_eq!(status["draft"]["tentative"], json!(" world"));
+        // Committed text grows and replaces the tentative tail.
+        h.stt.update_tentative("Hello world", " again");
+        let status = h.daemon.status();
+        assert_eq!(status["draft"]["preview"], json!("Hello world"));
+        assert_eq!(status["draft"]["tentative"], json!(" again"));
+        h.daemon.session_toggle();
+        h.stt.final_text("Hello world.");
+        assert_eq!(h.rendered(), "Hello world.\n\n");
+        let status = h.daemon.status();
+        assert_eq!(status["draft"]["text"], json!(""));
+        assert_eq!(status["draft"]["preview"], json!(""));
+        assert_eq!(status["draft"]["tentative"], json!(""));
+        assert!(h.log_contains("draft final pass: segment 0"));
+        assert!(h.log_contains("changed="));
+        assert!(h.log_contains("draft written on session stop"));
+        assert_eq!(h.ops().last(), Some(&OutputOp::Append {
+            segment: None,
+            text: "Hello world.\n\n".to_string(),
+        }));
+    }
+
+    #[test]
+    fn draft_edits_words_sentences_chars_undo_and_accept() {
+        let h = make_with(OutputMode::Draft, Vec::new(), |_| {});
+        h.start();
+        let draft = |h: &Harness| h.daemon.status()["draft"]["text"].clone();
+        {
+            let mut inner = h.daemon.inner.lock().unwrap();
+            inner.draft.push(DraftEntry::Text {
+                tag: Some(Tag::new("prose")),
+                raw: "One two. Three four".to_string(),
+                separator: "\n\n".to_string(),
+            });
+        }
+        h.daemon.command("draft.delete_word", Map::new());
+        assert_eq!(draft(&h), json!("One two. Three\n\n"));
+        h.daemon.command("draft.delete_sentence", Map::new());
+        assert_eq!(draft(&h), json!("One two.\n\n"));
+        h.daemon.command("draft.undo", Map::new());
+        assert_eq!(draft(&h), json!("One two. Three\n\n"));
+        h.daemon.command("draft.delete_char", Map::new());
+        assert_eq!(draft(&h), json!("One two. Thre\n\n"));
+        h.daemon.command("draft.undo", Map::new());
+        h.daemon.command("draft.delete_word", json!({"count": "2"}).as_object().unwrap().clone());
+        assert_eq!(draft(&h), json!("One\n\n"));
+        h.daemon.command("draft.accept", Map::new());
+        assert_eq!(draft(&h), json!(""));
+        assert_eq!(h.rendered(), "One\n\n");
+        assert!(h.log_contains("draft accepted"));
+        {
+            let mut inner = h.daemon.inner.lock().unwrap();
+            inner.draft.push(DraftEntry::Text {
+                tag: None,
+                raw: "gone".to_string(),
+                separator: " ".to_string(),
+            });
+        }
+        h.daemon.command("draft.discard", Map::new());
+        assert_eq!(draft(&h), json!(""));
+    }
+
+    #[test]
+    fn draft_formats_tags_and_reformats_after_edit() {
+        let h = make_with(OutputMode::Draft, Vec::new(), |_| {});
+        h.daemon.tag("thought");
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("idea");
+        h.daemon.session_toggle();
+        h.stt.final_text("idea");
+        assert_eq!(h.rendered(), "*idea*\n\n");
+        assert_eq!(h.daemon.status()["draft"]["text"], json!(""));
+        h.start();
+        {
+            let mut inner = h.daemon.inner.lock().unwrap();
+            inner.draft.push(DraftEntry::Text {
+                tag: Some(Tag::new("thought")),
+                raw: "edit me".to_string(),
+                separator: "\n\n".to_string(),
+            });
+        }
+        h.daemon.command("draft.delete_word", Map::new());
+        assert_eq!(h.daemon.status()["draft"]["text"], json!("*edit*\n\n"));
+        h.daemon.command("draft.delete_word", Map::new());
+        assert_eq!(h.daemon.status()["draft"]["text"], json!(""));
+    }
+
+    #[test]
+    fn draft_live_commands_use_bundled_plugins() {
+        let flow = make_plugin_flow(&[], |config| {
+            config.output_mode = OutputMode::Draft;
+            config.plugins = vec![
+                "dictation".to_string(),
+                "markdown".to_string(),
+                "commands".to_string(),
+            ];
+        });
+        flow.daemon.session_toggle();
+        flow.capture.emit(8000);
+        for chunk in [
+            "paragraph",
+            "paragraph vex",
+            "paragraph vex paragraph",
+            "paragraph vex paragraph vex",
+            "paragraph vex paragraph vex comment",
+            "paragraph vex paragraph vex comment test",
+        ] {
+            flow.stt.update(chunk);
+            flow.capture.emit(8000);
+            assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        }
+        let status = flow.daemon.status();
+        let draft = status["draft"]["text"].as_str().unwrap_or("");
+        let preview = status["draft"]["preview"].as_str().unwrap_or("");
+        assert_eq!(draft, "paragraph\n\n", "status={status}");
+        assert_eq!(preview, "<!-- test", "status={status}");
+        flow.daemon.session_toggle();
+        flow.stt.final_text("paragraph vex paragraph vex comment test");
+        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        assert_eq!(flow.daemon.status()["state"], json!("idle"));
+    }
+
+    #[test]
+    fn draft_marker_goes_into_draft_not_helix() {
+        let flow = make_plugin_flow(&[], |config| {
+            config.output_mode = OutputMode::Draft;
+            config.plugins = vec![
+                "dictation".to_string(),
+                "markdown".to_string(),
+                "commands".to_string(),
+            ];
+        });
+        flow.daemon.session_toggle();
+        flow.capture.emit(8000);
+        flow.stt.update("alpha");
+        flow.capture.emit(8000);
+        flow.stt.update("alpha vex mark");
+        flow.capture.emit(8000);
+        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        flow.capture.emit(8000);
+        flow.stt.update("alpha vex mark beta");
+        flow.capture.emit(8000);
+        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        let status = flow.daemon.status();
+        let draft = status["draft"]["text"].as_str().unwrap_or("");
+        let preview = status["draft"]["preview"].as_str().unwrap_or("");
+        eprintln!("marker draft status: {status}");
+        assert!(draft.contains("[M1] "), "status={status}");
+        assert!(preview.contains("beta"), "status={status}");
+        flow.daemon.session_toggle();
+        flow.stt.final_text("alpha vex mark beta");
+        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn draft_voice_delete_and_undo_edit_active_segment() {
+        let flow = make_plugin_flow(&[], |config| {
+            config.output_mode = OutputMode::Draft;
+            config.plugins = vec![
+                "dictation".to_string(),
+                "markdown".to_string(),
+                "commands".to_string(),
+            ];
+        });
+        flow.daemon.session_toggle();
+        flow.capture.emit(8000);
+        for chunk in [
+            "alpha",
+            "alpha beta",
+            "alpha beta gamma",
+            "alpha beta gamma vex",
+            "alpha beta gamma vex delete",
+            "alpha beta gamma vex delete last",
+            "alpha beta gamma vex delete last word",
+        ] {
+            flow.stt.update(chunk);
+            flow.capture.emit(8000);
+            assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        }
+        let preview = |flow: &PluginFlow| {
+            flow.daemon.status()["draft"]["preview"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        };
+        assert_eq!(preview(&flow), "alpha beta", "after delete last word");
+        for chunk in [
+            "alpha beta gamma vex delete last word vex",
+            "alpha beta gamma vex delete last word vex delete",
+            "alpha beta gamma vex delete last word vex delete last",
+            "alpha beta gamma vex delete last word vex delete last two",
+            "alpha beta gamma vex delete last word vex delete last two words",
+        ] {
+            flow.stt.update(chunk);
+            flow.capture.emit(8000);
+            assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        }
+        assert_eq!(preview(&flow), "", "after delete last two words");
+        for chunk in [
+            "alpha beta gamma vex delete last word vex delete last two words vex",
+            "alpha beta gamma vex delete last word vex delete last two words vex undo",
+            "alpha beta gamma vex delete last word vex delete last two words vex undo last",
+        ] {
+            flow.stt.update(chunk);
+            flow.capture.emit(8000);
+            assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        }
+        assert_eq!(preview(&flow), "alpha beta", "after undo last");
+        flow.daemon.session_toggle();
+        flow.stt.final_text("alpha beta");
+        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn draft_paragraph_segment_all_and_active_edits() {
+        let h = make_with(OutputMode::Draft, Vec::new(), |_| {});
+        h.start();
+        h.capture.emit(8000);
+        {
+            let mut inner = h.daemon.inner.lock().unwrap();
+            inner.draft.push(DraftEntry::Text {
+                tag: Some(Tag::new("prose")),
+                raw: "one".to_string(),
+                separator: " ".to_string(),
+            });
+            inner.draft.push(DraftEntry::Text {
+                tag: Some(Tag::new("prose")),
+                raw: "two".to_string(),
+                separator: "\n\n".to_string(),
+            });
+            inner.draft.push(DraftEntry::Text {
+                tag: Some(Tag::new("prose")),
+                raw: "three".to_string(),
+                separator: " ".to_string(),
+            });
+            let segment = inner.segment.as_mut().unwrap();
+            segment.output.set_raw_for_draft("four five");
+        }
+        let status = h.daemon.status();
+        assert_eq!(status["draft"]["text"], json!("one two\n\nthree "));
+        assert_eq!(status["draft"]["preview"], json!("four five"));
+
+        // Delete a word from the active segment.
+        h.daemon.command("draft.delete_word", Map::new());
+        assert_eq!(h.daemon.status()["draft"]["preview"], json!("four"));
+
+        // Undo restores active text, then delete the whole last paragraph.
+        h.daemon.command("draft.undo", Map::new());
+        assert_eq!(h.daemon.status()["draft"]["preview"], json!("four five"));
+        h.daemon.command("draft.delete_paragraph", Map::new());
+        assert_eq!(h.daemon.status()["draft"]["text"], json!("one two\n\n"));
+        assert_eq!(h.daemon.status()["draft"]["preview"], json!(""));
+
+        // Delete the final paragraph-ending entry.
+        h.daemon.command("draft.delete_paragraph", Map::new());
+        assert_eq!(h.daemon.status()["draft"]["text"], json!("one "));
+
+        // Delete the last segment entry, then everything.
+        h.daemon.command("draft.delete_segment", Map::new());
+        assert_eq!(h.daemon.status()["draft"]["text"], json!(""));
+        {
+            let mut inner = h.daemon.inner.lock().unwrap();
+            inner.draft.push(DraftEntry::Literal {
+                text: "[M1] ".to_string(),
+            });
+            inner.segment.as_mut().unwrap().output.set_raw_for_draft("tail");
+        }
+        assert_eq!(h.daemon.status()["draft"]["text"], json!("[M1] "));
+        assert_eq!(h.daemon.status()["draft"]["preview"], json!("tail"));
+        h.daemon.command("draft.delete_all", Map::new());
+        assert_eq!(h.daemon.status()["draft"]["text"], json!(""));
+        assert_eq!(h.daemon.status()["draft"]["preview"], json!(""));
+    }
+
+    #[test]
+    fn draft_final_revision_applies_only_to_untouched_segment() {
+        let h = make_with(OutputMode::Draft, Vec::new(), |_| {});
+        h.start();
+        h.capture.emit(8000);
+        h.stt.update("hello");
+        h.daemon.session_toggle();
+        h.stt.final_text("Hello world.");
+        assert_eq!(h.rendered(), "Hello world.\n\n");
+        assert!(h.log_contains("draft final pass applied"));
+
+        let touched = make_with(OutputMode::Draft, Vec::new(), |_| {});
+        touched.start();
+        touched.capture.emit(8000);
+        touched.stt.update("hello");
+        {
+            let mut inner = touched.daemon.inner.lock().unwrap();
+            inner.segment.as_mut().unwrap().transformer_touched = true;
+        }
+        touched.daemon.session_toggle();
+        touched.stt.final_text("Hello world.");
+        assert_eq!(touched.rendered(), "hello\n\n");
+        assert!(touched.log_contains("draft final revision kept live text"));
     }
 }

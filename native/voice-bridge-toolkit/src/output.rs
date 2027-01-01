@@ -148,6 +148,16 @@ impl SegmentOutput {
         appended
     }
 
+    /// Replaces the raw segment text and resets incremental formatter state.
+    /// Used by draft editing (deleting text from the open segment) and by the
+    /// draft final-pass replacement.
+    pub fn set_raw_for_draft(&mut self, raw: &str) {
+        self.raw = raw.to_string();
+        self.degraded = false;
+        self.degraded_pending.clear();
+        self.emitted = self.format_raw(false);
+    }
+
     pub fn discard_pending_whitespace(&mut self) {
         self.raw = self.raw.trim_end().to_string();
         if self.degraded {

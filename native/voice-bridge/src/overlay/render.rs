@@ -2,7 +2,8 @@ use voice_bridge_toolkit::config::Config;
 use voice_bridge_toolkit::display::DisplayPrimitive;
 use crate::overlay::client::{fetch_snapshot, POLL_TIMEOUT};
 use crate::overlay::model::{
-    build_panel, parse_overlay_items, InlineItem, OverlayItem, OverlaySnapshot, PanelModel,
+    build_panel, parse_overlay_items, DraftView, InlineItem, OverlayItem, OverlaySnapshot,
+    PanelModel,
 };
 use fontdue::{Font, FontSettings};
 use smithay_client_toolkit::delegate_layer;
@@ -46,6 +47,14 @@ const MUTED_TEXT_COLOR: (u8, u8, u8) = (148, 163, 184);
 const DIVIDER_COLOR: (u8, u8, u8, u8) = (255, 255, 255, 30);
 const METER_COLOR: (u8, u8, u8) = (148, 163, 184);
 const MAX_BUFFER_SCALE: u32 = 4;
+const DRAFT_MAX_WIDTH: u32 = 520;
+const DRAFT_FONT_PX: f32 = 15.0;
+const DRAFT_LINE_HEIGHT: f32 = 20.0;
+const DRAFT_GAP: f32 = 6.0;
+const DRAFT_PADDING_TOP: f32 = 8.0;
+const DRAFT_PADDING_BOTTOM: f32 = 10.0;
+const DRAFT_MAX_LINES: usize = 5;
+const TENTATIVE_TEXT_COLOR: (u8, u8, u8) = (160, 168, 182);
 
 fn text_width(font: &Font, text: &str, px: f32) -> f32 {
     text.chars()
@@ -88,18 +97,149 @@ fn inline_item_width(font: &Font, item: &InlineItem) -> f32 {
     }
 }
 
-fn panel_width(panel: &PanelModel, font: &Font) -> u32 {
-    let elements: f32 = panel
-        .items
+fn inline_row_width(font: &Font, items: &[InlineItem]) -> f32 {
+    let elements: f32 = items
         .iter()
         .map(|item| inline_item_width(font, item))
         .sum();
-    let gaps = INLINE_GAP * panel.items.len().saturating_sub(1) as f32;
-    (SIDE_PADDING * 2.0 + elements + gaps).ceil().max(1.0) as u32
+    let gaps = INLINE_GAP * items.len().saturating_sub(1) as f32;
+    SIDE_PADDING * 2.0 + elements + gaps
 }
 
-fn panel_height(_panel: &PanelModel) -> u32 {
-    ROW_HEIGHT
+fn panel_width(panel: &PanelModel, font: &Font) -> u32 {
+    let row = inline_row_width(font, &panel.items).ceil().max(1.0) as u32;
+    if panel.draft.is_some() {
+        row.max(DRAFT_MAX_WIDTH)
+    } else {
+        row
+    }
+}
+
+fn flush_styled_line(chars: &[(char, (u8, u8, u8))]) -> Vec<(String, (u8, u8, u8))> {
+    let mut runs: Vec<(String, (u8, u8, u8))> = Vec::new();
+    for (ch, color) in chars {
+        if let Some(last) = runs.last_mut() {
+            if last.1 == *color {
+                last.0.push(*ch);
+                continue;
+            }
+        }
+        runs.push((ch.to_string(), *color));
+    }
+    runs
+}
+
+fn wrap_styled(
+    font: &Font,
+    segments: &[(&str, (u8, u8, u8))],
+    px: f32,
+    max_width: f32,
+) -> Vec<Vec<(String, (u8, u8, u8))>> {
+    let mut paragraphs: Vec<Vec<(char, (u8, u8, u8))>> = vec![Vec::new()];
+    for (text, color) in segments {
+        for ch in text.chars() {
+            if ch == '\n' {
+                paragraphs.push(Vec::new());
+            } else {
+                paragraphs
+                    .last_mut()
+                    .unwrap()
+                    .push((ch, *color));
+            }
+        }
+    }
+    let mut lines: Vec<Vec<(String, (u8, u8, u8))>> = Vec::new();
+    for paragraph in paragraphs {
+        if paragraph.is_empty() {
+            continue;
+        }
+        let mut words: Vec<Vec<(char, (u8, u8, u8))>> = Vec::new();
+        let mut word: Vec<(char, (u8, u8, u8))> = Vec::new();
+        for item in paragraph {
+            if item.0 == ' ' {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            } else {
+                word.push(item);
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        if words.is_empty() {
+            continue;
+        }
+        let space_width = text_width(font, " ", px);
+        let mut line: Vec<(char, (u8, u8, u8))> = Vec::new();
+        let mut line_width = 0.0_f32;
+        for word in words {
+            let word_width: f32 = word
+                .iter()
+                .map(|(ch, _)| font.metrics(*ch, px).advance_width)
+                .sum();
+            if !line.is_empty() && line_width + space_width + word_width > max_width {
+                lines.push(flush_styled_line(&line));
+                line.clear();
+                line_width = 0.0;
+            }
+            if !line.is_empty() {
+                let color = line.last().map(|(_, color)| *color).unwrap_or(TEXT_COLOR);
+                line.push((' ', color));
+                line_width += space_width;
+            }
+            if word_width > max_width && line.is_empty() {
+                for (ch, color) in word {
+                    let advance = font.metrics(ch, px).advance_width;
+                    if !line.is_empty() && line_width + advance > max_width {
+                        lines.push(flush_styled_line(&line));
+                        line.clear();
+                        line_width = 0.0;
+                    }
+                    line.push((ch, color));
+                    line_width += advance;
+                }
+            } else {
+                line.extend(word);
+                line_width += word_width;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(flush_styled_line(&line));
+        }
+    }
+    lines
+}
+
+fn draft_lines(
+    font: &Font,
+    draft: &DraftView,
+    max_width: f32,
+) -> Vec<Vec<(String, (u8, u8, u8))>> {
+    let segments = [
+        (draft.text.as_str(), TEXT_COLOR),
+        (draft.preview.as_str(), TEXT_COLOR),
+        (draft.tentative.as_str(), TENTATIVE_TEXT_COLOR),
+    ];
+    let mut lines = wrap_styled(font, &segments, DRAFT_FONT_PX, max_width);
+    lines.retain(|line| line.iter().any(|(text, _)| !text.trim().is_empty()));
+    if lines.len() > DRAFT_MAX_LINES {
+        lines = lines.split_off(lines.len() - DRAFT_MAX_LINES);
+    }
+    lines
+}
+
+fn draft_box_height(line_count: usize) -> f32 {
+    DRAFT_PADDING_TOP + line_count as f32 * DRAFT_LINE_HEIGHT + DRAFT_PADDING_BOTTOM
+}
+
+fn panel_height(panel: &PanelModel, font: &Font) -> u32 {
+    let Some(draft) = &panel.draft else {
+        return ROW_HEIGHT;
+    };
+    let max_text_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
+    let lines = draft_lines(font, draft, max_text_width);
+    (ROW_HEIGHT as f32 + DRAFT_GAP + draft_box_height(lines.len().max(1))).ceil() as u32
 }
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const FONT_BYTES: &[u8] = include_bytes!("../../assets/Inter-SemiBold.ttf");
@@ -203,7 +343,7 @@ impl LayerShellHandler for App {
             width
         };
         self.height = if height == 0 {
-            panel_height(&self.panel)
+            panel_height(&self.panel, &self.font)
         } else {
             height
         };
@@ -300,10 +440,10 @@ fn fill_rounded(
     );
 }
 
-fn draw_panel_frame(pixmap: &mut Pixmap, width: u32, height: u32, scale: f32) {
-    let w = width as f32 / scale;
-    let h = height as f32 / scale;
-    let Some(path) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, 10.0) else {
+fn draw_panel_frame(pixmap: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, scale: f32) {
+    let w = (width - 1.0).max(1.0);
+    let h = (height - 1.0).max(1.0);
+    let Some(path) = rounded_rect_path(x + 0.5, y + 0.5, w, h, 10.0) else {
         return;
     };
     let transform = Transform::from_scale(scale, scale);
@@ -485,12 +625,13 @@ fn draw_inline_row(
     font: &Font,
     items: &[InlineItem],
     top: f32,
+    offset_x: f32,
     scale: f32,
 ) {
     let center_y = top + ROW_HEIGHT as f32 / 2.0;
     let headline_baseline = text_baseline(font, HEADLINE_FONT_PX, center_y);
     let label_baseline = text_baseline(font, LABEL_FONT_PX, center_y);
-    let mut x = SIDE_PADDING;
+    let mut x = offset_x + SIDE_PADDING;
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
             draw_divider(pixmap, x + INLINE_GAP / 2.0, center_y, scale);
@@ -611,9 +752,42 @@ fn draw_inline_row(
 
 fn render_panel(pixmap: &mut Pixmap, font: &Font, panel: &PanelModel, scale: f32) {
     let width = pixmap.width();
-    let height = pixmap.height();
-    draw_panel_frame(pixmap, width, height, scale);
-    draw_inline_row(pixmap, font, &panel.items, 0.0, scale);
+    let logical_width = width as f32 / scale;
+    let row_width = inline_row_width(font, &panel.items);
+    let pill_x = ((logical_width - row_width) / 2.0).max(0.0);
+    if let Some(draft) = &panel.draft {
+        let max_text_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
+        let lines = draft_lines(font, draft, max_text_width);
+        if !lines.is_empty() || panel.draft.is_some() {
+            let box_width = DRAFT_MAX_WIDTH as f32;
+            let box_height = draft_box_height(lines.len().max(1));
+            let box_x = ((logical_width - box_width) / 2.0).max(0.0);
+            let box_y = ROW_HEIGHT as f32 + DRAFT_GAP;
+            draw_panel_frame(pixmap, box_x, box_y, box_width, box_height, scale);
+            for (index, line) in lines.iter().enumerate() {
+                let center_y =
+                    box_y + DRAFT_PADDING_TOP + (index as f32 + 0.5) * DRAFT_LINE_HEIGHT;
+                let baseline = text_baseline(font, DRAFT_FONT_PX, center_y);
+                let mut x = box_x + SIDE_PADDING;
+                for (text, color) in line {
+                    draw_text(
+                        pixmap,
+                        font,
+                        text,
+                        x,
+                        baseline,
+                        DRAFT_FONT_PX,
+                        *color,
+                        1.0,
+                        scale,
+                    );
+                    x += text_width(font, text, DRAFT_FONT_PX);
+                }
+            }
+        }
+    }
+    draw_panel_frame(pixmap, pill_x, 0.0, row_width, ROW_HEIGHT as f32, scale);
+    draw_inline_row(pixmap, font, &panel.items, 0.0, pill_x, scale);
 }
 
 impl App {
@@ -714,7 +888,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     let snapshot = OverlaySnapshot::offline();
     let panel = build_panel(&snapshot, &items);
     let width = panel_width(&panel, &font);
-    let height = panel_height(&panel);
+    let height = panel_height(&panel, &font);
     // Anchoring to TOP alone makes the compositor center the surface
     // horizontally at its requested size; adding LEFT|RIGHT would stretch it.
     layer.set_anchor(Anchor::TOP);
@@ -777,7 +951,7 @@ pub fn run(config: &Config) -> Result<(), String> {
                 );
                 let panel = build_panel(&fetched, &app.items);
                 let width = panel_width(&panel, &app.font);
-                let height = panel_height(&panel);
+                let height = panel_height(&panel, &app.font);
                 if width != app.width || height != app.height {
                     app.width = width;
                     app.height = height;
@@ -851,7 +1025,7 @@ mod tests {
         let panel = build_panel(&snapshot, &items);
         let scale = 2.0_f32;
         let width = panel_width(&panel, &font) * 2;
-        let height = panel_height(&panel) * 2;
+        let height = panel_height(&panel, &font) * 2;
         let mut pixmap = Pixmap::new(width, height).unwrap();
         render_panel(&mut pixmap, &font, &panel, scale);
 
@@ -885,5 +1059,62 @@ mod tests {
             speech[1] > 180 && speech[0] < 160,
             "speech light should be green: {speech:?}"
         );
+    }
+
+    #[test]
+    fn draft_block_grows_panel_and_render_preview_png() {
+        let font = Font::from_bytes(FONT_BYTES, FontSettings::default()).unwrap();
+        let items = parse_overlay_items(&[
+            "state".to_string(),
+            "tag".to_string(),
+            "draft".to_string(),
+        ])
+        .items;
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.3,
+            "display": {"silence.speaking": {"type": "light", "on": true}},
+            "draft": {
+                "text": "Hello world, this is the accepted draft so far and it wraps onto another line when long. ",
+                "preview": "and this is the committed text",
+                "tentative": " with the tentative tail"
+            }
+        }));
+        let panel = build_panel(&snapshot, &items);
+        let width = panel_width(&panel, &font);
+        let height = panel_height(&panel, &font);
+        assert!(width >= DRAFT_MAX_WIDTH);
+        assert!(height > ROW_HEIGHT);
+        let mut pixmap = Pixmap::new(width, height).unwrap();
+        render_panel(&mut pixmap, &font, &panel, 1.0);
+        if let Ok(path) = std::env::var("VB_PREVIEW_PNG") {
+            pixmap.save_png(path).unwrap();
+        }
+
+        let empty_recording = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.3,
+            "display": {"silence.speaking": {"type": "light", "on": true}},
+            "draft": {"text": "", "preview": ""}
+        }));
+        let active = build_panel(&empty_recording, &items);
+        assert!(active.draft.is_some());
+        assert!(panel_height(&active, &font) > ROW_HEIGHT);
+
+        let row_only = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": "prose",
+            "input_level": 0.0,
+            "display": {"silence.speaking": {"type": "light", "on": false}},
+            "draft": {"text": "", "preview": ""}
+        }));
+        let collapsed = build_panel(&row_only, &items);
+        assert_eq!(collapsed.draft, None);
+        assert_eq!(panel_height(&collapsed, &font), ROW_HEIGHT);
     }
 }

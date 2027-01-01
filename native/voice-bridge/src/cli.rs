@@ -1099,7 +1099,7 @@ mod tests {
             stt_right_ms: 1040,
             stt_backend: "auto".to_string(),
             stt_perf_log: false,
-            stream_output: true,
+            output_mode: voice_bridge_toolkit::dictation::OutputMode::Stream,
         };
         let pipeline = TextPipeline::new(Vec::new(), log.clone());
         let formatter: Arc<dyn Formatter> = Arc::new(FormatterChain::plain());
