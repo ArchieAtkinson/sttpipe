@@ -1205,6 +1205,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sttpipe-demo"
+version = "0.1.0"
+dependencies = [
+ "fontdue",
+ "serde",
+ "serde_json",
+ "sttpipe-overlay",
+ "sttpipe-protocol",
+ "tiny-skia",
+]
+
+[[package]]
 name = "sttpipe-dictation"
 version = "0.1.0"
 dependencies = [

@@ -11,6 +11,7 @@ members = [
     "sttpipe-plugin",
     "sttpipe-toolkit",
     "sttpipe-overlay",
+    "sttpipe-demo",
     "sttpipe",
 ]
 resolver = "2"

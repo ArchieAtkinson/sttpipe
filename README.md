@@ -4,10 +4,11 @@ Disclosure: code written by AI.
 
 Speech To Text Pipeline (sttpipe) is a local streaming dictation tool for Wayland. It records audio input, transcribes speech with a local model, and streams the resulting text into the focused window. Plugins are Lua scripts, so formatting, typing, cues and other behaviour can be customised or replaced.
 
-![sttpipe streaming speech into Helix with the overlay visible](docs/assets/demo-stream.gif)
-<!-- GIF 1: press the toggle bind, speak, text streams into Helix; overlay shows REC and the active tag. -->
-
 Bundled plugins cover markdown formatting, markers and their log, cue tones, hooks, silence events, and optional spoken commands and pause detection.
+
+![Rendered dictation streaming into an editor while the overlay shows the active tag and the keybind strip highlights each chord](docs/demos/streaming-tags.gif)
+
+*Rendered from a scripted scenario, not a screen recording. The floating panel uses the real overlay renderer, including the speaking light (green during speech, grey during pauses); the editor, typing and keybind strip are simulated.*
 
 ## Usage
 
@@ -24,11 +25,13 @@ binds {
     Mod+1 { spawn "/path/to/sttpipe" "tag" "prose"; }
     Mod+2 { spawn "/path/to/sttpipe" "tag" "comment"; }
     Mod+3 { spawn "/path/to/sttpipe" "tag" "thought"; }
-    Mod+V { spawn "/path/to/sttpipe" "session-toggle"; }
+    Mod+A { spawn "/path/to/sttpipe" "session-toggle"; }
     Mod+Return { spawn "/path/to/sttpipe" "command" "end-paragraph"; }
     Mod+M { spawn "/path/to/sttpipe" "command" "marker"; }
 }
 ```
+
+These are the standard keybinds used by the rendered demos.
 
 Press the talk key to start capture, speak, and press it again to stop. Committed text is typed into the focused window, so leave Helix in insert mode at the caret. While recording, tag changes, `end-paragraph`, `marker` and stop apply at the current capture sample: audio before a boundary stays in the old segment, audio after it goes to the next one. Capture continues across boundaries.
 
@@ -54,6 +57,10 @@ By default (`output_mode = "stream"`) only committed text is typed, as it arrive
 
 `command marker` allocates the next `[Mn]`, finishes the current segment, types `[Mn] `, then uses `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode. The previous segment's text and tag are logged to `markers_path` (default `$XDG_STATE_HOME/sttpipe/markers.md`), one line per marker: `- [M<n>] YYYY-MM-DD HH:MM:SS [tag] — text`. Numbers continue from the highest in the file. Empty segments log `(no utterance)`.
 
+![A rendered marker being inserted while dictation continues](docs/demos/marker.gif)
+
+See [docs/demos/README.md](docs/demos/README.md) for how the rendered GIFs are generated.
+
 ### Overlay
 
 ```sh
@@ -68,6 +75,8 @@ The overlay is a small always-on-top panel at the top centre of the output. It h
 With `sttpipe output-mode draft` (or `output_mode = "draft"` in config), tokens still pass through transformers, tags and boundaries while you speak, but formatted output is held in a draft buffer. The overlay grows a draft card showing finalized text, corrected committed text and the tentative tail. `draft.accept` types the draft and clears it; stopping with `session-toggle` does the same. `draft.discard` drops it. `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all` (optional `count=N`) and `draft.undo` edit it from the end.
 
 Switch modes on a running daemon while idle with `sttpipe output-mode stream|segment|draft`. The change is process-scoped and resets on the next `serve`. A toggle while recording is refused.
+
+![Rendered draft text reviewed in the overlay and accepted into the editor](docs/demos/draft-review.gif)
 
 ### CLI
 
