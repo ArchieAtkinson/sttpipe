@@ -27,7 +27,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, Rect,
+    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point,
     SpreadMode, Stroke, Transform,
 };
 
@@ -621,13 +621,22 @@ fn draw_panel_frame(
     }
 }
 
-fn draw_top_fade(pixmap: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, scale: f32) {
-    if width <= 0.0 || height <= 0.0 {
+fn draw_top_fade(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    scale: f32,
+) {
+    if width <= 2.0 || height <= 2.0 {
         return;
     }
+    let fade_height = 10.0_f32.min(height - 2.0);
     let Some(shader) = LinearGradient::new(
-        Point::from_xy(x, y),
-        Point::from_xy(x, y + height),
+        Point::from_xy(x, y + 0.5),
+        Point::from_xy(x, y + 0.5 + fade_height),
         vec![
             GradientStop::new(0.0, Color::from_rgba8(21, 23, 29, 248)),
             GradientStop::new(1.0, Color::from_rgba8(21, 23, 29, 0)),
@@ -637,12 +646,24 @@ fn draw_top_fade(pixmap: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, s
     ) else {
         return;
     };
-    let mut paint = Paint::default();
-    paint.shader = shader;
-    let Some(rect) = Rect::from_xywh(x, y, width, height) else {
+    let Some(path) = rounded_rect_path(
+        x + 0.5,
+        y + 0.5,
+        (width - 1.0).max(1.0),
+        (height - 1.0).max(1.0),
+        radius,
+    ) else {
         return;
     };
-    pixmap.fill_rect(rect, &paint, Transform::from_scale(scale, scale), None);
+    let mut paint = Paint::default();
+    paint.shader = shader;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::from_scale(scale, scale),
+        None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1024,10 +1045,11 @@ fn render_panel(
             if draft.layout.clipped && card_height > 4.0 {
                 draw_top_fade(
                     pixmap,
-                    card_x + 1.0,
-                    card_y + 1.0,
-                    (card_width - 2.0).max(0.0),
-                    10.0_f32.min(card_height - 2.0),
+                    card_x,
+                    card_y,
+                    card_width,
+                    card_height,
+                    radius,
                     scale,
                 );
             }
@@ -1449,6 +1471,54 @@ mod tests {
         assert_eq!(collapsed.draft, None);
         let (_, pill_height) = envelope_size(row_width, false);
         assert!(pill_height < height);
+    }
+
+    #[test]
+    fn clipped_draft_fade_stays_inside_rounded_card() {
+        let fonts = OverlayFonts::load().unwrap();
+        let items = parse_overlay_items(&[
+            "state".to_string(),
+            "tag".to_string(),
+            "draft".to_string(),
+        ])
+        .items;
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.3,
+            "display": {},
+            "draft": {
+                "text": "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight",
+                "preview": "",
+                "tentative": ""
+            }
+        }));
+        let panel = build_panel(&snapshot, &items);
+        let row_width = inline_row_width(&fonts.ui, &panel.items);
+        let (width, height) = envelope_size(row_width, true);
+        let layout = draft_layout(
+            &fonts.draft,
+            panel.draft.as_ref().unwrap(),
+            DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0,
+        );
+        assert!(layout.clipped);
+        let draft_height = draft_box_height(layout.lines.len().max(1));
+        let draft = DraftRender {
+            layout: &layout,
+            open: 1.0,
+            height: draft_height,
+            text_alpha: 1.0,
+        };
+        let mut pixmap = Pixmap::new(width, height).unwrap();
+        render_panel(&mut pixmap, &fonts, &panel, Some(&draft), 1.0);
+        let card_x = ((width as f32 - DRAFT_MAX_WIDTH as f32) / 2.0) as u32;
+        let card_y = (ENVELOPE_PAD + ROW_HEIGHT as f32 + DRAFT_GAP) as u32;
+        let corner = pixel(&pixmap, card_x + 1, card_y + 1);
+        assert!(
+            corner[3] < 20,
+            "fade must not draw outside the rounded corner: {corner:?}"
+        );
     }
 
     #[test]
