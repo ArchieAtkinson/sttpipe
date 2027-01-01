@@ -97,7 +97,7 @@ The worker streams append-only `committed` text and volatile `tentative` text. W
 
 ### Cue tones
 
-The `cues` plugin plays generated tones for tags, markers, paragraph breaks and errors. Default tones and trigger rules are in [docs/api.md](docs/api.md#plugin-settings). Define a tone with `[plugin_config.cues.tones] note = { freq = 600, duration_ms = 80 }`, then map it under `tag_cues`, `command_cues` or `event_cues`; for example `[plugin_config.cues.tag_cues] note = "note"`. Trigger maps merge with the defaults; unknown keys, unknown tone names or invalid values abort startup.
+The `cues` plugin plays generated tones for tags, markers, paragraph breaks, errors and rejected commands. Default tones and trigger rules are in [docs/api.md](docs/api.md#plugin-settings). Define a tone with `[plugin_config.cues.tones] note = { freq = 600, duration_ms = 80 }`, then map it under `tag_cues`, `command_cues` or `event_cues`; for example `[plugin_config.cues.tag_cues] note = "note"`. Trigger maps merge with the defaults; unknown keys, unknown tone names or invalid values abort startup. By default `event_cues` maps both `error` and `command_error` to the error tone, so a rejected CLI or key-bound command makes a noise. `sttpipe command cue name=<tone>` plays any defined tone explicitly (for example `sttpipe output-mode draft || sttpipe command cue name=error`).
 
 ### Hooks
 
@@ -160,6 +160,8 @@ Unknown item names are skipped and logged once at startup. There is no styleshee
 
 With `output_mode = "draft"`, tokens still pass through transformers, tags and boundaries while you speak, but formatted output is held in a draft buffer until accepted. The draft card is enabled automatically in this mode: the panel keeps its pill and shows a wider draft box below with finalized text, corrected committed text and the tentative tail. At segment end the final-pass text is used; the daemon logs `draft final pass: segment N streamed=... final=... changed=...`.
 
+Draft mode can be switched on and off on a running daemon with `sttpipe output-mode draft` and `sttpipe output-mode stream` (see [CLI](#cli)). The toggle is refused while a session is recording; the overlay card follows the daemon status, so it appears and disappears with the mode even when `draft` is not listed in `overlay_items`.
+
 Draft commands work through `sttpipe command <name>`:
 
 - `draft.accept` types the draft through normal output consumers and clears it; stopping with `session-toggle` does the same.
@@ -178,11 +180,14 @@ serve [--overlay]                 # run the daemon; --overlay also launches the 
 overlay                           # run the standalone status panel
 session-toggle                    # start capture / stop, finish the last segment, go idle
 tag <name>                        # set any non-empty tag (default tag is prose via dictation)
+output-mode <mode>                # switch output mode live: stream, segment or draft
 command <name> [key=value ...]    # run a plugin command; values are strings
 status                            # print "<state> <tag>", e.g. "recording thought"
 ```
 
 `--config PATH` (or `--config=PATH`) must come before the subcommand. `command <name>` accepts optional `key=value` arguments that become the command's `args` object. With the default plugins, `command end-paragraph` and `command marker` are the common binds. There are no CLI aliases for those commands, and unknown subcommands are rejected. The socket protocol is in [docs/protocol.md](docs/protocol.md).
+
+`output-mode <mode>` (or `command output_mode mode=<mode>`) switches `output_mode` on the running daemon without a restart. It is refused while a session is recording, so the mode never changes under a segment mid-flight; stop first. The change is process-scoped and is not written back to `config.toml`, so it resets to the configured value on the next `serve`. A rejected command emits a `command_error` event, which the default `cues` config maps to the error tone.
 
 ## Configuration
 
@@ -206,8 +211,8 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 | `stt_backend` | `auto` | `auto`, `vulkan` or `cpu`. |
 | `stt_perf_log` | `false` | Log `stream perf:` lines. |
 | `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` | Buffered-mode geometry. |
-| `output_mode` | `"stream"` | `"stream"` types committed text as segments grow; `"segment"` types at segment end; `"draft"` holds text until accepted. |
-| `overlay_items` | `["state", "tag", "silence.speaking"]` | Ordered overlay display items. |
+| `output_mode` | `"stream"` | `"stream"` types committed text as segments grow; `"segment"` types at segment end; `"draft"` holds text until accepted. Can be switched live with `sttpipe output-mode <mode>` while idle. |
+| `overlay_items` | `["state", "tag", "silence.speaking"]` | Ordered overlay display items. The `draft` card is driven by `output_mode` and shown even when not listed. |
 | `plugin_dir` | `$XDG_CONFIG_HOME/sttpipe/plugins` | User plugin override directory. |
 | `plugins` | `["dictation", "markdown", "helix", "hooks", "cues", "silence"]` | Ordered plugin list; `plugins = []` disables all. |
 | `hook_timeout_ms` | `2000` | Timeout for each hook command. |
@@ -223,11 +228,11 @@ Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by e
 
 - **Daemon status.** `sttpipe serve` logs to stderr; `sttpipe status` prints state and tag over the socket. Check `socket_path` and that `serve` is running.
 - **Worker or model errors.** Look for `worker model ready: ...` at startup. A wrong model path or GGUF conversion causes a worker error and an error event/tone. `config.toml` is loaded once at `serve` startup; restart after changing it or rebuilding.
-- **No text is typed.** Check that `helix` is in `plugins`, `wtype` is available (`wtype_bin`), Helix is focused in insert mode, and `output_mode` is not `"draft"`. A `wtype` failure ends the session with a plugin error.
+- **No text is typed.** Check that `helix` is in `plugins`, `wtype` is available (`wtype_bin`), Helix is focused in insert mode, and `output_mode` is not `"draft"` (switch back with `sttpipe output-mode stream`). A `wtype` failure ends the session with a plugin error.
 - **Streaming text is irreversible.** With `output_mode = "stream"`, only the append-only committed prefix is typed. If final text revises that prefix, sttpipe does not repair Helix: it logs the divergence, emits an `stt-final` error event and plays the error tone. Use `"segment"` if your backend revises final text, or `"draft"` to review before typing.
 - **Focused window and timing.** All typing targets the focused window; moving the caret mid-utterance moves subsequent text too. Do not use another dictation tool during a session. Boundaries land on 80 ms capture frames, so a sentence already in flight may cross a late key.
 - **Failure isolation.** A plugin error disables only that plugin (or role VM) and drops its state and items; capture, STT and other plugins continue. A capture, worker or `vb.fail` failure stops the session, closes the open wrapper, keeps typed text, logs an error, emits the error event and plays the error tone. Nothing is captured or typed while idle.
-- **Overlay, cues and hooks.** The overlay needs layer-shell and shows `OFF` when the daemon is down; run `sttpipe overlay` to see startup errors. Ensure `player_cmd` exists and `cue_dir` is writable for cues. For hooks and spoken commands, check `plugins`, exact event names, hook JSON output and `hook_timeout_ms`; spoken commands need an exact guard+phrase match.
+- **Overlay, cues and hooks.** The overlay needs layer-shell and shows `OFF` when the daemon is down; run `sttpipe overlay` to see startup errors. Ensure `player_cmd` exists and `cue_dir` is writable for cues; a rejected command emits a `command_error` event and plays the error tone, and `sttpipe command cue name=error` plays it on demand. For hooks and spoken commands, check `plugins`, exact event names, hook JSON output and `hook_timeout_ms`; spoken commands need an exact guard+phrase match.
 
 ## Releases
 

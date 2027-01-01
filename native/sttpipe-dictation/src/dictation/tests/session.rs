@@ -10,7 +10,7 @@ fn initial_status() {
     let h = make();
     assert_eq!(
         h.daemon.status(),
-        json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0, "display": {}})
+        json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0, "output_mode": "stream", "display": {}})
     );
 }
 
@@ -206,7 +206,7 @@ fn commands_ignored_while_stopping() {
     assert_eq!(h.rendered(), "bye\n\n");
     assert_eq!(
         h.daemon.status(),
-        json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0, "display": {}})
+        json!({"ok": true, "state": "idle", "tag": null, "input_level": 0.0, "output_mode": "stream", "display": {}})
     );
     assert_eq!(h.stt.calls().last(), Some(&SttCall::End(0)));
 }

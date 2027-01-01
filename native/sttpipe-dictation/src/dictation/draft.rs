@@ -12,7 +12,7 @@ impl Daemon {
         }
         match inner.apply_draft_command(name, args) {
             Ok(()) => inner.reply(true, None, Map::new()),
-            Err(error) => inner.reply(false, Some(&error), Map::new()),
+            Err(error) => inner.reject_command(name, &error),
         }
     }
 }

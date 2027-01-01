@@ -554,11 +554,13 @@ fn overlay_draft_item_is_selected_and_skipped_when_empty() {
         .iter()
         .all(|item| !matches!(item, InlineItem::Tag { text } if text == "draft")));
 
+    // The card is driven by the status reply, not the item list, so it still
+    // shows when `draft` is not listed in overlay_items (live output_mode toggle).
     let without_item = build_panel(
         &snapshot,
         &parse_overlay_items(&["state".to_string(), "tag".to_string()]).items,
     );
-    assert_eq!(without_item.draft, None);
+    assert_eq!(without_item.draft, panel.draft);
 
     let empty = snapshot_from_reply(&json!({
         "ok": true,
@@ -579,6 +581,22 @@ fn overlay_draft_item_is_selected_and_skipped_when_empty() {
         "draft": {"text": "", "preview": "", "tentative": " "}
     }));
     assert_eq!(build_panel(&empty_recording, &selected.items).draft, None);
+}
+
+#[test]
+fn overlay_draft_card_follows_status_without_item_selection() {
+    let snapshot = snapshot_from_reply(&json!({
+        "ok": true,
+        "state": "recording",
+        "tag": "prose",
+        "input_level": 0.1,
+        "display": {},
+        "draft": {"text": "hello ", "preview": "world", "tentative": ""}
+    }));
+    // Live `output_mode` toggle: the status carries a draft, but `draft` was
+    // never listed in overlay_items.
+    let items = parse_overlay_items(&["state".to_string(), "tag".to_string()]).items;
+    assert!(build_panel(&snapshot, &items).draft.is_some());
 }
 
 #[test]

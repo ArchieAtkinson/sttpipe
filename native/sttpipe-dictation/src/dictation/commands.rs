@@ -42,6 +42,7 @@ impl Daemon {
             snapshot.input_level,
             &self.display,
             snapshot.error.as_deref(),
+            snapshot.output_mode,
         ))
     }
 
@@ -93,7 +94,7 @@ impl Daemon {
             if name.is_empty() {
                 // Invalid input is a validation error, not a session failure:
                 // keep an active recording (and its tag) undisturbed.
-                return inner.reply(false, Some("tag must not be empty"), Map::new());
+                return inner.reject_command("tag", "tag must not be empty");
             }
             match inner.tag_inner(name) {
                 Ok(reply) => (false, reply),
@@ -122,6 +123,9 @@ impl Daemon {
             };
             return self.tag(&tag_name);
         }
+        if name == "output_mode" {
+            return self.output_mode_command(&args);
+        }
         if name.starts_with("draft.") {
             return self.draft_command(name, &args);
         }
@@ -132,9 +136,68 @@ impl Daemon {
         inner.dispatch_command(name, args);
         inner.reply(true, None, Map::new())
     }
+
+    /// Built-in `output_mode` command: switch the output mode live. Rejected
+    /// while a session is active so the mode never changes under a segment
+    /// mid-flight; a rejection emits a `command_error` event so a key bind can
+    /// still get the error cue.
+    pub fn output_mode_command(&self, args: &Map<String, Value>) -> Value {
+        let requested = match args.get("mode") {
+            Some(Value::String(mode)) => mode.clone(),
+            Some(Value::Null) | None => {
+                let mut inner = self.lock();
+                return inner.reject_command("output_mode", "output_mode requires a mode");
+            }
+            Some(other) => {
+                let mut inner = self.lock();
+                return inner.reject_command(
+                    "output_mode",
+                    &format!("output_mode mode must be a string, got: {other}"),
+                );
+            }
+        };
+        let mode = match requested.as_str() {
+            "stream" => OutputMode::Stream,
+            "segment" => OutputMode::Segment,
+            "draft" => OutputMode::Draft,
+            _ => {
+                let mut inner = self.lock();
+                return inner.reject_command(
+                    "output_mode",
+                    "output_mode must be \"stream\", \"segment\" or \"draft\"",
+                );
+            }
+        };
+        let mut inner = self.lock();
+        if inner.closed {
+            return inner.reply(false, Some("daemon is closed"), Map::new());
+        }
+        if inner.state != IDLE {
+            return inner
+                .reject_command("output_mode", "cannot change output_mode while recording");
+        }
+        if inner.config.output_mode != mode {
+            inner.config.output_mode = mode;
+            let at = inner.sample;
+            let data = value_map(vec![("mode", json!(mode.as_str()))]);
+            inner.emit_event("output_mode", at, data);
+            let message = format!("output mode changed to {}", mode.as_str());
+            (inner.log)(&message);
+        }
+        inner.reply(true, None, Map::new())
+    }
 }
 
 impl Inner {
+    /// Rejects a built-in command: emit a `command_error` event (which the
+    /// `cues` plugin can map to a tone) and return the failure reply.
+    pub(crate) fn reject_command(&mut self, name: &str, message: &str) -> Value {
+        let at = self.sample;
+        let data = value_map(vec![("name", json!(name)), ("message", json!(message))]);
+        self.emit_event("command_error", at, data);
+        self.reply(false, Some(message), Map::new())
+    }
+
     pub(crate) fn dispatch_command(&mut self, name: &str, args: Map<String, Value>) {
         let at = self.sample;
         let data = value_map(vec![

@@ -10,6 +10,7 @@ pub enum Command {
     SessionToggle,
     Status,
     Tag(String),
+    OutputMode(String),
     Custom {
         name: String,
         args: Map<String, Value>,
@@ -80,6 +81,11 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             [tag] if !tag.is_empty() => Command::Tag(tag.clone()),
             [_] => return Err("tag must not be empty".to_string()),
             _ => return Err("tag requires a name".to_string()),
+        },
+        "output-mode" => match rest {
+            [mode] if !mode.is_empty() => Command::OutputMode(mode.clone()),
+            [_] => return Err("output-mode must not be empty".to_string()),
+            _ => return Err("output-mode requires a mode".to_string()),
         },
         "command" => {
             let Some((name, arg_tokens)) = rest.split_first() else {

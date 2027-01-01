@@ -273,7 +273,14 @@ pub fn build_panel(snapshot: &OverlaySnapshot, items: &[OverlayItem]) -> PanelMo
                 .as_ref()
                 .is_some_and(|draft| !draft.is_empty()));
     let mut row = Vec::new();
-    let mut draft = None;
+    // The draft card follows the daemon status rather than the configured item
+    // list, so a live `output_mode` toggle shows it without reconfiguring. The
+    // `draft` item name stays accepted as a no-op for compatibility.
+    let draft = snapshot
+        .draft
+        .as_ref()
+        .filter(|view| !view.is_empty())
+        .cloned();
     for item in items {
         match item {
             OverlayItem::State => {
@@ -301,13 +308,7 @@ pub fn build_panel(snapshot: &OverlaySnapshot, items: &[OverlayItem]) -> PanelMo
                     }
                 }
             }
-            OverlayItem::Draft => {
-                if let Some(view) = &snapshot.draft {
-                    if !view.is_empty() {
-                        draft = Some(view.clone());
-                    }
-                }
-            }
+            OverlayItem::Draft => {}
             OverlayItem::Plugin(key) => {
                 if let Some(primitive) = snapshot.display.get(key) {
                     row.push(InlineItem::Plugin {

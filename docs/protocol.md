@@ -19,10 +19,12 @@ There are two error reply shapes. Protocol-level failures (malformed JSON, unkno
 | `display` | `{"cmd":"display"}` | `{"ok":true,"items":{...}}`: plugin-published display items only. |
 | `session-toggle` | `{"cmd":"session-toggle"}` | Status reply. |
 | `tag` | `{"cmd":"tag","tag":"<name>"}` | Status reply. An empty tag is rejected with `ok:false` and `tag must not be empty`; it leaves any active session and the current tag unchanged. |
-| `command` | `{"cmd":"command","name":"<name>","args":{...}}` | Status reply. `name` is required and non-empty; `args` is optional (`null` means `{}`, other non-objects are rejected). Toolkit commands are `session-toggle`, `tag` (`args.name`) and `draft.*`; other names go to plugins. |
+| `command` | `{"cmd":"command","name":"<name>","args":{...}}` | Status reply. `name` is required and non-empty; `args` is optional (`null` means `{}`, other non-objects are rejected). Toolkit commands are `session-toggle`, `tag` (`args.name`), `output_mode` (`args.mode`) and `draft.*`; other names go to plugins. |
 | `subscribe` | `{"cmd":"subscribe","topics":["events","tokens","output","display"]}` | `{"ok":true,"topics":[...]}` acknowledgement, then stream messages. |
 
 `draft.*` commands are `draft.accept`, `draft.discard`, `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all` and `draft.undo`; the delete commands take an optional positive `count`. Direct socket/CLI `session-toggle` is synchronous and waits for session-start event actions before replying. Plugin-triggered `session-toggle` actions use the daemon control queue (start asynchronous, stop synchronous), described in [api.md](api.md).
+
+`output_mode` (`args.mode` is `"stream"`, `"segment"` or `"draft"`) switches the output mode on the running daemon. It is refused while a session is recording (`ok:false`, `cannot change output_mode while recording`), and a missing, non-string or invalid `mode` is rejected; the mode is unchanged on any rejection. A successful switch emits an `output_mode` event with `{mode}`. Every rejected toolkit command (`output_mode`, `tag`, `draft.*`) emits a `command_error` event with `{name, message}` so clients and the `cues` plugin can react; like `session-toggle` and `tag`, `output_mode` emits no generic `command` event or output op.
 
 A status reply has:
 
@@ -32,6 +34,7 @@ A status reply has:
   "state": "recording",
   "tag": "prose",
   "input_level": 0.123,
+  "output_mode": "stream",
   "display": {
     "myplugin.mode": {"type": "badge", "text": "prose"}
   }
@@ -44,9 +47,9 @@ In `output_mode = "draft"` status replies also include a `draft` object:
 "draft": {"text": "hello world\n\n", "preview": "and this is", "tentative": " a test"}
 ```
 
-`text` is the formatted finalized draft text, `preview` is the formatted corrected committed text of the in-progress segment, and `tentative` is the remaining tentative tail (empty while idle or when nothing is drafting). The field is omitted in the other output modes and is not part of the display store. A `session-toggle` stop writes any pending draft as an append output op and clears it.
+`text` is the formatted finalized draft text, `preview` is the formatted corrected committed text of the in-progress segment, and `tentative` is the remaining tentative tail (empty while idle or when nothing is drafting). The field is present whenever the current `output_mode` is `draft` (including after a live switch) and is not part of the display store. A `session-toggle` stop writes any pending draft as an append output op and clears it.
 
-`state` is `"idle"` or `"recording"`. Capture, STT or plugin failures stop an active session and report `idle` with an `error` event; an `stt-final` text-divergence error emits the `error` event while the session stays `recording`. `tag` is the active opaque tag string or `null`, `input_level` is the smoothed input level (0–1, three decimals) and 0 while idle, and `display` matches the `display` reply's `items`.
+`state` is `"idle"` or `"recording"`. Capture, STT or plugin failures stop an active session and report `idle` with an `error` event; an `stt-final` text-divergence error emits the `error` event while the session stays `recording`. `tag` is the active opaque tag string or `null`, `input_level` is the smoothed input level (0–1, three decimals) and 0 while idle, `output_mode` is the current mode (`stream`, `segment` or `draft`), and `display` matches the `display` reply's `items`.
 
 While the daemon holds an error from a failed or interrupted recording, successful status/query replies include a transient `"error": "<message>"` field. The plugin `status()` snapshot exposes the same field. It stays until the next recording starts, then clears; a daemon restart also clears it. Failed replies keep their own `error` message.
 

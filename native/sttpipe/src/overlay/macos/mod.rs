@@ -283,7 +283,11 @@ impl App {
         self.anchor = anchor;
         let expansion = self.form_anim.expansion(now);
         let draft_visible = self.anim.is_visible(now);
-        let reserve_card = draft_card_reserved(self.reserve_draft, self.form, draft_visible);
+        let reserve_card = draft_card_reserved(
+            self.reserve_draft || self.panel.draft.is_some(),
+            self.form,
+            draft_visible,
+        );
         let layout = layout_overlay_animated(
             anchor,
             output_size,
@@ -638,10 +642,11 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
     debug_log(debug, &format!("starting with {} items", items.len()));
 
     let fonts = OverlayFonts::load()?;
-    let reserve_draft = items.iter().any(|item| matches!(item, OverlayItem::Draft));
+    let configured_draft = items.iter().any(|item| matches!(item, OverlayItem::Draft));
     let (display_tx, display_rx) = std::sync::mpsc::channel();
     spawn_display_updates(config.socket_path.clone(), display_tx);
     let snapshot = fetch_snapshot(&config.socket_path, POLL_TIMEOUT);
+    let reserve_draft = configured_draft || snapshot.draft.is_some();
     let display_values = snapshot.display.clone();
     let panel = build_panel(&snapshot, &items);
     let form = overlay_form(&snapshot, &panel);

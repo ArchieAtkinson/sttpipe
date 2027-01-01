@@ -39,7 +39,7 @@ fn run_overlay(_config: &Config) -> i32 {
 }
 
 const USAGE: &str =
-    "usage: sttpipe [--config PATH] {serve [--overlay],overlay,session-toggle,tag,command,status} ...";
+    "usage: sttpipe [--config PATH] {serve [--overlay],overlay,session-toggle,tag,output-mode,command,status} ...";
 
 pub fn run(argv: Vec<String>, env: &Env) -> i32 {
     if argv.len() == 1 && (argv[0] == "--help" || argv[0] == "-h") {
@@ -70,6 +70,14 @@ pub fn run(argv: Vec<String>, env: &Env) -> i32 {
             let mut fields = Map::new();
             fields.insert("tag".to_string(), Value::String(name));
             send_simple(&config, "tag", fields)
+        }
+        Command::OutputMode(mode) => {
+            let mut args = Map::new();
+            args.insert("mode".to_string(), Value::String(mode));
+            let mut fields = Map::new();
+            fields.insert("name".to_string(), Value::String("output_mode".to_string()));
+            fields.insert("args".to_string(), Value::Object(args));
+            send_simple(&config, "command", fields)
         }
         Command::Custom { name, args } => {
             let mut fields = Map::new();

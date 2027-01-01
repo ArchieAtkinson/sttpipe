@@ -57,12 +57,17 @@ fn status_fields(
     input_level: f32,
     display: &DisplayStore,
     error: Option<&str>,
+    output_mode: OutputMode,
 ) -> Map<String, Value> {
     let level = ((input_level as f64) * 1000.0).round() / 1000.0;
     let mut status = Map::new();
     status.insert("state".to_string(), Value::String(state.to_string()));
     status.insert("tag".to_string(), tag_value(tag));
     status.insert("input_level".to_string(), json!(level));
+    status.insert(
+        "output_mode".to_string(),
+        Value::String(output_mode.as_str().to_string()),
+    );
     status.insert("display".to_string(), Value::Object(display.payload()));
     if let Some(error) = error {
         status.insert("error".to_string(), Value::String(error.to_string()));
@@ -140,6 +145,7 @@ struct StatusSnapshot {
     input_level: f32,
     session_generation: u64,
     error: Option<String>,
+    output_mode: OutputMode,
 }
 
 #[derive(Clone)]
@@ -316,6 +322,7 @@ impl Daemon {
             input_level: 0.0,
             session_generation: 0,
             error: None,
+            output_mode: config.output_mode,
         }));
         let engine_config = EngineConfig {
             stream: stream_spec(&config),
@@ -410,6 +417,7 @@ impl Inner {
         snapshot.input_level = self.input_level;
         snapshot.session_generation = self.session_generation;
         snapshot.error = self.error.clone();
+        snapshot.output_mode = self.config.output_mode;
     }
 
     fn reply(&self, ok: bool, error: Option<&str>, extra: Map<String, Value>) -> Value {
@@ -419,6 +427,7 @@ impl Inner {
             self.input_level,
             &self.display,
             error.or(self.error.as_deref()),
+            self.config.output_mode,
         );
         reply.insert("ok".to_string(), Value::Bool(ok));
         if self.config.output_mode.is_draft() {

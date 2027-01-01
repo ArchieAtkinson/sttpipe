@@ -18,7 +18,7 @@ fn unknown_subcommand_exits_with_usage_error() {
 
 #[test]
 fn invalid_arguments_return_clear_errors() {
-    let cases: [(&[&str], &str); 9] = [
+    let cases: [(&[&str], &str); 11] = [
         (&["--config"], "--config requires a path"),
         (&["serve", "--bogus"], "invalid arguments for serve"),
         (&["overlay", "x"], "invalid arguments for overlay"),
@@ -29,6 +29,8 @@ fn invalid_arguments_return_clear_errors() {
         (&["status", "x"], "invalid arguments for status"),
         (&["tag"], "tag requires a name"),
         (&["tag", ""], "tag must not be empty"),
+        (&["output-mode"], "output-mode requires a mode"),
+        (&["output-mode", ""], "output-mode must not be empty"),
         (&["command"], "command requires a name"),
         (&["command", "x", "bad"], "key=value"),
     ];
@@ -56,6 +58,8 @@ fn parse_global_config_and_simple_commands() {
         let parsed = parse_args(&[arg.to_string()]).unwrap();
         assert_eq!(parsed.command, expected);
     }
+    let parsed = parse_args(&["output-mode".to_string(), "draft".to_string()]).unwrap();
+    assert_eq!(parsed.command, Command::OutputMode("draft".to_string()));
     let parsed = parse_args(&["command".to_string(), "end-paragraph".to_string()]).unwrap();
     assert_eq!(
         parsed.command,

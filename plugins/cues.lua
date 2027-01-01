@@ -25,6 +25,7 @@ local DEFAULT_COMMAND_CUES = {
 
 local DEFAULT_EVENT_CUES = {
   error = "error",
+  command_error = "error",
 }
 
 local function copy_table(source)
@@ -317,7 +318,14 @@ local function on_event(event)
   end
 end
 
-local function on_command(name, _args)
+local function on_command(name, args)
+  if name == "cue" then
+    local tone = args and args.name
+    if type(tone) == "string" and tones[tone] ~= nil then
+      play(tone)
+    end
+    return true
+  end
   local tone = command_cues[name]
   if tone == nil then
     return false

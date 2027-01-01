@@ -357,6 +357,32 @@ fn cues_reads_tag_cues_from_plugin_config() {
 }
 
 #[test]
+fn cues_plays_command_error_event_and_cue_command() {
+    let dir = temp_dir("command-error");
+    let harness = Harness::with_fake_player(&dir);
+
+    // A rejected toolkit command emits a `command_error` lifecycle event and
+    // the default event map plays the error tone.
+    harness.send(event("command_error", Tag::prose(), JsonMap::new()));
+
+    // An explicit `cue` command plays the requested tone.
+    harness.dispatcher.command("cue", json!({"name": "error"}));
+    assert!(harness.dispatcher.drain(Duration::from_secs(5)));
+
+    // An unknown cue name is a silent no-op.
+    harness.dispatcher.command("cue", json!({"name": "nope"}));
+    assert!(harness.dispatcher.drain(Duration::from_secs(5)));
+
+    let error = harness
+        .cue_dir
+        .join("error.wav")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(harness.calls(), vec![error.clone(), error]);
+    assert!(harness.sink.fatals().is_empty());
+}
+
+#[test]
 fn cues_plays_custom_tag_command_and_event_cues() {
     let dir = temp_dir("custom-triggers");
     let (script, player_log) = write_player(&dir);

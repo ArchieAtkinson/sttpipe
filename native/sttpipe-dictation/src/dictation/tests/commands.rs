@@ -1,4 +1,4 @@
-use serde_json::{json, Map};
+use serde_json::{json, Map, Value};
 
 use crate::stream::OutputOp;
 
@@ -113,4 +113,102 @@ fn command_tag_is_builtin_without_generic_command_event() {
         .ops()
         .iter()
         .any(|op| matches!(op, OutputOp::Command { .. })));
+}
+
+#[test]
+fn command_output_mode_switches_while_idle_without_generic_command_event() {
+    let h = make();
+    assert_eq!(h.daemon.status()["output_mode"], json!("stream"));
+
+    let reply = h
+        .daemon
+        .command("output_mode", value_map(vec![("mode", json!("draft"))]));
+    assert_eq!(reply["ok"], json!(true));
+    assert_eq!(h.daemon.status()["output_mode"], json!("draft"));
+
+    let reply = h
+        .daemon
+        .command("output_mode", value_map(vec![("mode", json!("segment"))]));
+    assert_eq!(reply["ok"], json!(true));
+    assert_eq!(h.daemon.status()["output_mode"], json!("segment"));
+
+    let event = h
+        .events()
+        .into_iter()
+        .find(|event| event.name == "output_mode")
+        .expect("output_mode event");
+    assert_eq!(event.data["mode"], json!("draft"));
+    let modes: Vec<Value> = h
+        .events()
+        .into_iter()
+        .filter(|event| event.name == "output_mode")
+        .map(|event| event.data["mode"].clone())
+        .collect();
+    assert_eq!(modes, vec![json!("draft"), json!("segment")]);
+    assert!(!h.events().iter().any(|event| event.name == "command"));
+    assert!(!h
+        .ops()
+        .iter()
+        .any(|op| matches!(op, OutputOp::Command { .. })));
+}
+
+#[test]
+fn output_mode_invalid_or_missing_is_rejected_with_command_error() {
+    let h = make();
+
+    let reply = h
+        .daemon
+        .command("output_mode", value_map(vec![("mode", json!("nope"))]));
+    assert_eq!(reply["ok"], json!(false));
+    assert_eq!(
+        reply["error"],
+        json!("output_mode must be \"stream\", \"segment\" or \"draft\"")
+    );
+
+    let reply = h.daemon.command("output_mode", Map::new());
+    assert_eq!(reply["ok"], json!(false));
+    assert_eq!(reply["error"], json!("output_mode requires a mode"));
+
+    assert_eq!(h.daemon.status()["output_mode"], json!("stream"));
+    assert!(h.events().iter().any(|event| event.name == "command_error"));
+    assert!(!h.events().iter().any(|event| event.name == "output_mode"));
+}
+
+#[test]
+fn output_mode_refused_while_recording() {
+    let h = make();
+    h.start();
+
+    let reply = h
+        .daemon
+        .command("output_mode", value_map(vec![("mode", json!("draft"))]));
+    assert_eq!(reply["ok"], json!(false));
+    assert_eq!(
+        reply["error"],
+        json!("cannot change output_mode while recording")
+    );
+    assert_eq!(h.daemon.status()["state"], json!("recording"));
+    assert_eq!(h.daemon.status()["output_mode"], json!("stream"));
+
+    let error_event = h
+        .events()
+        .into_iter()
+        .find(|event| event.name == "command_error")
+        .expect("command_error event");
+    assert_eq!(error_event.data["name"], json!("output_mode"));
+    assert!(!h.events().iter().any(|event| event.name == "output_mode"));
+}
+
+#[test]
+fn rejected_tag_emits_command_error() {
+    let h = make();
+    let reply = h.daemon.tag("");
+    assert_eq!(reply["ok"], json!(false));
+    assert_eq!(reply["error"], json!("tag must not be empty"));
+    let event = h
+        .events()
+        .into_iter()
+        .find(|event| event.name == "command_error")
+        .expect("command_error event");
+    assert_eq!(event.data["name"], json!("tag"));
 }
