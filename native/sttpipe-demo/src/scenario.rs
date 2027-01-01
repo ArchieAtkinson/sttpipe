@@ -299,16 +299,21 @@ impl Timeline {
                     }
                 }
                 Event::DraftCommit { suffix, .. } => {
-                    draft.text.push_str(&draft.preview);
-                    draft.preview.clear();
-                    draft.text.push_str(&draft.tentative);
-                    draft.tentative.clear();
+                    let preview = std::mem::take(&mut draft.preview);
+                    append_draft_run(&mut draft.text, &preview);
+                    let tentative = std::mem::take(&mut draft.tentative);
+                    append_draft_run(&mut draft.text, &tentative);
                     draft.text.push_str(suffix);
                 }
                 Event::DraftAccept { .. } => {
-                    text.push_str(&draft.text);
-                    text.push_str(&draft.preview);
-                    text.push_str(&draft.tentative);
+                    let parts = [
+                        std::mem::take(&mut draft.text),
+                        std::mem::take(&mut draft.preview),
+                        std::mem::take(&mut draft.tentative),
+                    ];
+                    for part in &parts {
+                        append_draft_run(&mut text, part);
+                    }
                     draft = DraftState::default();
                 }
                 Event::Level { .. } => {}
@@ -345,6 +350,20 @@ impl Timeline {
         }
         self.levels.last().map_or(0.0, |&(_, level)| level)
     }
+}
+
+/// Mirrors the boundary space the overlay and daemon insert between draft runs
+/// when neither side already has whitespace.
+fn append_draft_run(target: &mut String, part: &str) {
+    if part.is_empty() {
+        return;
+    }
+    if let (Some(previous), Some(next)) = (target.chars().last(), part.chars().next()) {
+        if !previous.is_whitespace() && !next.is_whitespace() {
+            target.push(' ');
+        }
+    }
+    target.push_str(part);
 }
 
 fn typed_prefix(text: &str, at_ms: u64, over_ms: u64, time_ms: u64) -> String {

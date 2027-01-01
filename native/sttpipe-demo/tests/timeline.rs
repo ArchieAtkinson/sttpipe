@@ -154,6 +154,24 @@ fn draft_text_stays_in_the_overlay_until_it_is_accepted() {
 }
 
 #[test]
+fn draft_runs_get_a_boundary_space_when_written_out() {
+    let timeline = timeline_for(
+        r##"[
+            {"at_ms": 0, "kind": "state", "state": "recording"},
+            {"at_ms": 0, "kind": "draft_type", "over_ms": 100, "zone": "preview", "text": "hello"},
+            {"at_ms": 100, "kind": "draft_type", "over_ms": 100, "zone": "tentative", "text": "world"},
+            {"at_ms": 200, "kind": "draft_commit", "suffix": "", "key": "Mod+Return"},
+            {"at_ms": 300, "kind": "draft_accept", "key": "Mod+A"},
+            {"at_ms": 300, "kind": "state", "state": "idle", "key": "Mod+A"}
+        ]"##,
+        1000,
+    );
+
+    assert_eq!(timeline.state_at(200).draft.text, "hello world");
+    assert_eq!(timeline.state_at(300).text, "# Notes\n\nhello world");
+}
+
+#[test]
 fn rejects_unknown_keybinds_and_draft_edits_during_typing() {
     let error = Timeline::from_json(
         r##"{"width": 640, "height": 360, "fps": 10, "duration_ms": 1000,

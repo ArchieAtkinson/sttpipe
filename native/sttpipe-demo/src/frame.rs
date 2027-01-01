@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use sttpipe_overlay::anim::{DraftAnimation, FormAnimation};
+use sttpipe_overlay::anim::{DraftAnimation, FormAnimation, FRAME_INTERVAL};
 use sttpipe_overlay::draft::{draft_box_height, draft_layout, DraftGate, DraftRender};
 use sttpipe_overlay::draw::{render_overlay, OverlayFonts};
 use sttpipe_overlay::layout::{
@@ -181,6 +181,12 @@ impl FrameRenderer {
         let now = base + Duration::from_millis(time_ms);
         let mut gate = DraftGate::default();
         let mut animation = DraftAnimation::new();
+        let step_ms = (FRAME_INTERVAL.as_millis() as u64).max(1);
+
+        // The draft card's target height changes as text wraps. Replay updates
+        // at the overlay's animation cadence so each retarget can finish its
+        // tween instead of being restarted at the render timestamp.
+        let mut samples = Vec::new();
         for event in &self.timeline.scenario().events {
             let at_ms = match event {
                 Event::State { at_ms, .. }
@@ -192,6 +198,18 @@ impl FrameRenderer {
             if at_ms > time_ms {
                 break;
             }
+            samples.push(at_ms);
+        }
+        let mut sample = 0;
+        while sample < time_ms {
+            samples.push(sample);
+            sample += step_ms;
+        }
+        samples.push(time_ms);
+        samples.sort_unstable();
+        samples.dedup();
+
+        for at_ms in samples {
             let state = self.timeline.state_at(at_ms);
             self.update_draft_animation(
                 &mut gate,
@@ -200,8 +218,6 @@ impl FrameRenderer {
                 base + Duration::from_millis(at_ms),
             );
         }
-        let current = self.timeline.state_at(time_ms);
-        self.update_draft_animation(&mut gate, &mut animation, &current, now);
         DraftPaint {
             visible: animation.is_visible(now),
             open: animation.open_fraction(now),

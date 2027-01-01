@@ -126,6 +126,27 @@ fn draft_text_is_visible_in_the_overlay_before_it_is_accepted() {
 }
 
 #[test]
+fn a_growing_draft_card_animates_to_fit_multiple_lines() {
+    let long =
+        "The draft card keeps growing as more words arrive so every line stays visible. ".repeat(4);
+    let events = format!(
+        r##"[
+            {{"at_ms": 0, "kind": "state", "state": "recording"}},
+            {{"at_ms": 50, "kind": "draft_type", "over_ms": 500, "zone": "preview", "text": "{long}"}}
+        ]"##
+    );
+    let renderer = renderer(&events);
+
+    let early = renderer.render(100).unwrap();
+    let grown = renderer.render(900).unwrap();
+
+    assert!(
+        changed_pixels(&early, &grown, 110, 280) > 300,
+        "the card should extend below the one-line height once the draft wraps"
+    );
+}
+
+#[test]
 fn frames_are_deterministic_and_a_tag_change_repaints_the_panel() {
     let renderer = renderer(
         r##"[
