@@ -20,7 +20,7 @@ This document is the normative contract for Lua plugins, plugin-emitted events, 
 | `command_argv(string)` | Shell-style argv split with leading `~` expansion. |
 | `run(argv, opts)` | Blocking subprocess; returns `{ stdout, stderr, code, timed_out, error }`. |
 | `spawn(argv, opts)` | Async subprocess, consumer role only (other roles raise a Lua error). Returns the integer job id; completion arrives at `on_job(job, result)`. |
-| `status()` | Read-only snapshot `{ state, tag, input_level, display }`; does not take the daemon lock and is safe from formatter/transformer callbacks. |
+| `status()` | Read-only snapshot `{ state, tag, input_level, display }`, plus an optional `error` string while the daemon holds an error from a failure that has not been cleared by a new recording; does not take the daemon lock and is safe from formatter/transformer callbacks. |
 | `timeline()` | Current `{ events, tokens }` payload, same shape as `event.timeline`. |
 | `display(name, item)` | Publish or remove a display item in this plugin's namespace; returns `true`. See [Display items](#display-items). |
 | `send(role, message)` | Queue a JSON-serializable message to another role VM of the same plugin. Returns `true` when queued, `false` when the target inbox is full. Unknown role or non-serializable value raises a Lua error. |

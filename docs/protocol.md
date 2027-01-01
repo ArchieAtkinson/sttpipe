@@ -46,7 +46,7 @@ In `output_mode = "draft"` status replies also include a `draft` object:
 
 `state` is `"idle"` or `"recording"`. Capture, STT or plugin failures stop an active session and report `idle` with an `error` event; an `stt-final` text-divergence error emits the `error` event while the session stays `recording`. `tag` is the active opaque tag string or `null` when no tag is active. `input_level` is the current smoothed input level (0–1) rounded to three decimals, and is 0 while idle. `display` is the same map as the `display` reply's `items`.
 
-While the daemon is holding an error from a failed or interrupted recording, successful status replies (including status pushes and plugin status callbacks) also include a transient `"error": "<message>"` field. It holds across the failure's idle state until the next recording actually starts, at which point it is cleared and omitted; a daemon restart clears it as well. Failed replies keep their own `error` message.
+While the daemon is holding an error from a failed or interrupted recording, successful status/query replies also include a transient `"error": "<message>"` field. The plugin status snapshot (`status()`; see [docs/api.md](api.md)) exposes the same optional field. It holds across the failure's idle state until the next recording actually starts, at which point it is cleared and omitted; a daemon restart clears it as well. Failed replies keep their own `error` message.
 
 ### Display items
 
