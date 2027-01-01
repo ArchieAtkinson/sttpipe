@@ -207,6 +207,30 @@ pub struct PanelModel {
     pub draft: Option<DraftView>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayForm {
+    Dot,
+    Pill,
+}
+
+/// Chooses the physical form of the overlay handle. The overlay collapses to a
+/// dot only when the daemon is connected and idle with nothing else to show;
+/// offline and active states keep the pill so they remain visible.
+pub fn overlay_form(snapshot: &OverlaySnapshot, panel: &PanelModel) -> OverlayForm {
+    if !snapshot.connected || snapshot.state != "idle" || panel.draft.is_some() {
+        return OverlayForm::Pill;
+    }
+    let only_state = panel
+        .items
+        .iter()
+        .all(|item| matches!(item, InlineItem::State { .. }));
+    if only_state {
+        OverlayForm::Dot
+    } else {
+        OverlayForm::Pill
+    }
+}
+
 fn state_label(connected: bool, state: &str) -> &'static str {
     if !connected {
         return "OFF";
@@ -815,5 +839,80 @@ mod tests {
             "draft": {"text": "", "preview": "", "tentative": " "}
         }));
         assert_eq!(build_panel(&empty_recording, &selected.items).draft, None);
+    }
+
+    #[test]
+    fn overlay_form_selects_dot_only_when_connected_idle_and_empty() {
+        let state_only = parse_overlay_items(&["state".to_string()]).items;
+        let with_tag = parse_overlay_items(&["state".to_string(), "tag".to_string()]).items;
+        let with_draft = parse_overlay_items(&[
+            "state".to_string(),
+            "draft".to_string(),
+        ])
+        .items;
+
+        let idle = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": null,
+            "input_level": 0.0,
+            "display": {}
+        }));
+        let panel = build_panel(&idle, &state_only);
+        assert_eq!(overlay_form(&idle, &panel), OverlayForm::Dot);
+
+        let offline = OverlaySnapshot::offline();
+        let panel = build_panel(&offline, &state_only);
+        assert_eq!(overlay_form(&offline, &panel), OverlayForm::Pill);
+
+        let recording = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": null,
+            "input_level": 0.2,
+            "display": {}
+        }));
+        let panel = build_panel(&recording, &state_only);
+        assert_eq!(overlay_form(&recording, &panel), OverlayForm::Pill);
+
+        let idle_tag = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": "prose",
+            "input_level": 0.0,
+            "display": {}
+        }));
+        let panel = build_panel(&idle_tag, &with_tag);
+        assert_eq!(overlay_form(&idle_tag, &panel), OverlayForm::Pill);
+
+        // A tag that is not selected for display does not force the pill.
+        let panel = build_panel(&idle_tag, &state_only);
+        assert_eq!(overlay_form(&idle_tag, &panel), OverlayForm::Dot);
+
+        let idle_display = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": null,
+            "input_level": 0.0,
+            "display": {"demo.text": {"type": "text", "text": "hi"}}
+        }));
+        let with_display = parse_overlay_items(&[
+            "state".to_string(),
+            "demo.text".to_string(),
+        ])
+        .items;
+        let panel = build_panel(&idle_display, &with_display);
+        assert_eq!(overlay_form(&idle_display, &panel), OverlayForm::Pill);
+
+        let idle_draft = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": null,
+            "input_level": 0.0,
+            "display": {},
+            "draft": {"text": "hello", "preview": ""}
+        }));
+        let panel = build_panel(&idle_draft, &with_draft);
+        assert_eq!(overlay_form(&idle_draft, &panel), OverlayForm::Pill);
     }
 }

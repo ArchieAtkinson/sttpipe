@@ -3,8 +3,8 @@ use voice_bridge_toolkit::display::DisplayPrimitive;
 use crate::overlay::anim::{DraftAnimation, FRAME_INTERVAL};
 use crate::overlay::client::{fetch_snapshot, POLL_TIMEOUT};
 use crate::overlay::model::{
-    build_panel, parse_overlay_items, DraftView, InlineItem, OverlayItem, OverlaySnapshot,
-    PanelModel,
+    build_panel, overlay_form, parse_overlay_items, DraftView, InlineItem, OverlayForm,
+    OverlayItem, OverlaySnapshot, PanelModel,
 };
 use fontdue::{Font, FontSettings};
 use smithay_client_toolkit::delegate_layer;
@@ -14,9 +14,11 @@ use smithay_client_toolkit::globals::GlobalData;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
-    wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_surface,
+    wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_surface,
 };
-use smithay_client_toolkit::reexports::client::{Connection, Dispatch, Proxy, QueueHandle};
+use smithay_client_toolkit::reexports::client::{
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
+};
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
@@ -24,6 +26,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use std::fs;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 use tiny_skia::{
@@ -32,6 +35,10 @@ use tiny_skia::{
 };
 
 const ROW_HEIGHT: u32 = 28;
+const DOT_ONLY_DIAMETER: f32 = 12.0;
+const HANDLE_HIT_SIZE: i32 = 24;
+const DRAG_THRESHOLD: f64 = 3.0;
+const BTN_LEFT: u32 = 0x110;
 const SIDE_PADDING: f32 = 10.0;
 const CELL_PADDING: f32 = 10.0;
 const INLINE_GAP: f32 = 10.0;
@@ -113,20 +120,238 @@ fn inline_row_width(font: &Font, items: &[InlineItem]) -> f32 {
     SIDE_PADDING * 2.0 + elements + gaps
 }
 
-fn envelope_size(row_width: f32, reserve_draft: bool) -> (u32, u32) {
-    let card_width = if reserve_draft {
-        DRAFT_MAX_WIDTH as f32
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+impl Rect {
+    fn contains(&self, point: (f64, f64)) -> bool {
+        point.0 >= self.x as f64
+            && point.0 < (self.x + self.width) as f64
+            && point.1 >= self.y as f64
+            && point.1 < (self.y + self.height) as f64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftPlacement {
+    Above,
+    Below,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayLayout {
+    anchor: (i32, i32),
+    output_size: (i32, i32),
+    form: OverlayForm,
+    placement: DraftPlacement,
+    surface_size: (u32, u32),
+    surface_pos: (i32, i32),
+    handle_rect: Rect,
+    card_rect: Option<Rect>,
+    hit_rect: Rect,
+}
+
+fn handle_size_for(form: OverlayForm, row_width: f32) -> (i32, i32) {
+    match form {
+        OverlayForm::Dot => (HANDLE_HIT_SIZE, HANDLE_HIT_SIZE),
+        OverlayForm::Pill => ((row_width.ceil() as i32).max(1), ROW_HEIGHT as i32),
+    }
+}
+
+fn clamp_anchor(
+    anchor: (i32, i32),
+    handle_size: (i32, i32),
+    output_size: (i32, i32),
+) -> (i32, i32) {
+    let max_x = (output_size.0 - handle_size.0).max(0);
+    let max_y = (output_size.1 - handle_size.1).max(0);
+    (anchor.0.clamp(0, max_x), anchor.1.clamp(0, max_y))
+}
+
+fn default_anchor(output_size: (i32, i32), handle_size: (i32, i32)) -> (i32, i32) {
+    let max_x = (output_size.0 - handle_size.0).max(0);
+    ((max_x / 2).max(0), OVERLAY_TOP_MARGIN as i32)
+}
+
+fn draft_placement(
+    anchor: (i32, i32),
+    handle_size: (i32, i32),
+    card_height: i32,
+    output_size: (i32, i32),
+) -> DraftPlacement {
+    let need = card_height + DRAFT_GAP.ceil() as i32;
+    let above = anchor.1;
+    let below = output_size.1 - (anchor.1 + handle_size.1);
+    if below >= need {
+        DraftPlacement::Below
+    } else if above >= need {
+        DraftPlacement::Above
+    } else if above >= below {
+        DraftPlacement::Above
     } else {
-        0.0
+        DraftPlacement::Below
+    }
+}
+
+fn card_size() -> (i32, i32) {
+    (
+        DRAFT_MAX_WIDTH as i32,
+        draft_box_height(DRAFT_MAX_LINES).ceil() as i32,
+    )
+}
+
+fn layout_overlay(
+    anchor: (i32, i32),
+    output_size: (i32, i32),
+    form: OverlayForm,
+    row_width: f32,
+    reserve_card: bool,
+) -> OverlayLayout {
+    let handle_size = handle_size_for(form, row_width);
+    let anchor = clamp_anchor(anchor, handle_size, output_size);
+    let card = (reserve_card && form == OverlayForm::Pill).then(card_size);
+    let placement = match card {
+        Some((_, card_height)) => {
+            draft_placement(anchor, handle_size, card_height, output_size)
+        }
+        None => DraftPlacement::Below,
     };
-    let card_height = if reserve_draft {
-        DRAFT_GAP + draft_box_height(DRAFT_MAX_LINES)
+    let pad = ENVELOPE_PAD as i32;
+    let gap = DRAFT_GAP.ceil() as i32;
+    let card_width = card.map_or(0, |size| size.0);
+    let card_height = card.map_or(0, |size| size.1);
+    let content_width = handle_size.0.max(card_width);
+    let content_height = if card.is_some() {
+        handle_size.1 + gap + card_height
     } else {
-        0.0
+        handle_size.1
     };
-    let width = row_width.max(card_width) + ENVELOPE_PAD * 2.0;
-    let height = ROW_HEIGHT as f32 + card_height + ENVELOPE_PAD * 2.0;
-    (width.ceil() as u32, height.ceil() as u32)
+    let surface_width = content_width + pad * 2;
+    let surface_height = content_height + pad * 2;
+    let handle_x = pad + (content_width - handle_size.0) / 2;
+    let handle_y_in_content = if card.is_some() && placement == DraftPlacement::Above {
+        card_height + gap
+    } else {
+        0
+    };
+    let handle_y = pad + handle_y_in_content;
+    let handle_rect = Rect {
+        x: handle_x,
+        y: handle_y,
+        width: handle_size.0,
+        height: handle_size.1,
+    };
+    let card_rect = card.map(|(width, height)| Rect {
+        x: pad + (content_width - width) / 2,
+        y: if placement == DraftPlacement::Above {
+            pad
+        } else {
+            pad + handle_size.1 + gap
+        },
+        width,
+        height,
+    });
+    let surface_pos = (anchor.0 - handle_rect.x, anchor.1 - handle_rect.y);
+    let hit_rect = handle_rect;
+    OverlayLayout {
+        anchor,
+        output_size,
+        form,
+        placement,
+        surface_size: (surface_width as u32, surface_height as u32),
+        surface_pos,
+        handle_rect,
+        card_rect,
+        hit_rect,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    start_pointer: (f64, f64),
+    start_surface_pos: (i32, i32),
+    start_anchor: (i32, i32),
+    moved: bool,
+}
+
+impl DragState {
+    fn begin(pointer: (f64, f64), surface_pos: (i32, i32), anchor: (i32, i32)) -> Self {
+        Self {
+            start_pointer: pointer,
+            start_surface_pos: surface_pos,
+            start_anchor: anchor,
+            moved: false,
+        }
+    }
+
+    fn motion(
+        &mut self,
+        pointer: (f64, f64),
+        committed_surface_pos: (i32, i32),
+        handle_size: (i32, i32),
+        output_size: (i32, i32),
+    ) -> (i32, i32) {
+        let dx = (committed_surface_pos.0 as f64 + pointer.0)
+            - (self.start_surface_pos.0 as f64 + self.start_pointer.0);
+        let dy = (committed_surface_pos.1 as f64 + pointer.1)
+            - (self.start_surface_pos.1 as f64 + self.start_pointer.1);
+        if !self.moved && dx * dx + dy * dy > DRAG_THRESHOLD * DRAG_THRESHOLD {
+            self.moved = true;
+        }
+        if !self.moved {
+            return self.start_anchor;
+        }
+        clamp_anchor(
+            (
+                self.start_anchor.0 + dx.round() as i32,
+                self.start_anchor.1 + dy.round() as i32,
+            ),
+            handle_size,
+            output_size,
+        )
+    }
+
+    fn finish(&self, anchor: (i32, i32)) -> Option<(i32, i32)> {
+        self.moved.then_some(anchor)
+    }
+}
+
+const POSITION_FILE_NAME: &str = "overlay-position.json";
+
+fn position_file_path() -> Option<std::path::PathBuf> {
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".local/state"))
+        })?;
+    Some(state_home.join("voice-bridge").join(POSITION_FILE_NAME))
+}
+
+fn load_position(path: &std::path::Path) -> Option<(i32, i32)> {
+    let text = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let object = value.as_object()?;
+    let x = object.get("x")?.as_i64()?;
+    let y = object.get("y")?.as_i64()?;
+    let x = i32::try_from(x).ok()?;
+    let y = i32::try_from(y).ok()?;
+    Some((x, y))
+}
+
+fn save_position(path: &std::path::Path, anchor: (i32, i32)) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let data = serde_json::json!({"x": anchor.0, "y": anchor.1});
+    fs::write(path, format!("{data}\n"))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -383,6 +608,7 @@ impl OverlayFonts {
 struct App {
     shm: Shm,
     _layer_shell: LayerShell,
+    compositor: wl_compositor::WlCompositor,
     output_state: OutputState,
     pool: SlotPool,
     surface: wl_surface::WlSurface,
@@ -392,6 +618,7 @@ struct App {
     items: Vec<OverlayItem>,
     snapshot: OverlaySnapshot,
     panel: PanelModel,
+    form: OverlayForm,
     anim: DraftAnimation,
     draft_gate: DraftGate,
     shown_draft: Option<DraftView>,
@@ -401,6 +628,16 @@ struct App {
     needs_redraw: bool,
     next_frame: Option<Instant>,
     closed: bool,
+    _seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    pointer_pos: (f64, f64),
+    drag: Option<DragState>,
+    anchor: (i32, i32),
+    anchor_explicit: bool,
+    output_size: (i32, i32),
+    layout: OverlayLayout,
+    committed_surface_pos: (i32, i32),
+    position_path: Option<std::path::PathBuf>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, smithay_client_toolkit::reexports::client::globals::GlobalListContents>
@@ -453,6 +690,71 @@ impl Dispatch<wl_region::WlRegion, ()> for App {
     }
 }
 
+impl Dispatch<wl_seat::WlSeat, GlobalData> for App {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _data: &GlobalData,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            let capabilities = wl_seat::Capability::from_bits_truncate(capabilities.into());
+            if capabilities.contains(wl_seat::Capability::Pointer) {
+                if state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            } else if let Some(pointer) = state.pointer.take() {
+                if pointer.version() >= 3 {
+                    pointer.release();
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for App {
+    fn event(
+        state: &mut Self,
+        _pointer: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_pos = (surface_x, surface_y);
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_pos = (surface_x, surface_y);
+                state.pointer_moved(qh);
+            }
+            wl_pointer::Event::Button {
+                button, state: button_state, ..
+            } => match button_state {
+                WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                    state.pointer_pressed(button);
+                }
+                WEnum::Value(wl_pointer::ButtonState::Released) => {
+                    state.pointer_released(button);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
 impl ShmHandler for App {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -472,16 +774,14 @@ impl LayerShellHandler for App {
     fn configure(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _layer: &LayerSurface,
-        configure: LayerSurfaceConfigure,
+        _configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        let (width, height) = configure.new_size;
-        let row_width = inline_row_width(&self.fonts.ui, &self.panel.items);
-        let (fallback_width, fallback_height) = envelope_size(row_width, self.reserve_draft);
-        self.width = if width == 0 { fallback_width } else { width };
-        self.height = if height == 0 { fallback_height } else { height };
+        self.sync_layout(qh);
+        self.width = self.layout.surface_size.0;
+        self.height = self.layout.surface_size.1;
         self.configured = true;
         self.needs_redraw = true;
     }
@@ -1014,17 +1314,44 @@ fn draw_inline_row(
     }
 }
 
-fn render_panel(
+fn render_overlay(
     pixmap: &mut Pixmap,
     fonts: &OverlayFonts,
     panel: &PanelModel,
     draft: Option<&DraftRender<'_>>,
+    form: OverlayForm,
+    layout: &OverlayLayout,
     scale: f32,
 ) {
     let logical_width = pixmap.width() as f32 / scale;
     let row_width = inline_row_width(&fonts.ui, &panel.items);
-    let pill_x = ((logical_width - row_width) / 2.0).max(0.0);
-    let pill_y = ENVELOPE_PAD;
+    let handle_center_x = layout.handle_rect.x as f32 + layout.handle_rect.width as f32 / 2.0;
+    let handle_center_y = layout.handle_rect.y as f32 + layout.handle_rect.height as f32 / 2.0;
+    if form == OverlayForm::Dot {
+        let dot = palette(&panel.style).dot;
+        for (grow, alpha, offset_y) in [(4.0_f32, 10_u8, 2.0_f32), (2.0, 16, 1.0)] {
+            draw_dot(
+                pixmap,
+                handle_center_x,
+                handle_center_y + offset_y,
+                DOT_ONLY_DIAMETER + grow * 2.0,
+                (0, 0, 0, alpha),
+                scale,
+            );
+        }
+        draw_dot(
+            pixmap,
+            handle_center_x,
+            handle_center_y,
+            DOT_ONLY_DIAMETER,
+            (dot.0, dot.1, dot.2, 255),
+            scale,
+        );
+        return;
+    }
+    let pill_x = layout.handle_rect.x as f32;
+    let pill_y = layout.handle_rect.y as f32;
+    let content_center_x = logical_width / 2.0;
 
     if let Some(draft) = draft {
         let open = draft.open.clamp(0.0, 1.0);
@@ -1032,8 +1359,11 @@ fn render_panel(
         let card_width = row_width + (target_width - row_width) * open;
         let card_height = draft.height.max(0.0);
         if open > 0.0 && card_height > 0.0 {
-            let card_x = ((logical_width - card_width) / 2.0).max(0.0);
-            let card_y = pill_y + ROW_HEIGHT as f32 + DRAFT_GAP;
+            let card_x = (content_center_x - card_width / 2.0).max(0.0);
+            let card_y = match layout.placement {
+                DraftPlacement::Above => pill_y - DRAFT_GAP - card_height,
+                DraftPlacement::Below => pill_y + ROW_HEIGHT as f32 + DRAFT_GAP,
+            };
             let radius = PILL_RADIUS + (CARD_RADIUS - PILL_RADIUS) * open;
             draw_shadow(
                 pixmap, card_x, card_y, card_width, card_height, radius, open, scale,
@@ -1109,6 +1439,118 @@ impl App {
             .clamp(1, MAX_BUFFER_SCALE)
     }
 
+    fn current_output_size(&self) -> Option<(i32, i32)> {
+        self.output_state
+            .outputs()
+            .filter_map(|output| self.output_state.info(&output))
+            .filter_map(|info| info.logical_size)
+            .find(|(width, height)| *width > 0 && *height > 0)
+    }
+
+    fn apply_layer_layout(&self, qh: &QueueHandle<Self>) {
+        self._layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        self._layer
+            .set_size(self.layout.surface_size.0, self.layout.surface_size.1);
+        self._layer.set_margin(
+            self.layout.surface_pos.1,
+            0,
+            0,
+            self.layout.surface_pos.0,
+        );
+        let region = self.compositor.create_region(qh, ());
+        let hit = self.layout.hit_rect;
+        region.add(hit.x, hit.y, hit.width, hit.height);
+        self._layer.set_input_region(Some(&region));
+        region.destroy();
+    }
+
+    fn sync_layout(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let output_size = self.current_output_size().unwrap_or(self.output_size);
+        let row_width = inline_row_width(&self.fonts.ui, &self.panel.items);
+        let handle_size = handle_size_for(self.form, row_width);
+        let anchor = if self.anchor_explicit {
+            clamp_anchor(self.anchor, handle_size, output_size)
+        } else {
+            clamp_anchor(
+                default_anchor(output_size, handle_size),
+                handle_size,
+                output_size,
+            )
+        };
+        self.anchor = anchor;
+        self.output_size = output_size;
+        let layout = layout_overlay(
+            anchor,
+            output_size,
+            self.form,
+            row_width,
+            self.reserve_draft,
+        );
+        if layout == self.layout {
+            return false;
+        }
+        self.layout = layout;
+        self.width = layout.surface_size.0;
+        self.height = layout.surface_size.1;
+        self.apply_layer_layout(qh);
+        true
+    }
+
+    fn save_anchor(&self) {
+        if let Some(path) = &self.position_path {
+            if let Err(error) = save_position(path, self.anchor) {
+                eprintln!("voice-bridge overlay: failed to save position: {error}");
+            }
+        }
+    }
+
+    fn pointer_pressed(&mut self, button: u32) {
+        if button != BTN_LEFT || self.drag.is_some() {
+            return;
+        }
+        if self.layout.hit_rect.contains(self.pointer_pos) {
+            self.drag = Some(DragState::begin(
+                self.pointer_pos,
+                self.committed_surface_pos,
+                self.anchor,
+            ));
+        }
+    }
+
+    fn pointer_moved(&mut self, qh: &QueueHandle<Self>) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        let handle_size = (self.layout.handle_rect.width, self.layout.handle_rect.height);
+        let new_anchor = drag.motion(
+            self.pointer_pos,
+            self.committed_surface_pos,
+            handle_size,
+            self.output_size,
+        );
+        let moved = drag.moved;
+        if moved && new_anchor != self.anchor {
+            self.anchor = new_anchor;
+            self.anchor_explicit = true;
+            self.sync_layout(qh);
+            self.needs_redraw = true;
+        }
+    }
+
+    fn pointer_released(&mut self, button: u32) {
+        if button != BTN_LEFT {
+            return;
+        }
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if let Some(anchor) = drag.finish(self.anchor) {
+            self.anchor = anchor;
+            self.anchor_explicit = true;
+            self.save_anchor();
+        }
+    }
+
     fn draw(&mut self, _qh: &QueueHandle<Self>, now: Instant) -> Result<(), String> {
         let scale = self.output_scale();
         if self.surface.version() >= 3 {
@@ -1133,11 +1575,13 @@ impl App {
             height: self.anim.height(now),
             text_alpha: self.anim.text_alpha(now),
         });
-        render_panel(
+        render_overlay(
             &mut pixmap,
             &self.fonts,
             &self.panel,
             draft.as_ref(),
+            self.form,
+            &self.layout,
             scale_f,
         );
         let stride = (width * 4) as i32;
@@ -1173,6 +1617,7 @@ impl App {
             .map_err(|error| format!("failed to attach overlay buffer: {error}"))?;
         self.surface.damage(0, 0, width as i32, height as i32);
         self.surface.commit();
+        self.committed_surface_pos = self.layout.surface_pos;
         Ok(())
     }
 }
@@ -1200,6 +1645,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     let layer_shell = LayerShell::bind(&globals, &qh)
         .map_err(|error| format!("Wayland layer shell (wlr-layer-shell) is unavailable: {error}"))?;
     let output_state = OutputState::new(&globals, &qh);
+    let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=8, GlobalData).ok();
     debug_log(debug, "Wayland globals bound");
 
     let surface = compositor.create_surface(&qh, ());
@@ -1216,21 +1662,44 @@ pub fn run(config: &Config) -> Result<(), String> {
         .any(|item| matches!(item, OverlayItem::Draft));
     let snapshot = OverlaySnapshot::offline();
     let panel = build_panel(&snapshot, &items);
+    let form = overlay_form(&snapshot, &panel);
     let row_width = inline_row_width(&fonts.ui, &panel.items);
-    let (width, height) = envelope_size(row_width, reserve_draft);
-    // Anchoring to TOP alone makes the compositor center the surface
-    // horizontally at its requested size; adding LEFT|RIGHT would stretch it.
-    layer.set_anchor(Anchor::TOP);
-    layer.set_size(width, height);
-    layer.set_margin(
-        OVERLAY_TOP_MARGIN.saturating_sub(ENVELOPE_PAD as u32) as i32,
-        0,
-        0,
-        0,
+    let initial_output = output_state
+        .outputs()
+        .filter_map(|output| output_state.info(&output))
+        .filter_map(|info| info.logical_size)
+        .find(|(width, height)| *width > 0 && *height > 0)
+        .unwrap_or((1920, 1080));
+    let position_path = position_file_path();
+    let saved = position_path.as_deref().and_then(load_position);
+    let anchor_explicit = saved.is_some();
+    let handle_size = handle_size_for(form, row_width);
+    let anchor = saved
+        .map(|saved| clamp_anchor(saved, handle_size, initial_output))
+        .unwrap_or_else(|| {
+            clamp_anchor(
+                default_anchor(initial_output, handle_size),
+                handle_size,
+                initial_output,
+            )
+        });
+    let layout = layout_overlay(
+        anchor,
+        initial_output,
+        form,
+        row_width,
+        reserve_draft,
     );
+    let width = layout.surface_size.0;
+    let height = layout.surface_size.1;
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+    layer.set_size(width, height);
+    layer.set_margin(layout.surface_pos.1, 0, 0, layout.surface_pos.0);
     layer.set_exclusive_zone(0);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     let region = compositor.create_region(&qh, ());
+    let hit = layout.hit_rect;
+    region.add(hit.x, hit.y, hit.width, hit.height);
     layer.set_input_region(Some(&region));
     region.destroy();
     layer.wl_surface().commit();
@@ -1244,6 +1713,7 @@ pub fn run(config: &Config) -> Result<(), String> {
     let mut app = App {
         shm,
         _layer_shell: layer_shell,
+        compositor,
         output_state,
         pool,
         surface,
@@ -1253,6 +1723,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         items,
         snapshot,
         panel,
+        form,
         anim: DraftAnimation::new(),
         draft_gate: DraftGate::default(),
         shown_draft: None,
@@ -1262,6 +1733,16 @@ pub fn run(config: &Config) -> Result<(), String> {
         needs_redraw: false,
         next_frame: None,
         closed: false,
+        _seat: seat,
+        pointer: None,
+        pointer_pos: (0.0, 0.0),
+        drag: None,
+        anchor,
+        anchor_explicit,
+        output_size: initial_output,
+        layout,
+        committed_surface_pos: layout.surface_pos,
+        position_path,
     };
 
     let mut next_poll = Instant::now();
@@ -1289,13 +1770,7 @@ pub fn run(config: &Config) -> Result<(), String> {
                     ),
                 );
                 let panel = build_panel(&fetched, &app.items);
-                let row_width = inline_row_width(&app.fonts.ui, &panel.items);
-                let (width, height) = envelope_size(row_width, app.reserve_draft);
-                if width != app.width || height != app.height {
-                    app.width = width;
-                    app.height = height;
-                    app._layer.set_size(width, height);
-                }
+                let form = overlay_form(&fetched, &panel);
                 let recording = fetched.connected && fetched.state == "recording";
                 let has_content = panel.draft.is_some();
                 let present = app.draft_gate.update(recording, has_content);
@@ -1314,7 +1789,9 @@ pub fn run(config: &Config) -> Result<(), String> {
                     .is_animating(now)
                     .then_some(now + FRAME_INTERVAL);
                 app.panel = panel;
+                app.form = form;
                 app.snapshot = fetched;
+                app.sync_layout(&qh);
                 app.needs_redraw = true;
             }
             next_poll = now + POLL_INTERVAL;
@@ -1328,6 +1805,10 @@ pub fn run(config: &Config) -> Result<(), String> {
                     .is_animating(now)
                     .then_some(now + FRAME_INTERVAL);
             }
+        }
+
+        if app.sync_layout(&qh) {
+            app.needs_redraw = true;
         }
 
         if app.configured && app.needs_redraw {
@@ -1377,6 +1858,16 @@ mod tests {
         [data[index], data[index + 1], data[index + 2], data[index + 3]]
     }
 
+    fn test_layout(row_width: f32, reserve_card: bool) -> OverlayLayout {
+        layout_overlay(
+            (100, 100),
+            (4000, 4000),
+            OverlayForm::Pill,
+            row_width,
+            reserve_card,
+        )
+    }
+
     #[test]
     fn indicator_dots_scale_with_output_scale() {
         let fonts = OverlayFonts::load().unwrap();
@@ -1396,13 +1887,22 @@ mod tests {
         .items;
         let panel = build_panel(&snapshot, &items);
         let row_width = inline_row_width(&fonts.ui, &panel.items);
-        let (width, height) = envelope_size(row_width, false);
+        let layout = test_layout(row_width, false);
+        let (width, height) = layout.surface_size;
         let scale = 2.0_f32;
         let mut pixmap = Pixmap::new(width * 2, height * 2).unwrap();
-        render_panel(&mut pixmap, &fonts, &panel, None, scale);
+        render_overlay(
+            &mut pixmap,
+            &fonts,
+            &panel,
+            None,
+            OverlayForm::Pill,
+            &layout,
+            scale,
+        );
 
-        let pill_x = (width as f32 - row_width) / 2.0;
-        let dot_y = ((ENVELOPE_PAD + ROW_HEIGHT as f32 / 2.0) * scale) as u32;
+        let pill_x = layout.handle_rect.x as f32;
+        let dot_y = ((layout.handle_rect.y as f32 + ROW_HEIGHT as f32 / 2.0) * scale) as u32;
         let recording_x =
             ((pill_x + SIDE_PADDING + DOT_DIAMETER / 2.0) * scale) as u32;
         let recording = pixel(&pixmap, recording_x, dot_y);
@@ -1453,7 +1953,8 @@ mod tests {
         }));
         let panel = build_panel(&snapshot, &items);
         let row_width = inline_row_width(&fonts.ui, &panel.items);
-        let (width, height) = envelope_size(row_width, true);
+        let overlay_layout = test_layout(row_width, true);
+        let (width, height) = overlay_layout.surface_size;
         assert!(width >= DRAFT_MAX_WIDTH);
         assert!(height > ROW_HEIGHT);
         let layout = draft_layout(
@@ -1469,7 +1970,15 @@ mod tests {
             text_alpha: 1.0,
         };
         let mut pixmap = Pixmap::new(width, height).unwrap();
-        render_panel(&mut pixmap, &fonts, &panel, Some(&draft), 1.0);
+        render_overlay(
+            &mut pixmap,
+            &fonts,
+            &panel,
+            Some(&draft),
+            OverlayForm::Pill,
+            &overlay_layout,
+            1.0,
+        );
         if let Ok(path) = std::env::var("VB_PREVIEW_PNG") {
             pixmap.save_png(path).unwrap();
         }
@@ -1495,7 +2004,7 @@ mod tests {
         }));
         let collapsed = build_panel(&row_only, &items);
         assert_eq!(collapsed.draft, None);
-        let (_, pill_height) = envelope_size(row_width, false);
+        let (_, pill_height) = test_layout(row_width, false).surface_size;
         assert!(pill_height < height);
     }
 
@@ -1522,7 +2031,8 @@ mod tests {
         }));
         let panel = build_panel(&snapshot, &items);
         let row_width = inline_row_width(&fonts.ui, &panel.items);
-        let (width, height) = envelope_size(row_width, true);
+        let overlay_layout = test_layout(row_width, true);
+        let (width, height) = overlay_layout.surface_size;
         let layout = draft_layout(
             &fonts.draft,
             panel.draft.as_ref().unwrap(),
@@ -1537,9 +2047,18 @@ mod tests {
             text_alpha: 1.0,
         };
         let mut pixmap = Pixmap::new(width, height).unwrap();
-        render_panel(&mut pixmap, &fonts, &panel, Some(&draft), 1.0);
-        let card_x = ((width as f32 - DRAFT_MAX_WIDTH as f32) / 2.0) as u32;
-        let card_y = (ENVELOPE_PAD + ROW_HEIGHT as f32 + DRAFT_GAP) as u32;
+        render_overlay(
+            &mut pixmap,
+            &fonts,
+            &panel,
+            Some(&draft),
+            OverlayForm::Pill,
+            &overlay_layout,
+            1.0,
+        );
+        let card = overlay_layout.card_rect.unwrap();
+        let card_x = card.x as u32;
+        let card_y = card.y as u32;
         let corner = pixel(&pixmap, card_x + 1, card_y + 1);
         assert!(
             corner[3] < 20,
@@ -1580,7 +2099,8 @@ mod tests {
         let panel = build_panel(&snapshot, &items);
         assert!(panel.draft.is_none());
         let row_width = inline_row_width(&fonts.ui, &panel.items);
-        let (width, height) = envelope_size(row_width, true);
+        let overlay_layout = test_layout(row_width, true);
+        let (width, height) = overlay_layout.surface_size;
         let mut pixmap = Pixmap::new(width, height).unwrap();
         let layout = DraftLayout {
             lines: Vec::new(),
@@ -1592,9 +2112,18 @@ mod tests {
             height: draft_box_height(1),
             text_alpha: 0.0,
         };
-        render_panel(&mut pixmap, &fonts, &panel, Some(&draft), 1.0);
-        let card_x = ((width as f32 - DRAFT_MAX_WIDTH as f32) / 2.0) as u32;
-        let card_y = (ENVELOPE_PAD + ROW_HEIGHT as f32 + DRAFT_GAP) as u32;
+        render_overlay(
+            &mut pixmap,
+            &fonts,
+            &panel,
+            Some(&draft),
+            OverlayForm::Pill,
+            &overlay_layout,
+            1.0,
+        );
+        let card = overlay_layout.card_rect.unwrap();
+        let card_x = card.x as u32;
+        let card_y = card.y as u32;
         let inside = pixel(&pixmap, card_x + 20, card_y + 20);
         assert!(
             inside[3] > 200,
@@ -1605,13 +2134,175 @@ mod tests {
     #[test]
     fn envelope_reserves_card_space_only_for_the_draft_item() {
         let row_width = 160.0;
-        let (pill_w, pill_h) = envelope_size(row_width, false);
-        let (draft_w, draft_h) = envelope_size(row_width, true);
+        let (pill_w, pill_h) = test_layout(row_width, false).surface_size;
+        let (draft_w, draft_h) = test_layout(row_width, true).surface_size;
         assert_eq!(pill_w, 160 + ENVELOPE_PAD as u32 * 2);
         assert_eq!(pill_h, ROW_HEIGHT + ENVELOPE_PAD as u32 * 2);
         assert_eq!(draft_w, DRAFT_MAX_WIDTH + ENVELOPE_PAD as u32 * 2);
         assert!(draft_h > pill_h);
-        assert!(draft_h >= (ROW_HEIGHT as f32 + DRAFT_GAP + draft_box_height(DRAFT_MAX_LINES)) as u32);
+        assert!(
+            draft_h
+                >= (ROW_HEIGHT as f32 + DRAFT_GAP + draft_box_height(DRAFT_MAX_LINES)) as u32
+        );
+    }
+
+    #[test]
+    fn layout_keeps_handle_anchored_when_form_or_draft_changes() {
+        let output = (1280, 800);
+        let anchor = (300, 400);
+        let dot = layout_overlay(anchor, output, OverlayForm::Dot, 80.0, true);
+        assert_eq!(dot.form, OverlayForm::Dot);
+        assert_eq!(dot.card_rect, None);
+        assert_eq!(
+            (
+                dot.surface_pos.0 + dot.handle_rect.x,
+                dot.surface_pos.1 + dot.handle_rect.y,
+            ),
+            anchor
+        );
+        let pill = layout_overlay(anchor, output, OverlayForm::Pill, 180.0, true);
+        assert_eq!(
+            (
+                pill.surface_pos.0 + pill.handle_rect.x,
+                pill.surface_pos.1 + pill.handle_rect.y,
+            ),
+            anchor
+        );
+        let pill_no_draft = layout_overlay(anchor, output, OverlayForm::Pill, 180.0, false);
+        assert_eq!(
+            (
+                pill_no_draft.surface_pos.0 + pill_no_draft.handle_rect.x,
+                pill_no_draft.surface_pos.1 + pill_no_draft.handle_rect.y,
+            ),
+            anchor
+        );
+        assert!(dot.surface_size != pill.surface_size);
+        assert_eq!(dot.handle_rect.width, HANDLE_HIT_SIZE);
+        assert_eq!(dot.handle_rect.height, HANDLE_HIT_SIZE);
+    }
+
+    #[test]
+    fn layout_defaults_top_centre_and_clamps_handle_to_output() {
+        let output = (1000, 600);
+        let handle = (120, 28);
+        let default = clamp_anchor(default_anchor(output, handle), handle, output);
+        assert_eq!(default, ((1000 - 120) / 2, OVERLAY_TOP_MARGIN as i32));
+
+        let clamped = clamp_anchor((-40, -10), handle, output);
+        assert_eq!(clamped, (0, 0));
+        let clamped = clamp_anchor((950, 590), handle, output);
+        assert_eq!(clamped, (880, 572));
+
+        let layout = layout_overlay((-40, -10), output, OverlayForm::Pill, 120.0, false);
+        assert_eq!(layout.anchor, (0, 0));
+        assert_eq!(layout.surface_pos, (-layout.handle_rect.x, -layout.handle_rect.y));
+    }
+
+    #[test]
+    fn draft_placement_uses_available_space_above_or_below() {
+        let handle = (40, 28);
+        let output = (800, 600);
+        let card_height = 140;
+        assert_eq!(
+            draft_placement((100, 300), handle, card_height, output),
+            DraftPlacement::Below
+        );
+        assert_eq!(
+            draft_placement((100, 500), handle, card_height, output),
+            DraftPlacement::Above
+        );
+        // Near neither edge: prefer below when both fit, above when below does not.
+        assert_eq!(
+            draft_placement((100, 180), handle, card_height, output),
+            DraftPlacement::Below
+        );
+        assert_eq!(
+            draft_placement((100, 430), handle, card_height, output),
+            DraftPlacement::Above
+        );
+        let below = layout_overlay((100, 300), output, OverlayForm::Pill, 40.0, true);
+        assert_eq!(below.placement, DraftPlacement::Below);
+        let above = layout_overlay((100, 500), output, OverlayForm::Pill, 40.0, true);
+        assert_eq!(above.placement, DraftPlacement::Above);
+        assert!(above.card_rect.unwrap().y < above.handle_rect.y);
+        assert!(below.card_rect.unwrap().y > below.handle_rect.y);
+    }
+
+    #[test]
+    fn input_region_covers_only_the_handle() {
+        let pill = layout_overlay((200, 200), (1200, 800), OverlayForm::Pill, 180.0, true);
+        assert_eq!(pill.hit_rect, pill.handle_rect);
+        let card = pill.card_rect.unwrap();
+        assert!(!pill
+            .hit_rect
+            .contains(((card.x + 2) as f64, (card.y + 2) as f64)));
+        assert!(!pill.hit_rect.contains((0.0, 0.0)));
+        assert!(pill
+            .hit_rect
+            .contains(((pill.handle_rect.x + 2) as f64, (pill.handle_rect.y + 2) as f64)));
+
+        let dot = layout_overlay((200, 200), (1200, 800), OverlayForm::Dot, 180.0, true);
+        assert_eq!(dot.hit_rect, dot.handle_rect);
+        assert_eq!((dot.hit_rect.width, dot.hit_rect.height), (24, 24));
+        assert!(!dot.hit_rect.contains((0.0, 0.0)));
+    }
+
+    #[test]
+    fn drag_click_without_movement_does_nothing() {
+        let handle = (40, 28);
+        let output = (800, 600);
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100));
+        let anchor = drag.motion((12.0, 11.0), (100, 100), handle, output);
+        assert_eq!(anchor, (100, 100));
+        assert_eq!(drag.finish(anchor), None);
+    }
+
+    #[test]
+    fn drag_motion_past_threshold_updates_and_clamps_anchor() {
+        let handle = (40, 28);
+        let output = (800, 600);
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100));
+        let anchor = drag.motion((30.0, 25.0), (100, 100), handle, output);
+        assert_eq!(anchor, (120, 115));
+        assert_eq!(drag.finish(anchor), Some((120, 115)));
+
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100));
+        let anchor = drag.motion((1000.0, 600.0), (100, 100), handle, output);
+        assert_eq!(anchor, (760, 572));
+        let anchor = drag.motion((-200.0, -200.0), (100, 100), handle, output);
+        assert_eq!(anchor, (0, 0));
+    }
+
+    #[test]
+    fn drag_accounts_for_surface_movement_during_commits() {
+        let handle = (40, 28);
+        let output = (800, 600);
+        let mut drag = DragState::begin((10.0, 10.0), (90, 90), (100, 100));
+        // Surface moved by 20px with the pointer, local coordinate is unchanged.
+        let anchor = drag.motion((10.0, 10.0), (110, 90), handle, output);
+        assert_eq!(anchor, (120, 100));
+    }
+
+    #[test]
+    fn position_state_round_trip_and_invalid_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "voice-bridge-position-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let path = dir.join("nested/overlay-position.json");
+        assert_eq!(load_position(&path), None);
+        save_position(&path, (321, 123)).unwrap();
+        assert_eq!(load_position(&path), Some((321, 123)));
+        fs::write(&path, "not json").unwrap();
+        assert_eq!(load_position(&path), None);
+        fs::write(&path, "{\"x\": 1.5, \"y\": 2}").unwrap();
+        assert_eq!(load_position(&path), None);
+        fs::write(&path, "{\"x\": 99999999999999, \"y\": 2}").unwrap();
+        assert_eq!(load_position(&path), None);
+        fs::write(&path, "{\"x\": 5}").unwrap();
+        assert_eq!(load_position(&path), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn draft_view(text: &str, preview: &str, tentative: &str) -> DraftView {
