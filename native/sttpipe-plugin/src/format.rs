@@ -63,6 +63,10 @@ impl LuaFormatter {
 impl Formatter for LuaFormatter {
     fn format(&self, tag: &str, raw: &str, final_: bool) -> Option<String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Formatters are pure and return only a string, so host side effects
+        // (for example `kv.set`) cannot become actions; drain them so the
+        // pending queue never grows without bound.
+        let _ = inner.shared.take_pending_actions();
         if let Some(inbox) = inner.inbox.clone() {
             let messages = inbox.drain();
             if !inner.disabled {
@@ -90,7 +94,9 @@ impl Formatter for LuaFormatter {
         }
         inner.shared.refresh_callback_session();
         inner.budget.reset();
-        let value = match inner.format_fn.call::<Value>((tag, raw, final_)) {
+        let value = inner.format_fn.call::<Value>((tag, raw, final_));
+        let _ = inner.shared.take_pending_actions();
+        let value = match value {
             Ok(value) => value,
             Err(err) => {
                 Self::disable(&mut inner, &err.to_string());

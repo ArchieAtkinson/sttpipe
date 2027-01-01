@@ -433,6 +433,40 @@ fn token_is_delivered_in_draft_mode() {
 }
 
 #[test]
+fn tentative_is_delivered_while_recording() {
+    let h = make();
+    h.start();
+    h.capture.emit(8000);
+    h.stt.update_tentative("hello", " wor");
+    assert_eq!(h.tentatives(), vec![(" wor".to_string(), 8000)]);
+    h.stt.update_tentative("hello world", " again");
+    assert_eq!(
+        h.tentatives(),
+        vec![(" wor".to_string(), 8000), (" again".to_string(), 8000)]
+    );
+}
+
+#[test]
+fn tentative_is_not_delivered_after_stop() {
+    let h = make();
+    h.start();
+    h.capture.emit(8000);
+    h.daemon.session_toggle();
+    h.stt.update_tentative("hello", " wor");
+    assert!(h.tentatives().is_empty());
+}
+
+#[test]
+fn status_reports_tentative_while_recording() {
+    let h = make();
+    h.start();
+    h.capture.emit(8000);
+    h.stt.update_tentative("hello", " wor");
+    assert_eq!(h.daemon.status()["tentative"], json!(" wor"));
+    assert_eq!(h.daemon.plugin_status()["tentative"], json!(" wor"));
+}
+
+#[test]
 fn edit_barrier_stays_within_the_open_segment() {
     let h = make();
     h.start();

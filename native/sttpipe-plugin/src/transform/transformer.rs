@@ -158,8 +158,12 @@ impl Transformer for LuaTransformer {
             Ok(value) => value,
             Err(err) => return Ok(self.fail_feed(token, &err.to_string())),
         };
+        let pending = self.shared.take_pending_actions();
         match parse_result_value(&self.lua, value) {
-            Ok(result) => Ok(result),
+            Ok(mut result) => {
+                result.actions.extend(pending);
+                Ok(result)
+            }
             Err(err) => Ok(self.fail_feed(token, &err)),
         }
     }
@@ -184,8 +188,12 @@ impl Transformer for LuaTransformer {
                 return Ok(TransformResult::default());
             }
         };
+        let pending = self.shared.take_pending_actions();
         match parse_result_value(&self.lua, value) {
-            Ok(result) => Ok(result),
+            Ok(mut result) => {
+                result.actions.extend(pending);
+                Ok(result)
+            }
             Err(err) => {
                 self.disable(&err);
                 Ok(TransformResult::default())

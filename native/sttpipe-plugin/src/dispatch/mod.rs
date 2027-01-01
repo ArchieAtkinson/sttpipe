@@ -27,6 +27,11 @@ pub enum Message {
         at_sample: i64,
         session: u64,
     },
+    Tentative {
+        text: String,
+        at_sample: i64,
+        session: u64,
+    },
     Command {
         name: String,
         args: JsonValue,

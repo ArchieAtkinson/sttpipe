@@ -33,6 +33,73 @@ fn capture_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
 }
 
 #[test]
+fn speech_service_reads_the_provider() {
+    let dir = temp_dir("speech");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    host.set_speech_provider(Arc::new(
+        || json!({"speaking": true, "recording": true, "last_activity_sample": 42, "level": 0.5}),
+    ));
+    let (speaking, last, level) = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                return vb.speech.speaking(), vb.speech.last_activity_sample(), vb.speech.level()
+                "#,
+        )
+        .eval::<(bool, i64, f64)>()
+        .unwrap();
+    assert!(speaking);
+    assert_eq!(last, 42);
+    assert_eq!(level, 0.5);
+}
+
+#[test]
+fn typing_service_is_exposed() {
+    let dir = temp_dir("typing");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    let (text_kind, key_kind, ok_kind) = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                local result = vb.typing.text("hi")
+                return type(vb.typing.text), type(vb.typing.key), type(result.ok)
+                "#,
+        )
+        .eval::<(String, String, String)>()
+        .unwrap();
+    assert_eq!(text_kind, "function");
+    assert_eq!(key_kind, "function");
+    // Best-effort: returns `{ ok = <boolean>, error = <string|nil> }`.
+    assert_eq!(ok_kind, "boolean");
+}
+
+#[test]
+fn clipboard_and_notify_services_are_exposed() {
+    let dir = temp_dir("services");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    let (clipboard_get, notify, set_kind) = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                local ok = vb.clipboard.set("hello")
+                return type(vb.clipboard.get), type(vb.notify), type(ok)
+                "#,
+        )
+        .eval::<(String, String, String)>()
+        .unwrap();
+    assert_eq!(clipboard_get, "function");
+    assert_eq!(notify, "function");
+    // `set` is best-effort: it returns a boolean even when the helper is absent.
+    assert_eq!(set_kind, "boolean");
+}
+
+#[test]
 fn json_decode_distinguishes_arrays_and_objects() {
     let dir = temp_dir("json-types");
     let (log, _) = capture_logs();

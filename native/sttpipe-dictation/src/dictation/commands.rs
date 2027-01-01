@@ -43,6 +43,7 @@ impl Daemon {
             &self.display,
             snapshot.error.as_deref(),
             snapshot.output_mode,
+            &snapshot.tentative,
         ))
     }
 
@@ -50,6 +51,27 @@ impl Daemon {
     pub fn plugin_timeline(&self) -> Value {
         let timeline = self.timeline.lock().unwrap_or_else(|e| e.into_inner());
         timeline.payload()
+    }
+
+    /// Lock-free speech snapshot for plugin callbacks: whether the user is
+    /// speaking (a committed token within [`SPEECH_WINDOW_SAMPLES`]), the
+    /// sample of the last committed token, the recording state and the input
+    /// level.
+    pub fn plugin_speech(&self) -> Value {
+        let snapshot = self.status.read().unwrap_or_else(|e| e.into_inner());
+        let recording = snapshot.state == RECORDING;
+        let since = snapshot
+            .sample
+            .saturating_sub(snapshot.last_activity_sample);
+        let speaking =
+            recording && snapshot.last_activity_sample > 0 && since < SPEECH_WINDOW_SAMPLES;
+        let level = ((snapshot.input_level as f64) * 1000.0).round() / 1000.0;
+        json!({
+            "speaking": speaking,
+            "recording": recording,
+            "last_activity_sample": snapshot.last_activity_sample,
+            "level": level,
+        })
     }
 
     pub fn session_toggle(&self) -> Value {
@@ -142,49 +164,47 @@ impl Daemon {
     /// mid-flight; a rejection emits a `command_error` event so a key bind can
     /// still get the error cue.
     pub fn output_mode_command(&self, args: &Map<String, Value>) -> Value {
+        let mut inner = self.lock();
+        if inner.closed {
+            return inner.reply(false, Some("daemon is closed"), Map::new());
+        }
+        match inner.set_output_mode(args) {
+            Ok(()) => inner.reply(true, None, Map::new()),
+            Err(message) => inner.reject_command("output_mode", &message),
+        }
+    }
+}
+
+impl Inner {
+    /// Switches the output mode live. Rejected while a session is active so the
+    /// mode never changes under a segment mid-flight. Shared by the built-in
+    /// `output_mode` command and the plugin `trigger` action.
+    pub(crate) fn set_output_mode(&mut self, args: &Map<String, Value>) -> Result<(), String> {
         let requested = match args.get("mode") {
             Some(Value::String(mode)) => mode.clone(),
-            Some(Value::Null) | None => {
-                let mut inner = self.lock();
-                return inner.reject_command("output_mode", "output_mode requires a mode");
-            }
+            Some(Value::Null) | None => return Err("output_mode requires a mode".to_string()),
             Some(other) => {
-                let mut inner = self.lock();
-                return inner.reject_command(
-                    "output_mode",
-                    &format!("output_mode mode must be a string, got: {other}"),
-                );
+                return Err(format!("output_mode mode must be a string, got: {other}"));
             }
         };
         let mode = match requested.as_str() {
             "stream" => OutputMode::Stream,
             "segment" => OutputMode::Segment,
             "draft" => OutputMode::Draft,
-            _ => {
-                let mut inner = self.lock();
-                return inner.reject_command(
-                    "output_mode",
-                    "output_mode must be \"stream\", \"segment\" or \"draft\"",
-                );
-            }
+            _ => return Err("output_mode must be \"stream\", \"segment\" or \"draft\"".to_string()),
         };
-        let mut inner = self.lock();
-        if inner.closed {
-            return inner.reply(false, Some("daemon is closed"), Map::new());
+        if self.state != IDLE {
+            return Err("cannot change output_mode while recording".to_string());
         }
-        if inner.state != IDLE {
-            return inner
-                .reject_command("output_mode", "cannot change output_mode while recording");
-        }
-        if inner.config.output_mode != mode {
-            inner.config.output_mode = mode;
-            let at = inner.sample;
+        if self.config.output_mode != mode {
+            self.config.output_mode = mode;
+            let at = self.sample;
             let data = value_map(vec![("mode", json!(mode.as_str()))]);
-            inner.emit_event("output_mode", at, data);
+            self.emit_event("output_mode", at, data);
             let message = format!("output mode changed to {}", mode.as_str());
-            (inner.log)(&message);
+            (self.log)(&message);
         }
-        inner.reply(true, None, Map::new())
+        Ok(())
     }
 }
 

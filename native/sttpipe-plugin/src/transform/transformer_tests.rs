@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::KvStore;
 use crate::loader::{load_plugin, load_plugins, LoadedPlugin};
 use serde_json::json;
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -53,6 +54,41 @@ fn tok(text: &str) -> Token {
         t0_sample: Some(10),
         t1_sample: Some(20),
     }
+}
+
+#[test]
+fn transformer_shared_kv_set_emits_kv_change_action() {
+    let dir = temp_dir("kv-change");
+    let (log, _) = capture_logs();
+    let plugin = plugin_from_source(
+        &dir,
+        "kvwriter",
+        r#"
+            local vb = require("sttpipe")
+            return {
+              feed = function(token)
+                vb.kv.set("shared.seen", token.text)
+                return { tokens = { token } }
+              end,
+              flush = function() return {} end,
+            }
+            "#,
+        log.clone(),
+    );
+    plugin
+        .host
+        .set_kv_store(KvStore::new(dir.join("kv.json"), log));
+    let mut transformer = LuaTransformer::from_plugin(&plugin).unwrap();
+    let result = transformer.feed(tok("hi")).unwrap();
+    assert!(
+        result.actions.iter().any(|action| matches!(
+            action,
+            Action::Event { name, data, .. }
+                if name == "kv_change" && data["key"] == json!("shared.seen")
+        )),
+        "actions: {:?}",
+        result.actions
+    );
 }
 
 #[test]

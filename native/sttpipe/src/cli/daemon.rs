@@ -112,6 +112,12 @@ impl DaemonQueries {
             .map(|daemon| daemon.plugin_session_generation())
             .unwrap_or(0)
     }
+
+    pub(crate) fn speech(&self) -> Value {
+        self.upgrade()
+            .map(|daemon| daemon.plugin_speech())
+            .unwrap_or(Value::Null)
+    }
 }
 
 pub(crate) fn dispatch_request(daemon: &Daemon, request: Value) -> Value {

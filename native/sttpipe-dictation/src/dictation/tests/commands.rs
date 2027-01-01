@@ -200,6 +200,68 @@ fn output_mode_refused_while_recording() {
 }
 
 #[test]
+fn plugin_trigger_can_switch_output_mode() {
+    let h = make();
+    h.daemon.apply_actions(vec![Action::Trigger {
+        command: "output_mode".to_string(),
+        args: value_map(vec![("mode", json!("draft"))]),
+    }]);
+    assert_eq!(h.daemon.status()["output_mode"], json!("draft"));
+    assert!(h.events().iter().any(|event| event.name == "output_mode"));
+}
+
+#[test]
+fn plugin_trigger_output_mode_is_refused_while_recording() {
+    let h = make();
+    h.start();
+    h.daemon.apply_actions(vec![Action::Trigger {
+        command: "output_mode".to_string(),
+        args: value_map(vec![("mode", json!("draft"))]),
+    }]);
+    assert_eq!(h.daemon.status()["output_mode"], json!("stream"));
+    assert!(!h.events().iter().any(|event| event.name == "output_mode"));
+}
+
+#[test]
+fn plugin_speech_reports_activity_while_recording() {
+    let h = make();
+    assert_eq!(h.daemon.plugin_speech()["speaking"], json!(false));
+    h.start();
+    h.capture.emit(8000);
+    h.stt.update_tokens(
+        "hello",
+        vec![SttToken {
+            text: "Hello".to_string(),
+            t0_ms: Some(0),
+            t1_ms: Some(500),
+        }],
+    );
+    let speech = h.daemon.plugin_speech();
+    assert_eq!(speech["speaking"], json!(true));
+    assert_eq!(speech["recording"], json!(true));
+    assert_eq!(speech["last_activity_sample"], json!(8000));
+}
+
+#[test]
+fn plugin_speech_clears_after_the_window() {
+    let h = make();
+    h.start();
+    h.capture.emit(8000);
+    h.stt.update_tokens(
+        "hi",
+        vec![SttToken {
+            text: "hi".to_string(),
+            t0_ms: Some(0),
+            t1_ms: Some(500),
+        }],
+    );
+    assert_eq!(h.daemon.plugin_speech()["speaking"], json!(true));
+    // Advance the sample past the 1 s window.
+    h.capture.emit(16000);
+    assert_eq!(h.daemon.plugin_speech()["speaking"], json!(false));
+}
+
+#[test]
 fn rejected_tag_emits_command_error() {
     let h = make();
     let reply = h.daemon.tag("");

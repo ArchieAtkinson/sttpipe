@@ -36,6 +36,10 @@ impl CoreSink for BroadcastSink {
         self.inner.token(token, at_sample);
     }
 
+    fn tentative(&self, text: &str, at_sample: i64) {
+        self.inner.tentative(text, at_sample);
+    }
+
     fn flush_plugin_events(&self) -> bool {
         self.inner.flush_plugin_events()
     }

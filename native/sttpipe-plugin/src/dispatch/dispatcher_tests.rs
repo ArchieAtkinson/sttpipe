@@ -1,5 +1,7 @@
 use super::*;
+use crate::host::KvStore;
 use crate::host::LogFn;
+use crate::host::TimerService;
 use crate::loader::load_plugin;
 use serde_json::{json, Map as JsonMap};
 use std::path::{Path, PathBuf};
@@ -1151,6 +1153,237 @@ fn on_tick_and_token_deliver_clock_and_tokens_and_apply_actions() {
         "only on_token consumers receive tokens: {captured:?}"
     );
     drop(captured);
+    dispatcher.close();
+}
+
+#[test]
+fn on_tentative_delivers_text_and_ignores_consumers_without_it() {
+    let dir = temp_dir("on-tentative");
+    let (log, logs) = capture_logs();
+    let consumer = load_consumer(
+        &dir,
+        "tent",
+        r#"
+            local vb = require("sttpipe")
+            return {
+              on_tentative = function(text, at_sample)
+                vb.log("tent:" .. text .. ":" .. at_sample)
+              end,
+            }
+            "#,
+        log.clone(),
+    );
+    let ignored = load_consumer(
+        &dir,
+        "plain",
+        r#"
+            local vb = require("sttpipe")
+            return {
+              on_event = function()
+                vb.log("plain-event")
+              end,
+            }
+            "#,
+        log.clone(),
+    );
+    let sink = Arc::new(RecordingSink::new());
+    let dispatcher = Dispatcher::new(vec![consumer, ignored], sink.clone(), log.clone());
+    dispatcher.tentative(" wor", 8000);
+    assert!(wait_log(&logs, "tent: wor:8000", Duration::from_secs(2)));
+    assert!(dispatcher.drain(Duration::from_secs(2)));
+    let captured = logs.lock().unwrap();
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|line| line.starts_with("tent:"))
+            .count(),
+        1,
+        "only on_tentative consumers receive tentative text: {captured:?}"
+    );
+    drop(captured);
+    dispatcher.close();
+}
+
+#[test]
+fn declared_events_filter_consumer_delivery() {
+    let dir = temp_dir("events-filter");
+    let (log, logs) = capture_logs();
+    let only = load_consumer(
+        &dir,
+        "only",
+        r#"
+            local vb = require("sttpipe")
+            return {
+              events = { "silence_start" },
+              on_event = function(event)
+                vb.log("only:" .. event.event)
+              end,
+            }
+            "#,
+        log.clone(),
+    );
+    let all = load_consumer(
+        &dir,
+        "all",
+        r#"
+            local vb = require("sttpipe")
+            return {
+              on_event = function(event)
+                vb.log("all:" .. event.event)
+              end,
+            }
+            "#,
+        log.clone(),
+    );
+    let sink = Arc::new(RecordingSink::new());
+    let dispatcher = Dispatcher::new(vec![only, all], sink.clone(), log.clone());
+    dispatcher.event(Event::lifecycle(
+        "session_start",
+        0,
+        "recording",
+        None,
+        JsonMap::new(),
+        json!({}),
+    ));
+    dispatcher.event(Event::lifecycle(
+        "silence_start",
+        0,
+        "recording",
+        None,
+        JsonMap::new(),
+        json!({}),
+    ));
+    assert!(wait_log(
+        &logs,
+        "only:silence_start",
+        Duration::from_secs(2)
+    ));
+    assert!(dispatcher.drain(Duration::from_secs(2)));
+    let captured = logs.lock().unwrap();
+    assert!(
+        !captured.iter().any(|line| line == "only:session_start"),
+        "a declared consumer must not receive unlisted events: {captured:?}"
+    );
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|line| line.as_str() == "only:silence_start")
+            .count(),
+        1
+    );
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|line| line.starts_with("all:"))
+            .count(),
+        2,
+        "an undeclared consumer receives every event: {captured:?}"
+    );
+    drop(captured);
+    dispatcher.close();
+}
+
+#[test]
+fn shared_kv_set_emits_kv_change_action() {
+    let dir = temp_dir("kv-change");
+    let (log, logs) = capture_logs();
+    let consumer = load_consumer(
+        &dir,
+        "writer",
+        r#"
+            local vb = require("sttpipe")
+            return {
+              on_event = function(event)
+                if event.event == "session_start" then
+                  vb.kv.set("shared.count", 41)
+                  vb.kv.delete("shared.count")
+                  vb.log("read:" .. tostring(vb.kv.get("shared.count")))
+                end
+              end,
+            }
+            "#,
+        log.clone(),
+    );
+    consumer
+        .host
+        .set_kv_store(KvStore::new(dir.join("kv.json"), log.clone()));
+    let sink = Arc::new(RecordingSink::new());
+    let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+    dispatcher.event(Event::lifecycle(
+        "session_start",
+        0,
+        "recording",
+        None,
+        JsonMap::new(),
+        json!({}),
+    ));
+    assert!(wait_log(&logs, "read:nil", Duration::from_secs(2)));
+    assert!(dispatcher.drain(Duration::from_secs(2)));
+    let actions = sink.actions();
+    let changes: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Event { name, data, .. } if name == "kv_change" => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        changes.len(),
+        2,
+        "shared kv.set and kv.delete each emit kv_change: {changes:?}"
+    );
+    assert_eq!(changes[0]["key"], json!("shared.count"));
+    assert_eq!(changes[0]["deleted"], json!(false));
+    assert_eq!(changes[1]["deleted"], json!(true));
+    dispatcher.close();
+}
+
+#[test]
+fn timer_after_emits_event_through_the_sink() {
+    let dir = temp_dir("timer");
+    let (log, logs) = capture_logs();
+    let consumer = load_consumer(
+        &dir,
+        "scheduler",
+        r#"
+            local vb = require("sttpipe")
+            return {
+              on_event = function(event)
+                if event.event == "session_start" then
+                  vb.timer.after(10, "later", { n = 7 })
+                  vb.log("scheduled")
+                end
+              end,
+            }
+            "#,
+        log.clone(),
+    );
+    let timer = TimerService::new();
+    let sink = Arc::new(RecordingSink::new());
+    let sink_for_timer = sink.clone();
+    timer.set_emitter(Arc::new(move |_session, action| {
+        sink_for_timer.apply(vec![action])
+    }));
+    consumer.host.set_timer_service(timer);
+    let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
+    dispatcher.event(Event::lifecycle(
+        "session_start",
+        0,
+        "recording",
+        None,
+        JsonMap::new(),
+        json!({}),
+    ));
+    assert!(wait_log(&logs, "scheduled", Duration::from_secs(2)));
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            sink.actions()
+                .iter()
+                .any(|action| matches!(action, Action::Event { name, .. } if name == "later"))
+        }),
+        "timer must emit its event: {:?}",
+        sink.actions()
+    );
     dispatcher.close();
 }
 

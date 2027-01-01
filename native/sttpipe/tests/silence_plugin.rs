@@ -68,6 +68,7 @@ struct Harness {
     dispatcher: Dispatcher,
     sink: Arc<RecordingSink>,
     display: Arc<DisplayStore>,
+    speech_sample: Arc<Mutex<i64>>,
     _logs: Arc<Mutex<Vec<String>>>,
 }
 
@@ -87,6 +88,20 @@ impl Harness {
         assert!(plugin.roles.consumer, "silence plugin must be a consumer");
         let display = Arc::new(DisplayStore::new());
         plugin.host.set_display_store(Arc::clone(&display));
+        // Stand in for the daemon's `speech` service: the plugin reads the
+        // last-activity sample from it rather than tracking tokens itself.
+        let speech_sample = Arc::new(Mutex::new(0i64));
+        {
+            let sample = Arc::clone(&speech_sample);
+            plugin.host.set_speech_provider(Arc::new(move || {
+                json!({
+                    "speaking": false,
+                    "recording": true,
+                    "last_activity_sample": *sample.lock().unwrap(),
+                    "level": 0.0,
+                })
+            }));
+        }
         let consumer = LuaConsumer::from_plugin(plugin);
         assert!(
             consumer.on_tick && consumer.on_token,
@@ -98,11 +113,15 @@ impl Harness {
             dispatcher,
             sink,
             display,
+            speech_sample,
             _logs: logs,
         }
     }
 
     fn send(&self, event: Event) {
+        if event.name == "session_start" {
+            *self.speech_sample.lock().unwrap() = 0;
+        }
         self.dispatcher.event(event);
         assert!(self.dispatcher.drain(Duration::from_secs(5)));
     }
@@ -113,6 +132,7 @@ impl Harness {
     }
 
     fn token(&self, text: &str, at_sample: i64) {
+        *self.speech_sample.lock().unwrap() = at_sample;
         let token = Token {
             text: text.to_string(),
             segment: 0,

@@ -18,8 +18,10 @@ pub struct LuaConsumer {
     pub name: String,
     pub table: Table,
     pub commands: Option<Vec<String>>,
+    pub events: Option<Vec<String>>,
     pub on_tick: bool,
     pub on_token: bool,
+    pub on_tentative: bool,
     pub host: LuaHost,
 }
 
@@ -30,12 +32,18 @@ impl LuaConsumer {
             plugin.table.get::<Value>("on_token"),
             Ok(Value::Function(_))
         );
+        let on_tentative = matches!(
+            plugin.table.get::<Value>("on_tentative"),
+            Ok(Value::Function(_))
+        );
         Self {
             name: plugin.name,
             table: plugin.table,
             commands: plugin.commands,
+            events: plugin.events,
             on_tick,
             on_token,
+            on_tentative,
             host: plugin.host,
         }
     }
@@ -46,8 +54,10 @@ pub(super) struct ConsumerWorker {
     pub(super) queue: Arc<WorkerQueue>,
     pub(super) shared: Arc<HostShared>,
     pub(super) commands: Option<Vec<String>>,
+    pub(super) events: Option<Vec<String>>,
     pub(super) on_tick: bool,
     pub(super) on_token: bool,
+    pub(super) on_tentative: bool,
     pub(super) handle: std::sync::Mutex<Option<JoinHandle<()>>>,
     pub(super) finished: Arc<FinishSignal>,
 }
@@ -58,8 +68,10 @@ impl ConsumerWorker {
         let queue = Arc::new(WorkerQueue::new());
         let shared = consumer.host.shared();
         let commands = consumer.commands.clone();
+        let events = consumer.events.clone();
         let on_tick = consumer.on_tick;
         let on_token = consumer.on_token;
+        let on_tentative = consumer.on_tentative;
         if let Some(bus) = shared.message_bus() {
             let deliver_queue = queue.clone();
             bus.set_deliverer(
@@ -99,6 +111,7 @@ impl ConsumerWorker {
                 let on_event = table.get::<Option<Function>>("on_event").ok().flatten();
                 let on_tick = table.get::<Option<Function>>("on_tick").ok().flatten();
                 let on_token = table.get::<Option<Function>>("on_token").ok().flatten();
+                let on_tentative = table.get::<Option<Function>>("on_tentative").ok().flatten();
                 let on_command = table.get::<Option<Function>>("on_command").ok().flatten();
                 let on_job = table.get::<Option<Function>>("on_job").ok().flatten();
                 let on_message = table.get::<Option<Function>>("on_message").ok().flatten();
@@ -109,6 +122,7 @@ impl ConsumerWorker {
                     on_event,
                     on_tick,
                     on_token,
+                    on_tentative,
                     on_command,
                     on_job,
                     on_message,
@@ -158,8 +172,10 @@ impl ConsumerWorker {
             queue,
             shared,
             commands,
+            events,
             on_tick,
             on_token,
+            on_tentative,
             handle: std::sync::Mutex::new(Some(handle)),
             finished,
         }
@@ -173,9 +189,20 @@ impl ConsumerWorker {
         self.on_token
     }
 
+    pub(super) fn accepts_tentative(&self) -> bool {
+        self.on_tentative
+    }
+
     pub(super) fn accepts_command(&self, name: &str) -> bool {
         match &self.commands {
             Some(commands) => commands.iter().any(|command| command == name),
+            None => true,
+        }
+    }
+
+    pub(super) fn accepts_event(&self, name: &str) -> bool {
+        match &self.events {
+            Some(events) => events.iter().any(|event| event == name),
             None => true,
         }
     }
@@ -188,6 +215,7 @@ struct WorkerCtx {
     on_event: Option<Function>,
     on_tick: Option<Function>,
     on_token: Option<Function>,
+    on_tentative: Option<Function>,
     on_command: Option<Function>,
     on_job: Option<Function>,
     on_message: Option<Function>,
@@ -257,6 +285,22 @@ impl WorkerCtx {
                 self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())
             }
+            Message::Tentative {
+                text,
+                at_sample,
+                session,
+            } => {
+                let Some(callback) = self.on_tentative.clone() else {
+                    return Ok(());
+                };
+                self._host.shared().set_callback_session(session);
+                self.budget.reset();
+                let value = callback
+                    .call::<Value>((text, at_sample))
+                    .map_err(|e| e.to_string())?;
+                self.apply_returned_actions_for_session(value, Some(session))?;
+                Ok(())
+            }
             Message::Command {
                 name,
                 args,
@@ -274,6 +318,8 @@ impl WorkerCtx {
                     .map_err(|e| e.to_string())?;
                 if matches!(value, Value::Table(_)) {
                     self.apply_returned_actions_for_session(value, Some(session))?;
+                } else {
+                    self.apply_pending_actions_for_session(session);
                 }
                 Ok(())
             }
@@ -317,7 +363,9 @@ impl WorkerCtx {
         value: Value,
         session: Option<u64>,
     ) -> Result<(), String> {
-        let actions = parse_actions(&self.lua, value)?;
+        let pending = self._host.shared().take_pending_actions();
+        let mut actions = parse_actions(&self.lua, value)?;
+        actions.extend(pending);
         if !actions.is_empty() {
             match session {
                 Some(session) => self.actions.apply_for_session(session, actions),
@@ -325,5 +373,15 @@ impl WorkerCtx {
             }
         }
         Ok(())
+    }
+
+    /// Applies only the actions queued as host-call side effects during the
+    /// current callback (for example shared `kv.set` change events), for
+    /// callbacks that return no action list of their own.
+    fn apply_pending_actions_for_session(&self, session: u64) {
+        let actions = self._host.shared().take_pending_actions();
+        if !actions.is_empty() {
+            self.actions.apply_for_session(session, actions);
+        }
     }
 }

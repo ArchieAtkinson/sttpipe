@@ -1,10 +1,6 @@
 local vb = require("sttpipe")
 
 local config = vb.config
-local wtype = config.wtype_bin or "wtype"
-if type(wtype) ~= "string" or wtype == "" then
-  wtype = "wtype"
-end
 local key_delay_ms = config.key_delay_ms or 25
 local delay_s = key_delay_ms / 1000
 
@@ -60,63 +56,35 @@ local function add_jumplist_steps(steps)
   table.insert(steps, text_step("i"))
 end
 
-local function step_argv(step)
-  if step.kind == "key" then
-    local argv = { wtype }
-    for _, mod in ipairs(step.mods) do
-      table.insert(argv, "-M")
-      table.insert(argv, mod)
-    end
-    table.insert(argv, "-k")
-    table.insert(argv, step.name)
-    for _, mod in ipairs(step.mods) do
-      table.insert(argv, "-m")
-      table.insert(argv, mod)
-    end
-    return argv
-  end
-  if step.text == nil or step.text == "" then
-    return nil
-  end
-  return { wtype, "--", step.text }
-end
-
-local function failure_detail(result)
-  if result.error ~= nil and result.error ~= "" then
-    return tostring(result.error)
-  end
-  if result.timed_out then
-    return "timed out"
-  end
-  local detail = "exit status " .. tostring(result.code)
-  if result.stderr ~= nil and result.stderr ~= "" then
-    detail = detail .. ": " .. tostring(result.stderr)
-  end
-  return detail
-end
-
+-- Types each step through the daemon's `typing` service (which wraps the
+-- configured `wtype_bin`), sleeping `key_delay_ms` between invocations. The
+-- first failure is fatal: it is logged and raised with `vb.fail`, and every
+-- later batch is dropped.
 local function execute(steps)
   if failed then
     return false
   end
   local pending = {}
   for _, step in ipairs(steps) do
-    local argv = step_argv(step)
-    if argv ~= nil then
-      table.insert(pending, argv)
+    if step.kind == "key" or (step.text ~= nil and step.text ~= "") then
+      table.insert(pending, step)
     end
   end
-  for index, argv in ipairs(pending) do
+  for index, step in ipairs(pending) do
     if failed then
       return false
     end
-    local result = vb.run(argv)
-    local ok = result.error == nil
-      and not result.timed_out
-      and result.code == 0
+    local result
+    if step.kind == "key" then
+      result = vb.typing.key(step.name, step.mods)
+    else
+      result = vb.typing.text(step.text)
+    end
+    local ok = type(result) == "table" and result.ok == true
     if not ok then
       failed = true
-      local message = "wtype failed: " .. failure_detail(result)
+      local detail = type(result) == "table" and result.error or "typing is not available"
+      local message = "wtype failed: " .. tostring(detail)
       vb.log(message)
       vb.fail(message)
       return false
@@ -207,6 +175,7 @@ end
 
 return {
   commands = { "jumplist", "type_marker" },
+  requires = { "typing" },
   on_ops = on_ops,
   on_command = on_command,
 }

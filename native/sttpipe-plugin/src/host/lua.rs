@@ -1,13 +1,16 @@
-use super::jobs::{result_to_lua, Job, RunOptions};
+use super::jobs::{result_to_lua, Job, JobResult, RunOptions};
 use super::process::{command_argv, run_process_cancellable};
 use super::shared::HostShared;
+use super::KvStore;
 use super::{API_VERSION, ROLE_CONSUMER};
 use mlua::{Lua, LuaSerdeExt, Table, Value};
+use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use sttpipe_dictation::stream::Action;
 
 pub(super) fn build_module(
     lua: &Lua,
@@ -26,6 +29,9 @@ pub(super) fn build_module(
     features.set("display", true)?;
     features.set("tick", true)?;
     features.set("token", true)?;
+    features.set("tentative", true)?;
+    features.set("events", true)?;
+    features.set("requires", true)?;
     module.set("features", features)?;
     module.set("config", Value::Table(config_table.clone()))?;
 
@@ -99,6 +105,273 @@ pub(super) fn build_module(
             },
         )?,
     )?;
+
+    let kv_table = lua.create_table()?;
+    let kv_get_shared = shared.clone();
+    kv_table.set(
+        "get",
+        lua.create_function(move |lua, key: String| -> mlua::Result<Value> {
+            let (plugin, store) = kv_context(&kv_get_shared)?;
+            match store
+                .get(&plugin, &key)
+                .map_err(mlua::Error::RuntimeError)?
+            {
+                Some(value) => json_to_lua(lua, &value),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    let kv_set_shared = shared.clone();
+    kv_table.set(
+        "set",
+        lua.create_function(
+            move |lua, (key, value): (String, Value)| -> mlua::Result<bool> {
+                let (plugin, store) = kv_context(&kv_set_shared)?;
+                let json: JsonValue = lua.from_value(value).map_err(|e| {
+                    mlua::Error::RuntimeError(format!("kv value must be JSON-serializable: {e}"))
+                })?;
+                store
+                    .set(&plugin, &key, json.clone())
+                    .map_err(mlua::Error::RuntimeError)?;
+                if key.starts_with("shared.") {
+                    let mut data = JsonMap::new();
+                    data.insert("key".to_string(), JsonValue::String(key.clone()));
+                    data.insert("value".to_string(), json);
+                    data.insert("deleted".to_string(), JsonValue::Bool(false));
+                    kv_set_shared.push_pending_action(Action::Event {
+                        name: "kv_change".to_string(),
+                        data,
+                        at_sample: None,
+                    });
+                }
+                Ok(true)
+            },
+        )?,
+    )?;
+    let kv_delete_shared = shared.clone();
+    kv_table.set(
+        "delete",
+        lua.create_function(move |_, key: String| -> mlua::Result<bool> {
+            let (plugin, store) = kv_context(&kv_delete_shared)?;
+            let removed = store
+                .delete(&plugin, &key)
+                .map_err(mlua::Error::RuntimeError)?;
+            if removed && key.starts_with("shared.") {
+                let mut data = JsonMap::new();
+                data.insert("key".to_string(), JsonValue::String(key.clone()));
+                data.insert("deleted".to_string(), JsonValue::Bool(true));
+                kv_delete_shared.push_pending_action(Action::Event {
+                    name: "kv_change".to_string(),
+                    data,
+                    at_sample: None,
+                });
+            }
+            Ok(removed)
+        })?,
+    )?;
+    let kv_list_shared = shared.clone();
+    kv_table.set(
+        "list",
+        lua.create_function(move |lua, prefix: String| -> mlua::Result<Value> {
+            let (plugin, store) = kv_context(&kv_list_shared)?;
+            let entries = store
+                .list(&plugin, &prefix)
+                .map_err(mlua::Error::RuntimeError)?;
+            let table = lua.create_table()?;
+            for (key, value) in entries {
+                table.set(key, json_to_lua(lua, &value)?)?;
+            }
+            Ok(Value::Table(table))
+        })?,
+    )?;
+    module.set("kv", kv_table)?;
+
+    let clipboard_table = lua.create_table()?;
+    let clipboard_get_shared = shared.clone();
+    clipboard_table.set(
+        "get",
+        lua.create_function(move |lua, ()| -> mlua::Result<Value> {
+            let argv = clipboard_paste_argv();
+            let result = run_process_cancellable(
+                &argv,
+                &RunOptions::default(),
+                Some(&clipboard_get_shared.cancelled),
+            );
+            if result.code == Some(0) && result.error.is_none() {
+                Ok(Value::String(lua.create_string(&result.stdout)?))
+            } else {
+                Ok(Value::Nil)
+            }
+        })?,
+    )?;
+    let clipboard_set_shared = shared.clone();
+    clipboard_table.set(
+        "set",
+        lua.create_function(move |_, text: String| -> mlua::Result<bool> {
+            let argv = clipboard_copy_argv();
+            let opts = RunOptions {
+                stdin: Some(text),
+                ..RunOptions::default()
+            };
+            let result =
+                run_process_cancellable(&argv, &opts, Some(&clipboard_set_shared.cancelled));
+            Ok(result.code == Some(0) && result.error.is_none())
+        })?,
+    )?;
+    module.set("clipboard", clipboard_table)?;
+
+    let notify_shared = shared.clone();
+    module.set(
+        "notify",
+        lua.create_function(move |_, message: String| -> mlua::Result<bool> {
+            let argv = notify_argv(&message);
+            let result = run_process_cancellable(
+                &argv,
+                &RunOptions::default(),
+                Some(&notify_shared.cancelled),
+            );
+            Ok(result.code == Some(0) && result.error.is_none())
+        })?,
+    )?;
+
+    let timer_table = lua.create_table()?;
+    let timer_shared = shared.clone();
+    timer_table.set(
+        "after",
+        lua.create_function(
+            move |lua, (ms, name, data): (i64, String, Option<Value>)| -> mlua::Result<bool> {
+                if ms < 0 {
+                    return Err(mlua::Error::RuntimeError(
+                        "timer ms must be a non-negative integer".to_string(),
+                    ));
+                }
+                if name.is_empty() {
+                    return Err(mlua::Error::RuntimeError(
+                        "timer event name must not be empty".to_string(),
+                    ));
+                }
+                let data = match data {
+                    None | Some(Value::Nil) => JsonMap::new(),
+                    Some(value) => {
+                        let json: JsonValue = lua.from_value(value).map_err(|e| {
+                            mlua::Error::RuntimeError(format!(
+                                "timer data must be JSON-serializable: {e}"
+                            ))
+                        })?;
+                        match json {
+                            JsonValue::Object(map) => map,
+                            _ => {
+                                return Err(mlua::Error::RuntimeError(
+                                    "timer data must be an object".to_string(),
+                                ))
+                            }
+                        }
+                    }
+                };
+                let timer = timer_shared.timer_service().ok_or_else(|| {
+                    mlua::Error::RuntimeError("timer is not available".to_string())
+                })?;
+                let session = timer_shared.callback_session();
+                timer.after(ms as u64, session, name, data);
+                Ok(true)
+            },
+        )?,
+    )?;
+    module.set("timer", timer_table)?;
+
+    let speech_table = lua.create_table()?;
+    let speech_snapshot = shared.clone();
+    speech_table.set(
+        "snapshot",
+        lua.create_function(move |lua, ()| -> mlua::Result<Value> {
+            let value = speech_snapshot
+                .speech()
+                .map_err(mlua::Error::RuntimeError)?;
+            json_to_lua(lua, &value)
+        })?,
+    )?;
+    let speech_speaking = shared.clone();
+    speech_table.set(
+        "speaking",
+        lua.create_function(move |_, ()| -> mlua::Result<bool> {
+            let value = speech_speaking
+                .speech()
+                .map_err(mlua::Error::RuntimeError)?;
+            Ok(value["speaking"].as_bool().unwrap_or(false))
+        })?,
+    )?;
+    let speech_last = shared.clone();
+    speech_table.set(
+        "last_activity_sample",
+        lua.create_function(move |_, ()| -> mlua::Result<i64> {
+            let value = speech_last.speech().map_err(mlua::Error::RuntimeError)?;
+            Ok(value["last_activity_sample"].as_i64().unwrap_or(0))
+        })?,
+    )?;
+    let speech_level = shared.clone();
+    speech_table.set(
+        "level",
+        lua.create_function(move |_, ()| -> mlua::Result<f64> {
+            let value = speech_level.speech().map_err(mlua::Error::RuntimeError)?;
+            Ok(value["level"].as_f64().unwrap_or(0.0))
+        })?,
+    )?;
+    module.set("speech", speech_table)?;
+
+    let wtype_bin = config_table
+        .get::<Option<String>>("wtype_bin")
+        .ok()
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "wtype".to_string());
+    // Split shell-style so `~` and extra flags in `wtype_bin` work as they do
+    // for `run`/`spawn`.
+    let wtype_argv = command_argv(&wtype_bin).unwrap_or_else(|_| vec![wtype_bin.clone()]);
+    let typing_table = lua.create_table()?;
+    let typing_text_argv = wtype_argv.clone();
+    let typing_text_shared = shared.clone();
+    typing_table.set(
+        "text",
+        lua.create_function(move |lua, text: String| -> mlua::Result<Table> {
+            let mut argv = typing_text_argv.clone();
+            argv.push("--".to_string());
+            argv.push(text);
+            let result = run_process_cancellable(
+                &argv,
+                &RunOptions::default(),
+                Some(&typing_text_shared.cancelled),
+            );
+            typing_result(lua, &result)
+        })?,
+    )?;
+    let typing_key_argv = wtype_argv.clone();
+    let typing_key_shared = shared.clone();
+    typing_table.set(
+        "key",
+        lua.create_function(
+            move |lua, (name, mods): (String, Option<Vec<String>>)| -> mlua::Result<Table> {
+                let mods = mods.unwrap_or_default();
+                let mut argv = typing_key_argv.clone();
+                for modifier in &mods {
+                    argv.push("-M".to_string());
+                    argv.push(modifier.clone());
+                }
+                argv.push("-k".to_string());
+                argv.push(name);
+                for modifier in &mods {
+                    argv.push("-m".to_string());
+                    argv.push(modifier.clone());
+                }
+                let result = run_process_cancellable(
+                    &argv,
+                    &RunOptions::default(),
+                    Some(&typing_key_shared.cancelled),
+                );
+                typing_result(lua, &result)
+            },
+        )?,
+    )?;
+    module.set("typing", typing_table)?;
 
     let json_table = lua.create_table()?;
     json_table.set(
@@ -320,6 +593,77 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Value> {
             mark(table, "object")
         }
     }
+}
+
+fn typing_result(lua: &Lua, result: &JobResult) -> mlua::Result<Table> {
+    let ok = result.error.is_none() && !result.timed_out && result.code == Some(0);
+    let table = lua.create_table()?;
+    table.set("ok", ok)?;
+    if ok {
+        table.set("error", Value::Nil)?;
+    } else if let Some(error) = &result.error {
+        table.set("error", error.as_str())?;
+    } else if result.timed_out {
+        table.set("error", "timed out")?;
+    } else {
+        let detail = if result.stderr.is_empty() {
+            format!("exit status {:?}", result.code)
+        } else {
+            format!("exit status {:?}: {}", result.code, result.stderr)
+        };
+        table.set("error", detail)?;
+    }
+    Ok(table)
+}
+
+fn kv_context(shared: &Arc<HostShared>) -> mlua::Result<(String, Arc<KvStore>)> {
+    let plugin = shared
+        .plugin_name()
+        .ok_or_else(|| mlua::Error::RuntimeError("plugin name is not configured".to_string()))?;
+    let store = shared
+        .kv_store()
+        .ok_or_else(|| mlua::Error::RuntimeError("kv is not available".to_string()))?;
+    Ok((plugin, store))
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_paste_argv() -> Vec<String> {
+    vec!["pbpaste".to_string()]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clipboard_paste_argv() -> Vec<String> {
+    vec!["wl-paste".to_string(), "--no-newline".to_string()]
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_copy_argv() -> Vec<String> {
+    vec!["pbcopy".to_string()]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clipboard_copy_argv() -> Vec<String> {
+    vec!["wl-copy".to_string()]
+}
+
+#[cfg(target_os = "macos")]
+fn notify_argv(message: &str) -> Vec<String> {
+    let escaped = message.replace('\\', "\\\\").replace('"', "\\\"");
+    vec![
+        "osascript".to_string(),
+        "-e".to_string(),
+        format!("display notification \"{escaped}\""),
+    ]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn notify_argv(message: &str) -> Vec<String> {
+    vec![
+        "notify-send".to_string(),
+        "--".to_string(),
+        "sttpipe".to_string(),
+        message.to_string(),
+    ]
 }
 
 fn parse_run_options(opts: Option<&Table>) -> mlua::Result<RunOptions> {

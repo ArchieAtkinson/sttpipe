@@ -104,10 +104,10 @@ By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silen
 |---|---|
 | `dictation` | Sets the starting tag to `prose` and provides `command end-paragraph`. |
 | `markdown` | Formats `thought` and `comment` blocks and provides `command marker` plus the marker log. |
-| `helix` | Types committed text into the focused window with `wtype`. |
+| `helix` | Types committed text into the focused window via the `typing` service. |
 | `hooks` | Runs subprocesses for configured events. |
 | `cues` | Plays tones for tags, markers, paragraph breaks, errors and rejected commands. |
-| `silence` | Emits silence start/tick/end events and the `silence.speaking` overlay light. |
+| `silence` | Emits silence start/tick/end events (from the `speech` service) and the `silence.speaking` overlay light. |
 
 Two more plugins are opt-in: `commands` recognises spoken commands like `vex mark`, and `pause` performs an action after a stretch of silence. Tags (`prose`, `thought`, `comment`) decide how a block is formatted; the exact formatting is under [Tags and formatting](#tags-and-formatting).
 

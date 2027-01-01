@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use sttpipe_toolkit::display::DisplayStore;
 use sttpipe_toolkit::pipeline::TextPipeline;
 use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher};
-use sttpipe_toolkit::plugin::host::LogFn;
+use sttpipe_toolkit::plugin::host::{KvStore, LogFn, TimerService};
 use sttpipe_toolkit::plugin::loader::load_plugins;
 use sttpipe_toolkit::stream::{Action, CoreSink};
 
@@ -71,8 +71,17 @@ fn transformer_only_fatal_reaches_action_sink() {
     });
     let queries = Arc::new(DaemonQueries::new());
     let display = Arc::new(DisplayStore::new());
-    let (transformers, _formatters, consumers) =
-        build_plugins(loaded, sink.clone(), &display, &queries, log.clone());
+    let kv = KvStore::new(dir.join("kv.json"), log.clone());
+    let timer = TimerService::new();
+    let (transformers, _formatters, consumers) = build_plugins(
+        loaded,
+        sink.clone(),
+        &display,
+        &kv,
+        &timer,
+        &queries,
+        log.clone(),
+    );
     assert!(consumers.is_empty());
     let mut pipeline = TextPipeline::new(transformers, log.clone());
     let token = sttpipe_toolkit::tokens::Token {
@@ -125,8 +134,17 @@ fn dual_role_plugin_gets_separate_vms_and_both_roles_work() {
     });
     let queries = Arc::new(DaemonQueries::new());
     let display = Arc::new(DisplayStore::new());
-    let (transformers, _formatters, consumers) =
-        build_plugins(loaded, sink.clone(), &display, &queries, log.clone());
+    let kv = KvStore::new(dir.join("kv.json"), log.clone());
+    let timer = TimerService::new();
+    let (transformers, _formatters, consumers) = build_plugins(
+        loaded,
+        sink.clone(),
+        &display,
+        &kv,
+        &timer,
+        &queries,
+        log.clone(),
+    );
     assert_eq!(transformers.len(), 1);
     assert_eq!(consumers.len(), 1);
     let mut pipeline = TextPipeline::new(transformers, log.clone());

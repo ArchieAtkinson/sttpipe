@@ -1,5 +1,6 @@
 use super::{
-    DeliverFn, FatalHandlerFn, Job, JobHandlerFn, JobResult, LogFn, SessionFn, StatusFn, TimelineFn,
+    DeliverFn, FatalHandlerFn, Job, JobHandlerFn, JobResult, KvStore, LogFn, SessionFn, SpeechFn,
+    StatusFn, TimelineFn, TimerService,
 };
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, VecDeque};
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sttpipe_dictation::display::DisplayStore;
+use sttpipe_dictation::stream::Action;
 
 const MESSAGE_QUEUE_CAP: usize = 64;
 
@@ -152,11 +154,15 @@ pub struct HostShared {
     role: Mutex<Option<String>>,
     plugin_name: Mutex<Option<String>>,
     display_store: Mutex<Option<Arc<DisplayStore>>>,
+    kv_store: Mutex<Option<Arc<KvStore>>>,
+    timer_service: Mutex<Option<Arc<TimerService>>>,
     bus: Mutex<Option<Arc<MessageBus>>>,
     status_provider: Mutex<Option<StatusFn>>,
     timeline_provider: Mutex<Option<TimelineFn>>,
     session_provider: Mutex<Option<SessionFn>>,
+    speech_provider: Mutex<Option<SpeechFn>>,
     callback_session: AtomicU64,
+    pending_actions: Mutex<Vec<Action>>,
 }
 
 impl HostShared {
@@ -174,11 +180,15 @@ impl HostShared {
             role: Mutex::new(None),
             plugin_name: Mutex::new(None),
             display_store: Mutex::new(None),
+            kv_store: Mutex::new(None),
+            timer_service: Mutex::new(None),
             bus: Mutex::new(None),
             status_provider: Mutex::new(None),
             timeline_provider: Mutex::new(None),
             session_provider: Mutex::new(None),
+            speech_provider: Mutex::new(None),
             callback_session: AtomicU64::new(0),
+            pending_actions: Mutex::new(Vec::new()),
         }
     }
 
@@ -238,6 +248,48 @@ impl HostShared {
             .clone()
     }
 
+    pub fn set_kv_store(&self, store: Arc<KvStore>) {
+        *self.kv_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
+    }
+
+    pub fn kv_store(&self) -> Option<Arc<KvStore>> {
+        self.kv_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_timer_service(&self, service: Arc<TimerService>) {
+        *self.timer_service.lock().unwrap_or_else(|e| e.into_inner()) = Some(service);
+    }
+
+    pub fn timer_service(&self) -> Option<Arc<TimerService>> {
+        self.timer_service
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Queues an action produced as a side effect of a host call (for example a
+    /// shared `kv.set` change event) to be applied after the current callback
+    /// returns.
+    pub fn push_pending_action(&self, action: Action) {
+        self.pending_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(action);
+    }
+
+    /// Drains actions queued during the current callback.
+    pub(crate) fn take_pending_actions(&self) -> Vec<Action> {
+        std::mem::take(
+            &mut *self
+                .pending_actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
     pub fn set_message_bus(&self, bus: Arc<MessageBus>) {
         *self.bus.lock().unwrap_or_else(|e| e.into_inner()) = Some(bus);
     }
@@ -279,6 +331,24 @@ impl HostShared {
             .clone();
         provider
             .ok_or_else(|| "timeline is not available".to_string())
+            .map(|provider| provider())
+    }
+
+    pub fn set_speech_provider(&self, provider: SpeechFn) {
+        *self
+            .speech_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    pub(crate) fn speech(&self) -> Result<JsonValue, String> {
+        let provider = self
+            .speech_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        provider
+            .ok_or_else(|| "speech is not available".to_string())
             .map(|provider| provider())
     }
 

@@ -41,7 +41,7 @@ Everything else is plugin policy: formatting wrappers, the default `prose` tag a
 | `native/sttpipe-core` | Audio capture, STT worker process, token stream with sample timestamps, base sample clock, session lifecycle, raw audio level, errors. |
 | `native/sttpipe-protocol` | Wire types and client transport shared by daemon and clients; serde-only. |
 | `native/sttpipe-dictation` | Dictation model and shared vocabulary: segments, barriers, tags, output ledger, draft model, text pipeline, timeline, commands, display store. No Lua, socket or config. |
-| `native/sttpipe-plugin` | Lua extension host: roles, workers, jobs, messaging, transforms, loading. |
+| `native/sttpipe-plugin` | Lua extension host: roles, workers, jobs, messaging, transforms, loading, and daemon services (kv, clipboard, notify, timer, speech, typing). |
 | `native/sttpipe-toolkit` | Wiring, socket server, subscriptions and configuration loading. |
 | `native/sttpipe-overlay` | Pure overlay client: model, animation, layout, drag/positions and drawing; no Wayland or Lua. |
 | `native/sttpipe-worker` | STT process protocol around transcribe.cpp. |
@@ -57,7 +57,8 @@ Everything else is plugin policy: formatting wrappers, the default `prose` tag a
 
 ## Extension surfaces
 
-- **Lua plugin API v2:** formatter, transformer and consumer roles; actions (`append`, `remove`, `replace`, `trigger`, `command`, `boundary`, `event`), output ops, generic events, plugin commands, `plugin_config`, display items, `spawn` jobs and a per-plugin role message bus. See [api.md](api.md).
+- **Lua plugin API v2:** formatter, transformer and consumer roles; actions (`append`, `remove`, `replace`, `trigger`, `command`, `boundary`, `event`), output ops, generic events, plugin commands, `plugin_config`, display items, `spawn` jobs, a per-plugin role message bus, and declared `events`/`requires`. See [api.md](api.md).
+- **Daemon services:** capabilities every plugin can call by name without depending on another plugin — `kv` (namespaced, persisted state), `clipboard`, `notify`, `timer`, `speech` and `typing`. Plugins cooperate through events, commands and the shared `kv` namespace, never by plugin identity.
 - **Bundled plugin configuration:** `plugins`, `plugin_dir`, top-level `[hooks]` and `[commands]`, and per-plugin `[plugin_config.<plugin>]` sections.
 - **Socket protocol v2:** Unix socket control/query requests and `subscribe` streams for events, tokens and output ops. See [protocol.md](protocol.md).
 - **CLI and overlay:** `serve [--overlay]`, `overlay`, `session-toggle`, `tag <name>`, `command <name> [key=value ...]`, `status`, plus `overlay_items`.

@@ -6,7 +6,7 @@ pub use roles::{LoadedPlugin, PluginRoles};
 pub use source::{embedded_source, resolve_source};
 
 use crate::host::{LogFn, LuaHost, MessageBus};
-use roles::{detect_roles, parse_commands};
+use roles::{detect_roles, parse_commands, parse_events, parse_requires};
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
 use validate::validate_table;
@@ -34,6 +34,8 @@ struct EvaluatedPlugin {
     table: mlua::Table,
     roles: PluginRoles,
     commands: Option<Vec<String>>,
+    events: Option<Vec<String>>,
+    requires: Option<Vec<String>>,
 }
 
 fn evaluate_plugin(
@@ -50,12 +52,34 @@ fn evaluate_plugin(
         .map_err(|e| LoadError::Plugin(e.to_string()))?;
     let roles = detect_roles(&table).map_err(|e| LoadError::Plugin(e.to_string()))?;
     let commands = parse_commands(&table).map_err(LoadError::Plugin)?;
+    let events = parse_events(&table).map_err(LoadError::Plugin)?;
+    let requires = parse_requires(&table).map_err(LoadError::Plugin)?;
+    validate_requires(requires.as_deref())?;
     Ok(EvaluatedPlugin {
         host,
         table,
         roles,
         commands,
+        events,
+        requires,
     })
+}
+
+/// Checks every `requires` capability against the host's known capability set.
+/// An unknown capability is a load error, so a plugin that needs something the
+/// daemon does not provide is logged and skipped rather than silently inert.
+fn validate_requires(requires: Option<&[String]>) -> Result<(), LoadError> {
+    let Some(requires) = requires else {
+        return Ok(());
+    };
+    for capability in requires {
+        if !crate::host::CAPABILITIES.contains(&capability.as_str()) {
+            return Err(LoadError::Plugin(format!(
+                "requires unknown capability: {capability}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves, evaluates and validates one plugin in its own Lua host.
@@ -76,6 +100,8 @@ pub fn load_plugin(config: &JsonValue, name: &str, log: LogFn) -> Result<LoadedP
         table: evaluated.table,
         roles: evaluated.roles,
         commands: evaluated.commands,
+        events: evaluated.events,
+        requires: evaluated.requires,
         host: evaluated.host,
     })
 }
@@ -165,6 +191,8 @@ pub fn load_plugins(config: &JsonValue, log: LogFn) -> Result<Vec<LoadedPlugin>,
                 table: first.table,
                 roles: first.roles,
                 commands: first.commands,
+                events: first.events,
+                requires: first.requires,
                 host: first.host,
             });
             continue;
@@ -209,6 +237,8 @@ pub fn load_plugins(config: &JsonValue, log: LogFn) -> Result<Vec<LoadedPlugin>,
                 table: evaluated.table,
                 roles,
                 commands: evaluated.commands,
+                events: evaluated.events,
+                requires: evaluated.requires,
                 host: evaluated.host,
             });
         }
@@ -508,5 +538,128 @@ mod tests {
         assert!(loaded[0].roles.consumer);
         assert!(!loaded[0].roles.transformer);
         assert!(!loaded[0].roles.formatter);
+    }
+
+    #[test]
+    fn events_and_requires_declarations_are_parsed() {
+        let dir = temp_dir("events-requires");
+        let (log, _) = capture_logs();
+        write_plugin(
+            &dir,
+            "declared",
+            r#"
+            return {
+              events = { "silence_start", "speech" },
+              requires = { "tentative", "display" },
+              on_event = function() end,
+            }
+            "#,
+        );
+        let plugin = load_plugin(&config_for(&dir, &["declared"]), "declared", log).unwrap();
+        assert_eq!(
+            plugin.events,
+            Some(vec!["silence_start".to_string(), "speech".to_string()])
+        );
+        assert_eq!(
+            plugin.requires,
+            Some(vec!["tentative".to_string(), "display".to_string()])
+        );
+    }
+
+    #[test]
+    fn unknown_requires_fails_loading_and_is_skipped() {
+        let dir = temp_dir("requires-unknown");
+        let (log, logs) = capture_logs();
+        write_plugin(
+            &dir,
+            "needy",
+            r#"
+            return {
+              requires = { "teleporter" },
+              on_event = function() end,
+            }
+            "#,
+        );
+        let loaded = load_plugins(&config_for(&dir, &["needy"]), log).unwrap();
+        assert!(loaded.is_empty());
+        let logs = logs.lock().unwrap();
+        assert!(logs.iter().any(|line| line.contains("plugin needy failed:")
+            && line.contains("requires unknown capability: teleporter")));
+    }
+
+    #[test]
+    fn malformed_events_declaration_fails_loading() {
+        let dir = temp_dir("events-malformed");
+        let (log, _) = capture_logs();
+        write_plugin(
+            &dir,
+            "bad",
+            r#"
+            return {
+              events = { "ok", 3 },
+              on_event = function() end,
+            }
+            "#,
+        );
+        let err = match load_plugin(&config_for(&dir, &["bad"]), "bad", log) {
+            Ok(_) => panic!("malformed events declaration should fail loading"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("events entries"), "{err}");
+    }
+
+    #[test]
+    fn v2_contract_fixture_loads() {
+        let dir = temp_dir("v2-contract");
+        let (log, _) = capture_logs();
+        write_plugin(
+            &dir,
+            "contract",
+            r#"
+            local vb = require("sttpipe")
+            return {
+              commands = { "contract-cmd" },
+              events = { "session_start", "kv_change" },
+              requires = { "kv", "tentative", "display" },
+              validate = function(config)
+                assert(vb.api_version == 2)
+                assert(vb.features.tentative == true)
+                assert(vb.features.kv == nil)
+              end,
+              format = function(tag, raw, final_) return nil end,
+              feed = function(token) return { tokens = { token } } end,
+              flush = function() return {} end,
+              on_ops = function(ops) end,
+              on_event = function(event) end,
+              on_tick = function(at_sample) end,
+              on_token = function(token, at_sample) end,
+              on_tentative = function(text, at_sample) end,
+              on_command = function(name, args) return true end,
+              on_job = function(job, result) end,
+              on_message = function(from_role, message) end,
+            }
+            "#,
+        );
+        let loaded = load_plugins(&config_for(&dir, &["contract"]), log).unwrap();
+        assert_eq!(
+            loaded.len(),
+            3,
+            "formatter, transformer and consumer roles each get a host"
+        );
+        for plugin in &loaded {
+            assert_eq!(
+                plugin.events,
+                Some(vec!["session_start".to_string(), "kv_change".to_string()])
+            );
+            assert_eq!(
+                plugin.requires,
+                Some(vec![
+                    "kv".to_string(),
+                    "tentative".to_string(),
+                    "display".to_string()
+                ])
+            );
+            assert_eq!(plugin.commands, Some(vec!["contract-cmd".to_string()]));
+        }
     }
 }

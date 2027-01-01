@@ -13,6 +13,8 @@ pub struct LoadedPlugin {
     pub table: Table,
     pub roles: PluginRoles,
     pub commands: Option<Vec<String>>,
+    pub events: Option<Vec<String>>,
+    pub requires: Option<Vec<String>>,
     pub host: LuaHost,
 }
 
@@ -58,6 +60,7 @@ pub(super) fn detect_roles(table: &Table) -> mlua::Result<PluginRoles> {
         || table_has_function(table, "on_event")?
         || table_has_function(table, "on_tick")?
         || table_has_function(table, "on_token")?
+        || table_has_function(table, "on_tentative")?
         || table_has_function(table, "on_command")?
         || table_has_function(table, "on_job")?
         || table_has_function(table, "on_message")?;
@@ -69,40 +72,56 @@ pub(super) fn detect_roles(table: &Table) -> mlua::Result<PluginRoles> {
 }
 
 pub(super) fn parse_commands(table: &Table) -> Result<Option<Vec<String>>, String> {
-    let value = table.get::<Value>("commands").map_err(|e| e.to_string())?;
+    parse_string_list(table, "commands")
+}
+
+/// Parses the `events` declaration: the event names a consumer receives. A
+/// missing declaration means every event.
+pub(super) fn parse_events(table: &Table) -> Result<Option<Vec<String>>, String> {
+    parse_string_list(table, "events")
+}
+
+/// Parses the `requires` declaration: capability names the plugin needs at
+/// load. A missing declaration means no requirement.
+pub(super) fn parse_requires(table: &Table) -> Result<Option<Vec<String>>, String> {
+    parse_string_list(table, "requires")
+}
+
+fn parse_string_list(table: &Table, key: &str) -> Result<Option<Vec<String>>, String> {
+    let value = table.get::<Value>(key).map_err(|e| e.to_string())?;
     let list = match value {
         Value::Nil => return Ok(None),
         Value::Table(list) => list,
-        _ => return Err("commands must be a list of strings".to_string()),
+        _ => return Err(format!("{key} must be a list of strings")),
     };
     let mut length = 0usize;
     let mut pairs = 0usize;
     for pair in list.pairs::<Value, Value>() {
-        let (key, value) = pair.map_err(|e| e.to_string())?;
+        let (index_value, value) = pair.map_err(|e| e.to_string())?;
         pairs += 1;
-        let Value::Integer(index) = key else {
-            return Err("commands must be a list of strings".to_string());
+        let Value::Integer(index) = index_value else {
+            return Err(format!("{key} must be a list of strings"));
         };
         if index < 1 {
-            return Err("commands must be a list of strings".to_string());
+            return Err(format!("{key} must be a list of strings"));
         }
         length = length.max(index as usize);
         let Value::String(name) = value else {
-            return Err("commands entries must be non-empty strings".to_string());
+            return Err(format!("{key} entries must be non-empty strings"));
         };
         let name = name.to_str().map_err(|e| e.to_string())?;
         if name.is_empty() {
-            return Err("commands entries must be non-empty strings".to_string());
+            return Err(format!("{key} entries must be non-empty strings"));
         }
     }
     if pairs != length {
-        return Err("commands must be a list of strings".to_string());
+        return Err(format!("{key} must be a list of strings"));
     }
     let mut commands = Vec::with_capacity(length);
     for index in 1..=length {
         let Value::String(name) = list.get::<Value>(index as i64).map_err(|e| e.to_string())?
         else {
-            return Err("commands must be a list of strings".to_string());
+            return Err(format!("{key} must be a list of strings"));
         };
         commands.push(name.to_str().map_err(|e| e.to_string())?.to_string());
     }

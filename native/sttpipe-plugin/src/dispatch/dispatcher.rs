@@ -120,7 +120,9 @@ impl CoreSink for Dispatcher {
         use std::sync::atomic::Ordering;
         self.session.store(event.session, Ordering::SeqCst);
         for worker in &self.workers {
-            worker.queue.enqueue(Message::Event(event.clone()));
+            if worker.accepts_event(&event.name) {
+                worker.queue.enqueue(Message::Event(event.clone()));
+            }
         }
     }
 
@@ -141,6 +143,20 @@ impl CoreSink for Dispatcher {
             if worker.accepts_token() {
                 worker.queue.enqueue(Message::Token {
                     token: token.clone(),
+                    at_sample,
+                    session,
+                });
+            }
+        }
+    }
+
+    fn tentative(&self, text: &str, at_sample: i64) {
+        use std::sync::atomic::Ordering;
+        let session = self.session.load(Ordering::SeqCst);
+        for worker in &self.workers {
+            if worker.accepts_tentative() {
+                worker.queue.enqueue(Message::Tentative {
+                    text: text.to_string(),
                     at_sample,
                     session,
                 });

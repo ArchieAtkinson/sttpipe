@@ -26,6 +26,7 @@ struct RecordingSink {
     events: Mutex<Vec<Event>>,
     ticks: Mutex<Vec<i64>>,
     tokens: Mutex<Vec<(Token, i64)>>,
+    tentatives: Mutex<Vec<(String, i64)>>,
 }
 
 impl RecordingSink {
@@ -35,6 +36,7 @@ impl RecordingSink {
             events: Mutex::new(Vec::new()),
             ticks: Mutex::new(Vec::new()),
             tokens: Mutex::new(Vec::new()),
+            tentatives: Mutex::new(Vec::new()),
         })
     }
     fn ops(&self) -> Vec<OutputOp> {
@@ -48,6 +50,9 @@ impl RecordingSink {
     }
     fn tokens(&self) -> Vec<(Token, i64)> {
         self.tokens.lock().unwrap().clone()
+    }
+    fn tentatives(&self) -> Vec<(String, i64)> {
+        self.tentatives.lock().unwrap().clone()
     }
     fn rendered(&self) -> String {
         render_ops(&self.ops())
@@ -66,6 +71,12 @@ impl CoreSink for RecordingSink {
     }
     fn token(&self, token: &Token, at_sample: i64) {
         self.tokens.lock().unwrap().push((token.clone(), at_sample));
+    }
+    fn tentative(&self, text: &str, at_sample: i64) {
+        self.tentatives
+            .lock()
+            .unwrap()
+            .push((text.to_string(), at_sample));
     }
 }
 
@@ -410,6 +421,9 @@ impl Harness {
     }
     fn tokens(&self) -> Vec<(Token, i64)> {
         self.sink.tokens()
+    }
+    fn tentatives(&self) -> Vec<(String, i64)> {
+        self.sink.tentatives()
     }
     fn finish_open_segment_output(&self) {
         let mut inner = self.daemon.inner.lock().unwrap();

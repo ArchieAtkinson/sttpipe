@@ -2,11 +2,15 @@ mod jobs;
 mod lua;
 mod process;
 mod shared;
+mod store;
+mod timer;
 
 pub use jobs::*;
 pub(crate) use lua::json_to_lua;
 pub use process::*;
 pub use shared::*;
+pub use store::KvStore;
+pub use timer::TimerService;
 
 use lua::{build_module, make_readonly};
 use mlua::{HookTriggers, Lua, Table, Value, VmState};
@@ -20,6 +24,27 @@ pub const INSTRUCTION_BUDGET: u64 = 5_000_000;
 const HOOK_INTERVAL: u32 = 1_000;
 
 pub const API_VERSION: u32 = 2;
+/// Capability names a plugin may list in its `requires` declaration: host
+/// feature flags and daemon service names. A `requires` entry not in this set
+/// fails plugin loading.
+pub const CAPABILITIES: &[&str] = &[
+    "status",
+    "timeline",
+    "send",
+    "role",
+    "display",
+    "tick",
+    "token",
+    "tentative",
+    "events",
+    "requires",
+    "kv",
+    "clipboard",
+    "notify",
+    "timer",
+    "speech",
+    "typing",
+];
 pub const ROLE_FORMATTER: &str = "formatter";
 pub const ROLE_TRANSFORMER: &str = "transformer";
 pub const ROLE_CONSUMER: &str = "consumer";
@@ -29,6 +54,7 @@ pub type JobHandlerFn = Arc<dyn Fn(Job, JobResult) + Send + Sync>;
 pub type FatalHandlerFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type StatusFn = Arc<dyn Fn() -> JsonValue + Send + Sync>;
 pub type TimelineFn = Arc<dyn Fn() -> JsonValue + Send + Sync>;
+pub type SpeechFn = Arc<dyn Fn() -> JsonValue + Send + Sync>;
 pub type SessionFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type DeliverFn = Arc<dyn Fn(String, u64, JsonValue) -> bool + Send + Sync>;
 
@@ -173,6 +199,18 @@ impl LuaHost {
         self.shared.display_store()
     }
 
+    pub fn set_kv_store(&self, store: Arc<KvStore>) {
+        self.shared.set_kv_store(store);
+    }
+
+    pub fn kv_store(&self) -> Option<Arc<KvStore>> {
+        self.shared.kv_store()
+    }
+
+    pub fn set_timer_service(&self, service: Arc<TimerService>) {
+        self.shared.set_timer_service(service);
+    }
+
     pub fn set_message_bus(&self, bus: Arc<MessageBus>) {
         self.shared.set_message_bus(bus);
     }
@@ -187,6 +225,10 @@ impl LuaHost {
 
     pub fn set_session_provider(&self, provider: SessionFn) {
         self.shared.set_session_provider(provider);
+    }
+
+    pub fn set_speech_provider(&self, provider: SpeechFn) {
+        self.shared.set_speech_provider(provider);
     }
 
     pub(crate) fn message_inbox(&self) -> Option<Arc<MessageInbox>> {

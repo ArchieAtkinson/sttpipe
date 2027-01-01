@@ -210,6 +210,16 @@ impl Inner {
             "session-toggle" => {
                 self.pending_controls.push_back(Control::SessionToggle);
             }
+            "output_mode" => {
+                if let Err(message) = self.set_output_mode(args) {
+                    (self.log)(&format!("plugin trigger output_mode ignored: {message}"));
+                }
+            }
+            other if other.starts_with("draft.") => {
+                if let Err(error) = self.apply_draft_command(other, args) {
+                    (self.log)(&format!("plugin trigger draft command ignored: {error}"));
+                }
+            }
             other => {
                 (self.log)(&format!("unknown plugin trigger command: {:?}", other));
             }

@@ -68,7 +68,7 @@ if not parsed_ok then
 end
 
 local active = false
-local last_activity_sample = 0
+local silence_start = 0
 local in_silence = false
 local next_tick_sample = 0
 local speaking = nil
@@ -82,7 +82,7 @@ end
 
 local function reset()
   active = false
-  last_activity_sample = 0
+  silence_start = 0
   in_silence = false
   next_tick_sample = 0
   -- Keep the published value in the display store: the overlay owns the
@@ -99,7 +99,7 @@ local function end_silence(at, reason)
   if not in_silence then
     return nil
   end
-  local start = last_activity_sample
+  local start = silence_start
   in_silence = false
   next_tick_sample = 0
   local sample = math.max(at, start)
@@ -116,14 +116,13 @@ local function on_event(event)
   if kind == "session_start" then
     reset()
     active = true
-    last_activity_sample = tonumber(event.at_sample) or 0
     set_speaking(false)
     return nil
   end
   if kind == "session_toggle" then
     local action = event.data and event.data.action
     if action == "stop" then
-      local at = tonumber(event.at_sample) or last_activity_sample
+      local at = tonumber(event.at_sample) or silence_start
       local actions = {}
       local ending = end_silence(at, "session_stop")
       if ending ~= nil then
@@ -139,7 +138,7 @@ local function on_event(event)
     return nil
   end
   if kind == "session_stop" or (kind == "error" and event.state == "idle") then
-    local at = tonumber(event.at_sample) or last_activity_sample
+    local at = tonumber(event.at_sample) or silence_start
     local actions = {}
     local ending = end_silence(at, "session_stop")
     if ending ~= nil then
@@ -157,7 +156,7 @@ local function on_token(_token, at_sample)
   if not active then
     return nil
   end
-  local at = tonumber(at_sample) or last_activity_sample
+  local at = tonumber(at_sample) or silence_start
   local actions = {}
   if in_silence then
     local ending = end_silence(at, "speech")
@@ -165,7 +164,6 @@ local function on_token(_token, at_sample)
       actions[#actions + 1] = ending
     end
   end
-  last_activity_sample = at
   set_speaking(true)
   if #actions == 0 then
     return nil
@@ -173,14 +171,20 @@ local function on_token(_token, at_sample)
   return actions
 end
 
+-- The daemon's `speech` service owns the last-activity sample (the sample of
+-- the most recent committed token), so this plugin reads it instead of
+-- tracking token timing itself. It only records the start of each silence
+-- stretch, taken when the stretch begins.
 local function on_tick(at_sample)
   if not active then
     return nil
   end
-  local at = tonumber(at_sample) or last_activity_sample
+  local at = tonumber(at_sample) or silence_start
   if not in_silence then
-    if at - last_activity_sample >= settings.timeout_samples then
+    local last = vb.speech.last_activity_sample()
+    if at - last >= settings.timeout_samples then
       in_silence = true
+      silence_start = last
       next_tick_sample = at + settings.tick_samples
       set_speaking(false)
       return {
@@ -200,7 +204,7 @@ local function on_tick(at_sample)
     actions[#actions + 1] = {
       op = "event",
       name = "silence_tick",
-      data = { silent_ms = silent_ms(tick_at, last_activity_sample) },
+      data = { silent_ms = silent_ms(tick_at, silence_start) },
       at_sample = tick_at,
     }
     next_tick_sample = next_tick_sample + settings.tick_samples
@@ -217,6 +221,7 @@ end
 
 return {
   validate = validate,
+  requires = { "speech" },
   on_event = on_event,
   on_tick = on_tick,
   on_token = on_token,

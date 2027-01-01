@@ -63,11 +63,31 @@ fn default_plugins_real_recording_session_is_prose_without_empty_segments() {
     let loaded = load_plugins(&view, log.clone()).unwrap();
     let display = Arc::new(DisplayStore::new());
     let actions = Arc::new(PluginActions::new());
+    // Late-bound speech provider: hosts are built before the daemon exists, so
+    // the provider upgrades a weak reference set after `build`.
+    let speech_ref: Arc<Mutex<Option<std::sync::Weak<Daemon>>>> = Arc::new(Mutex::new(None));
     let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
     let mut formatters: Vec<Arc<dyn Formatter>> = Vec::new();
     let mut consumers: Vec<LuaConsumer> = Vec::new();
     for plugin in loaded {
         plugin.host.set_display_store(Arc::clone(&display));
+        let speech_ref = Arc::clone(&speech_ref);
+        plugin.host.set_speech_provider(Arc::new(move || {
+            speech_ref
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .map(|daemon| daemon.plugin_speech())
+                .unwrap_or_else(|| {
+                    json!({
+                        "speaking": false,
+                        "recording": false,
+                        "last_activity_sample": 0,
+                        "level": 0.0,
+                    })
+                })
+        }));
         if plugin.roles.transformer {
             transformers.push(Box::new(LuaTransformer::from_plugin(&plugin).unwrap()));
         } else if plugin.roles.formatter {
@@ -116,6 +136,7 @@ fn default_plugins_real_recording_session_is_prose_without_empty_segments() {
         log.clone(),
     );
     actions.attach(&daemon);
+    *speech_ref.lock().unwrap() = Some(Arc::downgrade(&daemon));
 
     assert_eq!(daemon.session_toggle()["ok"], json!(true));
     assert!(dispatcher.drain(Duration::from_secs(5)));

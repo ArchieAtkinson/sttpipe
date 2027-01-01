@@ -118,6 +118,10 @@ pub trait CoreSink: Send + Sync {
     /// `on_token(token, at_sample)`; `at_sample` is the capture sample when
     /// the token was processed.
     fn token(&self, _token: &Token, _at_sample: i64) {}
+    /// Tentative (uncommitted) STT text delivered to consumer plugins that opt
+    /// in with `on_tentative(text, at_sample)`. It is volatile and
+    /// non-monotonic, so it is never delivered to formatters or transformers.
+    fn tentative(&self, _text: &str, _at_sample: i64) {}
     /// Waits for plugins to apply session-start event actions. Default sinks
     /// (tests and synchronous embedders) complete immediately.
     fn flush_plugin_events(&self) -> bool {

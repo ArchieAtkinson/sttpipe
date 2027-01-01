@@ -12,14 +12,16 @@ use sttpipe_core::capture::Capture;
 #[cfg(not(target_os = "macos"))]
 use sttpipe_core::capture::{AudioFrame, PwRecordCapture};
 use sttpipe_core::stt::SttProcess;
-use sttpipe_toolkit::config::{resolve_worker_bin, Config, Env};
+use sttpipe_toolkit::config::{resolve_worker_bin, state_dir, Config, Env};
 use sttpipe_toolkit::dictation::Daemon;
 use sttpipe_toolkit::display::DisplayStore;
 use sttpipe_toolkit::formatting::{Formatter, FormatterChain};
 use sttpipe_toolkit::pipeline::TextPipeline;
 use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use sttpipe_toolkit::plugin::format::LuaFormatter;
-use sttpipe_toolkit::plugin::host::{LogFn, SessionFn, StatusFn, TimelineFn};
+use sttpipe_toolkit::plugin::host::{
+    KvStore, LogFn, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
+};
 use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use sttpipe_toolkit::plugin::transform::LuaTransformer;
 use sttpipe_toolkit::server::{BroadcastSink, Broadcaster, Server};
@@ -35,6 +37,8 @@ pub(crate) fn build_plugins(
     loaded: Vec<LoadedPlugin>,
     actions: Arc<dyn ActionSink>,
     display: &Arc<DisplayStore>,
+    kv: &Arc<KvStore>,
+    timer: &Arc<TimerService>,
     queries: &Arc<DaemonQueries>,
     log: LogFn,
 ) -> BuiltPlugins {
@@ -51,6 +55,8 @@ pub(crate) fn build_plugins(
             plugin.name
         );
         plugin.host.set_display_store(Arc::clone(display));
+        plugin.host.set_kv_store(Arc::clone(kv));
+        plugin.host.set_timer_service(Arc::clone(timer));
         let fatal_actions = actions.clone();
         plugin.host.set_fatal_handler(Arc::new(move |message| {
             fatal_actions.fatal(message.to_string());
@@ -64,6 +70,9 @@ pub(crate) fn build_plugins(
         let session_queries = Arc::clone(queries);
         let session_provider: SessionFn = Arc::new(move || session_queries.session());
         plugin.host.set_session_provider(session_provider);
+        let speech_queries = Arc::clone(queries);
+        let speech_provider: SpeechFn = Arc::new(move || speech_queries.speech());
+        plugin.host.set_speech_provider(speech_provider);
         if plugin.roles.transformer {
             match LuaTransformer::from_plugin(&plugin) {
                 Ok(transformer) => transformers.push(Box::new(transformer)),
@@ -129,14 +138,29 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
     let queries = Arc::new(DaemonQueries::new());
     let hub = Arc::new(Broadcaster::new());
     let display = Arc::new(DisplayStore::new());
+    let kv = KvStore::new(state_dir(env).join("kv.json"), log.clone());
+    let timer = TimerService::new();
+    {
+        let timer_actions = actions.clone();
+        timer.set_emitter(Arc::new(move |session, action| {
+            timer_actions.apply_for_session(session, vec![action])
+        }));
+    }
     let display_hub = Arc::clone(&hub);
     display.set_listener(Arc::new(move |changes| {
         for change in changes {
             display_hub.publish_display(&change.key, change.item.as_ref());
         }
     }));
-    let (transformers, formatters, consumers) =
-        build_plugins(loaded, actions.clone(), &display, &queries, log.clone());
+    let (transformers, formatters, consumers) = build_plugins(
+        loaded,
+        actions.clone(),
+        &display,
+        &kv,
+        &timer,
+        &queries,
+        log.clone(),
+    );
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
     let sink: Arc<dyn CoreSink> = Arc::new(BroadcastSink::new(
         dispatcher.clone() as Arc<dyn CoreSink>,

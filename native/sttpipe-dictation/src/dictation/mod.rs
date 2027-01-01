@@ -58,6 +58,7 @@ fn status_fields(
     display: &DisplayStore,
     error: Option<&str>,
     output_mode: OutputMode,
+    tentative: &str,
 ) -> Map<String, Value> {
     let level = ((input_level as f64) * 1000.0).round() / 1000.0;
     let mut status = Map::new();
@@ -67,6 +68,10 @@ fn status_fields(
     status.insert(
         "output_mode".to_string(),
         Value::String(output_mode.as_str().to_string()),
+    );
+    status.insert(
+        "tentative".to_string(),
+        Value::String(tentative.to_string()),
     );
     status.insert("display".to_string(), Value::Object(display.payload()));
     if let Some(error) = error {
@@ -83,6 +88,8 @@ pub const LEVEL_FLOOR_DBFS: f64 = -60.0;
 pub const LEVEL_CEILING_DBFS: f64 = -6.0;
 pub const LEVEL_ATTACK: f32 = 0.5;
 pub const LEVEL_RELEASE: f32 = 0.15;
+/// Window in 16 kHz samples within which a committed token counts as speaking.
+pub const SPEECH_WINDOW_SAMPLES: i64 = 16_000;
 
 /// Destination for tokens recorded alongside the timeline.
 pub trait TokenPublisher: Send + Sync {
@@ -146,6 +153,9 @@ struct StatusSnapshot {
     session_generation: u64,
     error: Option<String>,
     output_mode: OutputMode,
+    tentative: String,
+    sample: i64,
+    last_activity_sample: i64,
 }
 
 #[derive(Clone)]
@@ -251,6 +261,7 @@ struct Inner {
     stopping: bool,
     sample: i64,
     last_level_sample: i64,
+    last_activity_sample: i64,
     input_level: f32,
     pending_controls: VecDeque<Control>,
     buffering: bool,
@@ -323,6 +334,9 @@ impl Daemon {
             session_generation: 0,
             error: None,
             output_mode: config.output_mode,
+            tentative: String::new(),
+            sample: 0,
+            last_activity_sample: 0,
         }));
         let engine_config = EngineConfig {
             stream: stream_spec(&config),
@@ -357,6 +371,7 @@ impl Daemon {
             stopping: false,
             sample: 0,
             last_level_sample: 0,
+            last_activity_sample: 0,
             input_level: 0.0,
             pending_controls: VecDeque::new(),
             buffering: false,
@@ -418,6 +433,9 @@ impl Inner {
         snapshot.session_generation = self.session_generation;
         snapshot.error = self.error.clone();
         snapshot.output_mode = self.config.output_mode;
+        snapshot.tentative = self.tentative.clone();
+        snapshot.sample = self.sample;
+        snapshot.last_activity_sample = self.last_activity_sample;
     }
 
     fn reply(&self, ok: bool, error: Option<&str>, extra: Map<String, Value>) -> Value {
@@ -428,6 +446,7 @@ impl Inner {
             &self.display,
             error.or(self.error.as_deref()),
             self.config.output_mode,
+            &self.tentative,
         );
         reply.insert("ok".to_string(), Value::Bool(ok));
         if self.config.output_mode.is_draft() {

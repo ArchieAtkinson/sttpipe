@@ -9,7 +9,7 @@ Normative contract for Lua plugins, plugin-emitted events, plugin settings, disp
 | Name | Contract |
 |---|---|
 | `api_version` | Integer contract version (`2`). |
-| `features` | Table of capability flags: `status`, `timeline`, `send`, `role`, `display`, `tick` and `token` are all `true`. |
+| `features` | Table of capability flags: `status`, `timeline`, `send`, `role`, `display`, `tick`, `token`, `tentative`, `events` and `requires` are all `true`. |
 | `role` | Read-only role name of the current VM: `"formatter"`, `"transformer"` or `"consumer"`; `nil` only for unsplit test loaders. Set before callbacks run. |
 | `config` | Read-only deep proxy of the configuration JSON view, including `plugin_config`, `plugins`, `hooks` and `commands`. |
 | `json.encode` / `json.decode` | JSON conversion; JSON `null` becomes `nil` in Lua and `nil` table fields are omitted on encode. |
@@ -20,9 +20,15 @@ Normative contract for Lua plugins, plugin-emitted events, plugin settings, disp
 | `command_argv(string)` | Shell-style argv split with leading `~` expansion. |
 | `run(argv, opts)` | Blocking subprocess; returns `{ stdout, stderr, code, timed_out, error }`. |
 | `spawn(argv, opts)` | Async subprocess, consumer role only (other roles raise a Lua error). Returns the integer job id; completion arrives at `on_job(job, result)`. |
-| `status()` | Read-only snapshot `{ state, tag, input_level, display }`, plus an optional `error` string while the daemon holds an error from a failure that has not been cleared by a new recording; does not take the daemon lock and is safe from formatter/transformer callbacks. |
+| `status()` | Read-only snapshot `{ state, tag, input_level, tentative, display }`, plus an optional `error` string while the daemon holds an error from a failure that has not been cleared by a new recording; does not take the daemon lock and is safe from formatter/transformer callbacks. |
 | `timeline()` | Current `{ events, tokens }` payload, same shape as `event.timeline`. |
 | `display(name, item)` | Publish or remove a display item in this plugin's namespace; returns `true`. See [Display items](#display-items). |
+| `kv` | Service table: `get(key)`, `set(key, value)`, `delete(key)`, `list(prefix)`. Keys are namespaced strings: `plugin.<name>.…` is private to the plugin, `shared.…` is readable and writable by every plugin. Values are arbitrary JSON, persisted across daemon restarts. A `set` or successful `delete` under `shared.` emits a `kv_change` generic event. |
+| `clipboard` | Service table: `get()` returns the clipboard text or `nil`; `set(text)` copies and returns whether it succeeded. Best-effort: `wl-paste`/`wl-copy` on Linux, `pbpaste`/`pbcopy` on macOS. |
+| `notify(message)` | Sends a desktop notification and returns whether it succeeded. Best-effort: `notify-send` on Linux, `osascript` on macOS. |
+| `timer` | Service table: `after(ms, name, data?)` schedules a one-shot generic event `name` (with optional object `data`) after `ms` milliseconds and returns whether it was scheduled. The event is emitted through the daemon like any other generic event. |
+| `speech` | Service table: `speaking()` (true when a committed token arrived within the last second while recording), `last_activity_sample()`, `level()` (input level, `0..=1`) and `snapshot()` returning `{ speaking, recording, last_activity_sample, level }`. Available without the `silence` plugin. |
+| `typing` | Service table: `text(text)` types text and `key(name, mods?)` presses a key with modifiers, using the configured `wtype_bin`. Each returns `{ ok = <boolean>, error = <string\|nil> }`. Lets a new output target type without depending on the `helix` plugin. |
 | `send(role, message)` | Queue a JSON-serializable message to another role VM of the same plugin. Returns `true` when queued, `false` when the target inbox is full. Unknown role or non-serializable value raises a Lua error. |
 | `fail(message)` | Fatal plugin failure: stop capture/STT, go idle, emit an `error` event with source `plugin`, and keep serving commands. |
 
@@ -36,7 +42,7 @@ A plugin's Lua module returns a table. Roles are detected from callbacks (`on_ti
 |---|---|
 | Formatter | `format(tag, raw, final_)` returns a string prefix or `nil` to fall through to the next formatter and finally the plain fallback (trimmed text). `tag` is the active tag string or `""` when no tag is active. Must be pure and extend previously returned output as `raw` grows. |
 | Transformer | `feed(token)` and `flush()` return `{ tokens = {...}, actions = {...} }`. Tokens may rewrite, split, drop, hold, release or add tokens. `feed` receives each word token; `flush` runs at segment final. |
-| Consumer | `on_ops(ops)`, `on_event(event)`, `on_tick(at_sample)`, `on_token(token, at_sample)`, `on_command(name, args)`, `on_job(job, result)`, `on_message(from_role, message)`. |
+| Consumer | `on_ops(ops)`, `on_event(event)`, `on_tick(at_sample)`, `on_token(token, at_sample)`, `on_tentative(text, at_sample)`, `on_command(name, args)`, `on_job(job, result)`, `on_message(from_role, message)`. |
 
 Consumer callback details:
 
@@ -44,6 +50,7 @@ Consumer callback details:
 - `on_event(event)` receives lifecycle and generic events (see [Events](#events)).
 - `on_tick(at_sample)` receives a sample-clock tick once per audio frame (16 kHz) while a session is recording and not stopping, with the frame-end sample. It is only delivered to consumers that define the callback.
 - `on_token(token, at_sample)` receives each committed token when it is processed, in every output mode, with `at_sample` the capture sample at processing time. `token` has `{ text, segment, tag, t0_sample, t1_sample }`. It is only delivered to consumers that define the callback.
+- `on_tentative(text, at_sample)` receives the volatile, non-monotonic tentative (uncommitted) STT tail while a session is recording, with `at_sample` the capture sample at processing time. It is only delivered to consumers that define the callback, and never to formatters or transformers, which must stay prefix-monotonic. The same value is exposed as `status().tentative`.
 - `on_command(name, args)` receives plugin commands routed to this consumer; see [Commands](#commands).
 - `on_job(job, result)` receives `spawn` completions.
 - `on_message(from_role, message)` receives messages sent from another role of the same plugin.
@@ -57,6 +64,14 @@ Each consumer has its own serial worker and queue, so a slow consumer blocks onl
 ### Command declarations
 
 A plugin table may include `commands = { "name", ... }`, a contiguous list of non-empty command names. It applies to consumer dispatch: a consumer that declares `commands` receives only those names in `on_command`; a consumer without a declaration receives every plugin command. Malformed declarations fail plugin loading (the plugin is logged and skipped).
+
+### Event declarations
+
+A plugin table may include `events = { "name", ... }`, a contiguous list of non-empty event names. It applies to consumer dispatch: a consumer that declares `events` receives only those event names in `on_event`; a consumer without a declaration receives every event. Malformed declarations fail plugin loading (the plugin is logged and skipped).
+
+### Capability requirements
+
+A plugin table may include `requires = { "name", ... }`, a contiguous list of non-empty capability names. Each name must be a host feature flag (`status`, `timeline`, `send`, `role`, `display`, `tick`, `token`, `tentative`, `events`, `requires`) or a daemon service (`kv`, `clipboard`, `notify`, `timer`, `speech`, `typing`). Every name is checked at load against the capability set the daemon advertises: an unknown name fails plugin loading (the plugin is logged and skipped), so a capability from a newer or older daemon fails loudly instead of running inert. The daemon wires every service above, so a `requires` entry names a real capability in normal operation. A missing `requires` means no requirement.
 
 ### Plugin settings
 
@@ -76,10 +91,10 @@ By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silen
 |---|---|
 | `dictation` | Sets the starting tag to `prose` (session start, unless a tag was explicitly chosen while idle) and restores it after stop or an idle error; defines the `end-paragraph` command (paragraph boundary, continue in `prose`). |
 | `markdown` | Formats `thought` as `*body*` (escaping `*`) and `comment` as `<!-- body -->` (escaping `--` as `- -`); defines the `marker` command. |
-| `helix` | Types output through `wtype`, coalescing consecutive text into one invocation; handles markers and jumplist saves. |
+| `helix` | Types output through the `typing` service (which wraps `wtype`), coalescing consecutive text into one invocation; handles markers and jumplist saves. |
 | `hooks` | Runs configured subprocesses for configured events (see [Hooks](#hooks)). |
 | `cues` | Plays generated cue tones for tags, markers, paragraph breaks and errors. |
-| `silence` | Watches the gap between committed tokens on the sample clock, emits generic `silence_start` / `silence_tick` / `silence_end` events and publishes the `silence.speaking` speech light (see [Silence](#silence)). |
+| `silence` | Watches the gap between committed tokens via the `speech` service's last-activity sample, emits generic `silence_start` / `silence_tick` / `silence_end` events and publishes the `silence.speaking` speech light (see [Silence](#silence)). |
 | `commands` (opt-in) | Transformer that recognises deterministic spoken commands; see [README](../README.md#spoken-commands). |
 | `pause` (opt-in) | Consumer of silence events that performs one configured action per silence stretch; see [README](../README.md#pause). |
 
@@ -115,7 +130,7 @@ Every rejected built-in command (`tag`, `output_mode`, `draft.*`) emits a `comma
 
 Every other command name is a plugin command. It emits a `command` lifecycle event with `{ name, args }` at the current sample, emits an output command op (visible to socket `output` subscribers), and is delivered to consumer `on_command(name, args)` handlers that accept it (per their `commands` declaration). An unknown name still emits the event/op; with no handler it does nothing else. Bundled plugin commands include `marker` (`markdown`), `end-paragraph` (`dictation`), `jumplist` and `type_marker` (`helix`) and `cue` (`cues`, plays `args.name` as a tone); the `cues` plugin receives every plugin command and plays a cue for names mapped in `plugin_config.cues.command_cues`.
 
-The `trigger` action is different: it runs a toolkit session command directly (`tag` or `session-toggle`) without a `command` event/op. An empty `tag` name or unknown `trigger` command is logged and ignored.
+The `trigger` action is different: it runs a toolkit session command directly (`tag`, `session-toggle`, `output_mode` or `draft.*`) without a `command` event/op. An empty `tag` name, an unknown `trigger` command or a rejected command (for example `output_mode` while recording) is logged and ignored.
 
 ## Events
 
@@ -135,7 +150,7 @@ Toolkit lifecycle events. `startup` is delivered once after plugins load and the
 | `command_error` | `{ name, message }` for a rejected built-in command |
 | `error` | `{ message, source }` where `source` is `stt`, `capture`, `plugin` or `stt-final` |
 
-Plugin-emitted events are generic and named by the plugin with `{ op = "event", name, data?, at_sample? }`. `name` must be a non-empty string, `data` is an object (default `{}`), and `at_sample` is an optional non-negative integer. With `at_sample`, the event is recorded at that sample (and ignored with a log line if the session is idle or the sample is older than the last recorded event, so timeline samples stay ordered). Without it, the event is stamped at the current capture sample. Generic events are recorded in the timeline and forwarded to consumers, hooks and socket subscribers like lifecycle events. The bundled silence events (`silence_start`, `silence_tick`, `silence_end`) and the optional pause marker `silence` are plugin-emitted generic events.
+Plugin-emitted events are generic and named by the plugin with `{ op = "event", name, data?, at_sample? }`. `name` must be a non-empty string, `data` is an object (default `{}`), and `at_sample` is an optional non-negative integer. With `at_sample`, the event is recorded at that sample (and ignored with a log line if the session is idle or the sample is older than the last recorded event, so timeline samples stay ordered). Without it, the event is stamped at the current capture sample. Generic events are recorded in the timeline and forwarded to consumers, hooks and socket subscribers like lifecycle events. The bundled silence events (`silence_start`, `silence_tick`, `silence_end`) and the optional pause marker `silence` are plugin-emitted generic events. The `kv` service emits `kv_change` with `{ key, value, deleted }` when a `shared.` key is written or deleted; a consumer receives it through `events = { "kv_change" }`.
 
 The `timeline` payload has `{ events, tokens }`:
 
@@ -153,7 +168,7 @@ Plugins return actions as a Lua list of tables; hooks return a JSON list. Every 
 | `append` | `text` (string) | While recording, formats through the open segment's tag formatter and emits it; while idle, emits raw unformatted text. Ignored with a log line when recording with no open segment. |
 | `remove` | `count` (non-negative integer) | Deletes trailing typed output of the open segment, never crossing an edit barrier. |
 | `replace` | `count`, `text` | `remove` then `append` in the open segment. |
-| `trigger` | `command` (string), `args` (object, default `{}`) | Runs a toolkit session command: `tag` (`args.name`) or `session-toggle`. Unknown names and empty tags are logged and ignored. |
+| `trigger` | `command` (string), `args` (object, default `{}`) | Runs a toolkit session command directly: `tag` (`args.name`), `session-toggle`, `output_mode` (`args.mode`) or `draft.*` (`args.count` where applicable). Unknown names, empty tags and rejections (for example `output_mode` while recording) are logged and ignored. |
 | `command` | `name` (string), `args` (object, default `{}`) | Forwards a plugin command, emitting a `command` event and output command op and delivering it to consumers' `on_command`. |
 | `boundary` | `paragraph_end` (bool, default `false`), optional `next_tag` (string), optional `after` (action list) | While recording, closes the current segment at the current sample. Its final formatted text and separator (paragraph break when `paragraph_end`, else inline space) are emitted, then the segment is logged/finalised, the next segment (current or `next_tag`) is installed, and `after` actions are applied. Ignored with a log line when not recording/stopping or `next_tag` is empty. A plugin `boundary` never stops the session or enters idle; idle is reached through `session-toggle`/stop. |
 | `event` | `name` (non-empty string), optional `data` (object), optional `at_sample` (non-negative integer) | Records a generic named event at `at_sample` or the current sample; see [Events](#events). |
@@ -186,7 +201,7 @@ Hook JSON validates these action ops: `append`, `remove`, `replace`, `trigger`, 
 
 ## Silence
 
-Silence detection is supplied by the default `silence` plugin, not by the toolkit or core. It measures the gap between committed tokens on the sample clock, using `on_token(token, at_sample)` and `on_tick(at_sample)`. While recording, each committed token updates the last activity sample; when `plugin_config.silence.timeout_ms` (positive integer, default `1000`) of samples pass without a token, a silence stretch starts with `silence_start` at the tick sample. Every `plugin_config.silence.tick_ms` (positive integer, default `250`) while silent emits `silence_tick` with cumulative `silent_ms`; a committed token ends the stretch with `silence_end` at the token sample and `reason = "speech"`. Stopping the session while silent emits `silence_end` at the stop sample with `reason = "session_stop"`. These are generic events with explicit `at_sample`, so they keep exact samples even though the plugin worker applies actions asynchronously. No silence events are emitted while idle, and silence stretches persist across tag changes and boundaries. Without the `silence` plugin loaded there are no silence events.
+Silence detection is supplied by the default `silence` plugin, not by the toolkit or core. It reads the last-activity sample from the `speech` service and advances on `on_tick(at_sample)`. While recording, when `plugin_config.silence.timeout_ms` (positive integer, default `1000`) of samples pass without a token, a silence stretch starts with `silence_start` at the tick sample. Every `plugin_config.silence.tick_ms` (positive integer, default `250`) while silent emits `silence_tick` with cumulative `silent_ms`; a committed token ends the stretch with `silence_end` at the token sample and `reason = "speech"`. Stopping the session while silent emits `silence_end` at the stop sample with `reason = "session_stop"`. These are generic events with explicit `at_sample`, so they keep exact samples even though the plugin worker applies actions asynchronously. No silence events are emitted while idle, and silence stretches persist across tag changes and boundaries. Without the `silence` plugin loaded there are no silence events.
 
 ## Failure semantics
 
@@ -204,4 +219,6 @@ Callback action lists from Lua accept all [actions](#actions) above. Hook action
 
 ## Compatibility
 
-API version `2` is a breaking revision of the plugin contract. Changes within version `2` keep existing version `2` callbacks valid; further breaking changes require a new `api_version`. Check `sttpipe.api_version` and `sttpipe.features` if a plugin depends on optional surfaces.
+API version `2` is a breaking revision of the plugin contract. Within version `2`, only additive changes are made: a new callback, host function, service, action op, event, display item type, `features` flag or declaration keeps every existing version `2` plugin valid. A breaking change — altering an existing callback signature or return shape, an existing action, event or display field, or the meaning of an existing name — requires a new `api_version`.
+
+Check `sttpipe.api_version` and `sttpipe.features` if a plugin depends on optional surfaces, and list anything you require in `requires` so a missing capability fails at load rather than silently doing nothing. The frozen version `2` surface is covered by a contract-fixture test in the loader suite: a plugin that uses every version `2` declaration and callback must keep loading.

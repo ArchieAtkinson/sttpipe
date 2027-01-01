@@ -243,6 +243,7 @@ impl Inner {
         self.stop_at = None;
         self.sample = 0;
         self.last_level_sample = 0;
+        self.last_activity_sample = 0;
         self.input_level = 0.0;
         self.buffering = false;
         self.pending_output = None;
@@ -261,6 +262,7 @@ impl Inner {
         self.stop_at = None;
         self.sample = 0;
         self.last_level_sample = 0;
+        self.last_activity_sample = 0;
         self.input_level = 0.0;
         self.boundaries.clear();
         self.final_tokens.clear();

@@ -104,11 +104,11 @@ impl Inner {
         if target == 0.0 && self.input_level < 0.02 {
             self.input_level = 0.0;
         }
-        self.publish_status();
         let frame_start = self.last_level_sample;
         let frame_end = at_sample.max(frame_start);
         self.last_level_sample = frame_end;
         self.sample = frame_end;
+        self.publish_status();
         self.sink.tick(at_sample);
     }
 
@@ -142,6 +142,10 @@ impl Inner {
             }
             self.final_text = Some(text);
             self.final_timings = final_timings;
+        }
+        if self.state == RECORDING && !self.stopping {
+            self.sink.tentative(&self.tentative, self.sample);
+            self.publish_status();
         }
         if self.state != RECORDING || timings.is_empty() {
             return Ok(());
@@ -185,7 +189,9 @@ impl Inner {
             t0_sample: Some(t0),
             t1_sample: Some(t1),
         };
+        self.last_activity_sample = self.sample;
         self.sink.token(&token, self.sample);
+        self.publish_status();
         if self.config.output_mode == OutputMode::Segment {
             self.segment.as_mut().unwrap().buffered.push(token);
             return Ok(());
