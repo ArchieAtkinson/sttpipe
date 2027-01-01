@@ -132,6 +132,12 @@
             pkgs.shaderc # glslc for ggml's Vulkan shaders
             pkgs.glslang # glslangValidator checked by FindVulkan
           ];
+          # Fully static musl builds (CPU-only worker): zig supplies the musl
+          # C/C++ toolchain and RUST_LIB_SRC supplies the std sources for -Z build-std.
+          staticTools = pkgs.lib.optionals pkgs.stdenv.isLinux [
+            pkgs.zig
+            pkgs.file # verify the release binaries are statically linked
+          ];
         in
         {
           default = pkgs.mkShell (
@@ -147,7 +153,8 @@
               ++ guiTestTools
               ++ pythonTools
               ++ rustDevTools
-              ++ nativeTools;
+              ++ nativeTools
+              ++ staticTools;
               buildInputs = waylandLibs;
 
               LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
@@ -167,6 +174,7 @@
             }
             // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
               LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath waylandLibs;
+              RUST_LIB_SRC = "${pkgs.rustPlatform.rustLibSrc}";
             }
           );
         }

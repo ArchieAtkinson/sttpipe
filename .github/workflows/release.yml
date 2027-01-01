@@ -18,23 +18,12 @@ jobs:
 
   build:
     needs: verify
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config clang libclang-dev \
-            libwayland-dev libxkbcommon-dev \
-            libvulkan-dev glslc spirv-headers
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native
-          key: release-x86_64-unknown-linux-gnu
-      - run: scripts/build-release.sh "${GITHUB_REF_NAME#v}" x86_64-unknown-linux-gnu dist
+      - uses: cachix/install-nix-action@v32
+      - run: nix develop .#default --no-update-lock-file --command scripts/build-release.sh "${GITHUB_REF_NAME#v}" dist
       - uses: actions/upload-artifact@v7
         with:
           name: release-assets

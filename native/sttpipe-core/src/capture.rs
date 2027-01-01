@@ -216,8 +216,10 @@ fn pump(
 
 pub fn frame_level(samples: &[u8]) -> f32 {
     let values: Vec<f32> = samples
-        .chunks_exact(BYTES_PER_SAMPLE)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .as_chunks::<BYTES_PER_SAMPLE>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect();
     if values.is_empty() {
         return 0.0;

@@ -14,36 +14,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fmt:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - uses: extractions/setup-just@v4
-      - run: just fmt-check
-
-  check:
+  ci:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config clang libclang-dev \
-            libwayland-dev libxkbcommon-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native
-      - uses: extractions/setup-just@v4
-      - run: just clippy
-      - run: just test
+      - uses: cachix/install-nix-action@v32
+      - name: Format, lint and test in the locked dev shell
+        run: nix develop .#default --no-update-lock-file --command just ci
+      - name: Static musl release build
+        run: nix develop .#default --no-update-lock-file --command just build-static-musl
+      - name: flake.lock unchanged
+        run: git diff --exit-code -- flake.lock
 
   flake:
     runs-on: ubuntu-latest

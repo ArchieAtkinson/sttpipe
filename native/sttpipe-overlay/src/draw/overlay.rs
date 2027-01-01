@@ -13,6 +13,7 @@ use tiny_skia::Pixmap;
 const PILL_RADIUS: f32 = ROW_HEIGHT as f32 / 2.0;
 const CARD_RADIUS: f32 = 16.0;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_overlay(
     pixmap: &mut Pixmap,
     fonts: &OverlayFonts,

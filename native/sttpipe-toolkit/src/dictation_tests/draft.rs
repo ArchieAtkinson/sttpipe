@@ -1,5 +1,11 @@
 use super::*;
 
+fn commit(flow: &PluginFlow, text: &str) {
+    flow.stt.update(text);
+    assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+    flow.capture.emit(8000);
+}
+
 #[test]
 fn draft_live_commands_use_bundled_plugins() {
     let flow = make_plugin_flow(&[], |config| {
@@ -20,9 +26,7 @@ fn draft_live_commands_use_bundled_plugins() {
         "paragraph vex paragraph vex comment",
         "paragraph vex paragraph vex comment test",
     ] {
-        flow.stt.update(chunk);
-        flow.capture.emit(8000);
-        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        commit(&flow, chunk);
     }
     let status = flow.daemon.status();
     let draft = status["draft"]["text"].as_str().unwrap_or("");
@@ -48,15 +52,10 @@ fn draft_marker_goes_into_draft_not_helix() {
     });
     flow.daemon.session_toggle();
     flow.capture.emit(8000);
-    flow.stt.update("alpha");
+    commit(&flow, "alpha");
+    commit(&flow, "alpha vex mark");
     flow.capture.emit(8000);
-    flow.stt.update("alpha vex mark");
-    flow.capture.emit(8000);
-    assert!(flow.dispatcher.drain(Duration::from_secs(2)));
-    flow.capture.emit(8000);
-    flow.stt.update("alpha vex mark beta");
-    flow.capture.emit(8000);
-    assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+    commit(&flow, "alpha vex mark beta");
     let status = flow.daemon.status();
     let draft = status["draft"]["text"].as_str().unwrap_or("");
     let preview = status["draft"]["preview"].as_str().unwrap_or("");
@@ -88,9 +87,7 @@ fn draft_voice_delete_and_undo_edit_active_segment() {
         "alpha beta gamma vex delete last",
         "alpha beta gamma vex delete last word",
     ] {
-        flow.stt.update(chunk);
-        flow.capture.emit(8000);
-        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        commit(&flow, chunk);
     }
     let preview = |flow: &PluginFlow| {
         flow.daemon.status()["draft"]["preview"]
@@ -106,9 +103,7 @@ fn draft_voice_delete_and_undo_edit_active_segment() {
         "alpha beta gamma vex delete last word vex delete last two",
         "alpha beta gamma vex delete last word vex delete last two words",
     ] {
-        flow.stt.update(chunk);
-        flow.capture.emit(8000);
-        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        commit(&flow, chunk);
     }
     assert_eq!(preview(&flow), "", "after delete last two words");
     for chunk in [
@@ -116,9 +111,7 @@ fn draft_voice_delete_and_undo_edit_active_segment() {
         "alpha beta gamma vex delete last word vex delete last two words vex undo",
         "alpha beta gamma vex delete last word vex delete last two words vex undo last",
     ] {
-        flow.stt.update(chunk);
-        flow.capture.emit(8000);
-        assert!(flow.dispatcher.drain(Duration::from_secs(2)));
+        commit(&flow, chunk);
     }
     assert_eq!(preview(&flow), "alpha beta", "after undo last");
     flow.daemon.session_toggle();

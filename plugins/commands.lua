@@ -337,19 +337,32 @@ local function feed(token)
       after_command.tokens[#after_command.tokens + 1] = token
       return {}
     end
-    local carried = {}
-    for _, held in ipairs(after_command.tokens) do
-      carried[#carried + 1] = retag(held, segment, token.tag)
-    end
+    local carried = after_command.tokens
     after_command = nil
-    local result = handle_token(token, normalized)
-    local merged = carried
-    local produced = result.tokens or {}
-    for _, produced_token in ipairs(produced) do
-      merged[#merged + 1] = produced_token
+    local merged = {}
+    local actions = {}
+    local function process(entry, word)
+      local result = handle_token(entry, word)
+      for _, produced in ipairs(result.tokens or {}) do
+        merged[#merged + 1] = produced
+      end
+      for _, action in ipairs(result.actions or {}) do
+        actions[#actions + 1] = action
+      end
     end
-    result.tokens = merged
-    return result
+    for _, held in ipairs(carried) do
+      local moved = retag(held, segment, token.tag)
+      process(moved, normalize(moved.text))
+    end
+    process(token, normalized)
+    local out = {}
+    if #merged > 0 then
+      out.tokens = merged
+    end
+    if #actions > 0 then
+      out.actions = actions
+    end
+    return out
   end
 
   return handle_token(token, normalized)

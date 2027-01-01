@@ -163,7 +163,7 @@ fn parse_wav(bytes: &[u8]) -> (u16, u16, u32, u16, u16, usize, i32) {
     assert_eq!(bits, 16);
     let frames = data_size / 2;
     let mut max_abs = 0i32;
-    for chunk in bytes[44..].chunks_exact(2) {
+    for chunk in bytes[44..].as_chunks::<2>().0 {
         let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
         max_abs = max_abs.max(sample.abs());
     }
