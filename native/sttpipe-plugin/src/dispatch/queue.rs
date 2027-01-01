@@ -27,7 +27,7 @@ impl WorkerQueue {
     pub(super) fn enqueue(&self, message: Message) {
         let mut state = self.state.lock().unwrap();
         state.deque.push_back(message);
-        self.cv.notify_one();
+        self.cv.notify_all();
     }
 
     pub(super) fn pop_wait(&self) -> Message {
