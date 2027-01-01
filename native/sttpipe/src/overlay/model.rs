@@ -28,6 +28,7 @@ pub struct OverlaySnapshot {
     pub input_level: f32,
     pub display: BTreeMap<String, DisplayPrimitive>,
     pub draft: Option<DraftView>,
+    pub error: Option<String>,
 }
 
 impl OverlaySnapshot {
@@ -39,6 +40,7 @@ impl OverlaySnapshot {
             input_level: 0.0,
             display: BTreeMap::new(),
             draft: None,
+            error: None,
         }
     }
 }
@@ -117,6 +119,11 @@ pub fn snapshot_from_reply(reply: &Value) -> OverlaySnapshot {
         input_level: level(object.get("input_level")),
         display,
         draft: parse_draft(object.get("draft")),
+        error: object
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .map(str::to_string),
     }
 }
 
@@ -215,9 +222,13 @@ pub enum OverlayForm {
 
 /// Chooses the physical form of the overlay handle. The overlay collapses to a
 /// dot only when the daemon is connected and idle with nothing else to show;
-/// offline and active states keep the pill so they remain visible.
+/// offline, active and error states keep the pill so they remain visible.
 pub fn overlay_form(snapshot: &OverlaySnapshot, panel: &PanelModel) -> OverlayForm {
-    if !snapshot.connected || snapshot.state != "idle" || panel.draft.is_some() {
+    if !snapshot.connected
+        || snapshot.state != "idle"
+        || snapshot.error.is_some()
+        || panel.draft.is_some()
+    {
         return OverlayForm::Pill;
     }
     let only_state = panel
@@ -231,9 +242,12 @@ pub fn overlay_form(snapshot: &OverlaySnapshot, panel: &PanelModel) -> OverlayFo
     }
 }
 
-fn state_label(connected: bool, state: &str) -> &'static str {
+fn state_label(connected: bool, state: &str, has_error: bool) -> &'static str {
     if !connected {
         return "OFF";
+    }
+    if has_error {
+        return "ERR";
     }
     match state {
         "recording" => "REC",
@@ -255,7 +269,12 @@ pub fn build_panel(snapshot: &OverlaySnapshot, items: &[OverlayItem]) -> PanelMo
     for item in items {
         match item {
             OverlayItem::State => row.push(InlineItem::State {
-                text: state_label(snapshot.connected, &snapshot.state).to_string(),
+                text: state_label(
+                    snapshot.connected,
+                    &snapshot.state,
+                    snapshot.error.is_some(),
+                )
+                .to_string(),
                 style: style.clone(),
             }),
             OverlayItem::Tag => {
@@ -334,6 +353,7 @@ mod tests {
                 input_level: 0.5,
                 display: BTreeMap::new(),
                 draft: None,
+                error: None,
             }
         );
 
@@ -377,6 +397,50 @@ mod tests {
                 style: "idle".to_string(),
             }]
         );
+    }
+
+    #[test]
+    fn overlay_error_shows_err_in_idle_and_recording() {
+        let items = parse_overlay_items(&["state".to_string()]).items;
+        for (state, style) in [("idle", "idle"), ("recording", "recording")] {
+            let snapshot = snapshot_from_reply(&json!({
+                "ok": true,
+                "state": state,
+                "tag": null,
+                "input_level": 0.0,
+                "display": {},
+                "error": "no mic"
+            }));
+            assert!(snapshot.connected);
+            assert_eq!(snapshot.error.as_deref(), Some("no mic"));
+            let panel = build_panel(&snapshot, &items);
+            assert_eq!(
+                panel.items,
+                vec![InlineItem::State {
+                    text: "ERR".to_string(),
+                    style: style.to_string(),
+                }]
+            );
+            // An idle error stays visible as a pill instead of collapsing to a dot.
+            assert_eq!(overlay_form(&snapshot, &panel), OverlayForm::Pill);
+        }
+    }
+
+    #[test]
+    fn overlay_offline_stays_off_even_with_error() {
+        let snapshot = OverlaySnapshot::offline();
+        let panel = build_panel(
+            &snapshot,
+            &parse_overlay_items(&["state".to_string()]).items,
+        );
+        assert_eq!(
+            panel.items,
+            vec![InlineItem::State {
+                text: "OFF".to_string(),
+                style: "offline".to_string(),
+            }]
+        );
+        assert_eq!(state_label(false, "recording", true), "OFF");
     }
 
     #[test]

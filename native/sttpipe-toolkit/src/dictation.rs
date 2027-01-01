@@ -117,6 +117,7 @@ struct StatusSnapshot {
     tag: Option<Tag>,
     input_level: f32,
     session_generation: u64,
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -242,6 +243,7 @@ struct Inner {
     last_event_sample: i64,
     startup_pending: bool,
     deferred_events: VecDeque<EngineEvent>,
+    error: Option<String>,
 }
 
 struct DaemonSink {
@@ -302,6 +304,7 @@ impl Daemon {
             tag: None,
             input_level: 0.0,
             session_generation: 0,
+            error: None,
         }));
         let engine_config = EngineConfig {
             stream: stream_spec(&config),
@@ -344,6 +347,7 @@ impl Daemon {
             last_event_sample: 0,
             startup_pending: false,
             deferred_events: VecDeque::new(),
+            error: None,
         };
         let daemon = Arc::new(Daemon {
             inner: Mutex::new(inner),
@@ -608,12 +612,16 @@ impl Daemon {
     pub fn plugin_status(&self) -> Value {
         let snapshot = self.status.read().unwrap_or_else(|e| e.into_inner());
         let level = ((snapshot.input_level as f64) * 1000.0).round() / 1000.0;
-        json!({
+        let mut status = json!({
             "state": snapshot.state,
             "tag": tag_value(&snapshot.tag),
             "input_level": level,
             "display": Value::Object(self.display.payload()),
-        })
+        });
+        if let Some(error) = &snapshot.error {
+            status["error"] = Value::String(error.clone());
+        }
+        status
     }
 
     /// Timeline snapshot usable from plugin callbacks without the daemon lock.
@@ -866,6 +874,7 @@ impl Inner {
         snapshot.tag = self.tag.clone();
         snapshot.input_level = self.input_level;
         snapshot.session_generation = self.session_generation;
+        snapshot.error = self.error.clone();
     }
 
     fn reply(&self, ok: bool, error: Option<&str>, extra: Map<String, Value>) -> Value {
@@ -889,6 +898,8 @@ impl Inner {
         }
         if let Some(error) = error {
             reply.insert("error".to_string(), Value::String(error.to_string()));
+        } else if let Some(error) = &self.error {
+            reply.insert("error".to_string(), Value::String(error.clone()));
         }
         for (key, value) in extra {
             reply.insert(key, value);
@@ -1724,6 +1735,7 @@ impl Inner {
         self.buffering = false;
         self.pending_output = None;
         self.display.clear_all();
+        self.error = None;
         let id = self.next_segment_id;
         self.next_segment_id += 1;
         let tag = self.tag.clone();
@@ -1800,6 +1812,8 @@ impl Inner {
                         "final text revised the typed prefix; leaving already typed text".to_string();
                     (self.log)(&message);
                     let at = self.stop_at.unwrap_or(self.sample);
+                    self.error = Some(message.clone());
+                    self.publish_status();
                     let data = error_data(&message, ErrorSource::SttFinal);
                     self.emit_event("error", at, data);
                 }
@@ -2051,6 +2065,8 @@ impl Inner {
     fn on_engine_error(&mut self, message: String, source: ErrorSource) {
         if source == ErrorSource::SttFinal && self.state == RECORDING {
             let at = self.stop_at.unwrap_or(self.sample);
+            self.error = Some(message.clone());
+            self.publish_status();
             let data = error_data(&message, source);
             self.emit_event("error", at, data);
             return;
@@ -2065,6 +2081,8 @@ impl Inner {
                 ErrorSource::Plugin => (self.log)(&format!("plugin error: {message}")),
             }
             let at = self.sample;
+            self.error = Some(message.clone());
+            self.publish_status();
             let data = error_data(&message, source);
             self.emit_event("error", at, data);
         }
@@ -2096,6 +2114,7 @@ impl Inner {
         self.startup_pending = false;
         self.deferred_events.clear();
         self.display.clear_all();
+        self.error = Some(message.to_string());
         self.publish_status();
         if log_error {
             (self.log)(&format!("error: {message}"));
@@ -3296,6 +3315,38 @@ mod tests {
     }
 
     #[test]
+    fn status_error_holds_after_failure_and_clears_on_next_recording() {
+        let h = make();
+        h.start();
+        h.capture.error("no mic");
+        let status = h.daemon.status();
+        assert_eq!(status["state"], json!("idle"));
+        assert_eq!(status["error"], json!("no mic"));
+        // The error remains visible across idle status polls.
+        assert_eq!(h.daemon.status()["error"], json!("no mic"));
+        assert_eq!(h.daemon.plugin_status()["error"], json!("no mic"));
+        // Starting the next recording clears the held error.
+        h.start();
+        let recording = h.daemon.status();
+        assert_eq!(recording["state"], json!("recording"));
+        assert!(recording.get("error").is_none());
+        assert!(h.daemon.plugin_status().get("error").is_none());
+    }
+
+    #[test]
+    fn status_error_holds_after_failed_start() {
+        let h = make();
+        h.capture.set_fail_start("no mic");
+        let reply = h.daemon.session_toggle();
+        assert_eq!(reply["ok"], json!(false));
+        assert_eq!(reply["error"], json!("no mic"));
+        assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert_eq!(h.daemon.status()["error"], json!("no mic"));
+        assert_eq!(h.daemon.status()["error"], json!("no mic"));
+        assert_eq!(h.daemon.plugin_status()["error"], json!("no mic"));
+    }
+
+    #[test]
     fn typing_failure_reports_error() {
         let h = make();
         h.start();
@@ -3322,7 +3373,9 @@ mod tests {
         h.daemon.prepare();
         h.stt.error("worker exited");
         assert_eq!(h.daemon.status()["state"], json!("idle"));
+        assert_eq!(h.daemon.status()["error"], json!("worker exited"));
         assert_eq!(h.daemon.session_toggle()["ok"], json!(true));
+        assert!(h.daemon.status().get("error").is_none());
         let factory_stts = h.factory_stts.lock().unwrap().clone();
         assert_eq!(factory_stts.len(), 1);
         let fresh = &factory_stts[0];
