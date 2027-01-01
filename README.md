@@ -20,7 +20,7 @@ cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml
 # cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml --features vulkan
 ```
 
-The binaries are at `native/target/release/sttpipe` and `native/target/release/sttpipe-worker` (`just build`, `just worker`, `just worker-vulkan` wrap these). `nix build` exposes `packages.<system>.sttpipe`, which installs both binaries, and `packages.<system>.sttpipe-worker` for the worker alone.
+The binaries are at `native/target/release/sttpipe` and `native/target/release/sttpipe-worker` (`just build`, `just worker`, `just worker-vulkan` wrap these). `nix build` exposes `packages.<system>.sttpipe`, which installs both binaries, and `packages.<system>.sttpipe-worker` for the worker alone. In the Nix dev shell, `just build-static-musl` builds fully static x86_64 musl binaries (CPU-only worker) at `native/target/x86_64-unknown-linux-musl/release/` with no runtime libc or dynamic-library requirements.
 
 `sttpipe` looks for the worker on `PATH`, next to its own executable, or at `native/target/release/sttpipe-worker`; point `stt_worker_bin` at it explicitly if needed. A minimal `~/.config/sttpipe/config.toml`:
 

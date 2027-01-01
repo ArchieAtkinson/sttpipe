@@ -36,6 +36,10 @@ clippy:
 test:
     cargo test --workspace --manifest-path {{manifest}} --locked
 
+# Build fully static x86_64 musl binaries (sttpipe + CPU-only worker).
+build-static-musl:
+    scripts/build-static-musl.sh
+
 # Run the same checks as CI.
 ci: fmt-check clippy test
 
