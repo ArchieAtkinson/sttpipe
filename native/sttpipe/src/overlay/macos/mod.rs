@@ -11,8 +11,8 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{class, define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent,
-    NSGraphicsContext, NSPanel, NSScreen, NSStatusWindowLevel, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSGraphicsContext, NSPanel, NSScreen, NSStatusWindowLevel, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_graphics::{
@@ -23,8 +23,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSTimer};
 use sttpipe_overlay::anim::{DraftAnimation, FormAnimation, FRAME_INTERVAL};
 use sttpipe_overlay::draft::{draft_box_height, draft_layout, DraftGate, DraftRender};
 use sttpipe_overlay::drag::{
-    apply_absolute_drag_motion, clear_pointer_interaction, drag_mode, finish_active_drag, DragMode,
-    DragState,
+    apply_absolute_drag_motion, drag_mode, finish_active_drag, DragMode, DragState,
 };
 use sttpipe_overlay::draw::{render_overlay, OverlayFonts};
 use sttpipe_overlay::layout::{
@@ -319,24 +318,6 @@ impl App {
             &mut self.anchor_explicit,
         )
         .is_some()
-    }
-
-    fn pointer_left(&mut self) {
-        if self.drag.is_some() {
-            self.debug_drag("focus-lost", Instant::now());
-        }
-        let mut pointer_focused = false;
-        let saved = clear_pointer_interaction(
-            &mut self.drag,
-            &mut pointer_focused,
-            &mut self.pointer_pos,
-            &mut self.anchor,
-            &mut self.preferred_anchor,
-            &mut self.anchor_explicit,
-        );
-        if saved.is_some() {
-            self.save_anchor();
-        }
     }
 
     fn pointer_pressed(&mut self, position: (f64, f64)) {
