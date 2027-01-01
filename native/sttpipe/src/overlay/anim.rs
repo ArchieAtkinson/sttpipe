@@ -110,7 +110,9 @@ impl DraftAnimation {
     }
 
     pub fn text_alpha(&self, now: Instant) -> f32 {
-        let progress = ((self.open_fraction(now) - 0.25) / 0.55).clamp(0.0, 1.0);
+        let progress =
+            ((self.open_fraction(now) - DRAFT_TEXT_START) / (DRAFT_TEXT_END - DRAFT_TEXT_START))
+                .clamp(0.0, 1.0);
         progress * progress * (3.0 - 2.0 * progress)
     }
 
@@ -129,6 +131,10 @@ impl DraftAnimation {
 
 pub const FORM_DURATION: Duration = Duration::from_millis(220);
 pub const CONTENT_SLIDE: f32 = 12.0;
+/// Draft text begins fading in early in the open animation, before the
+/// plugin/display items reveal.
+const DRAFT_TEXT_START: f32 = 0.08;
+const DRAFT_TEXT_END: f32 = 0.80;
 
 fn lerp(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t
@@ -157,26 +163,41 @@ pub fn form_content_offset(expansion: f32) -> f32 {
     (1.0 - expansion.clamp(0.0, 1.0)) * CONTENT_SLIDE
 }
 
-const ITEM_REVEAL_BASE: f32 = 0.05;
-const ITEM_REVEAL_STAGGER: f32 = 0.09;
-const ITEM_REVEAL_MAX_SPREAD: f32 = 0.35;
+const ITEM_REVEAL_BASE: f32 = 0.04;
+const ITEM_REVEAL_TAG_START: f32 = 0.06;
+const ITEM_REVEAL_DISPLAY_BASE: f32 = 0.22;
+const ITEM_REVEAL_DISPLAY_STAGGER: f32 = 0.06;
+
+fn item_reveal_start(rank: usize, count: usize) -> f32 {
+    let count = count.max(1);
+    let rank = rank.min(count - 1);
+    if count <= 1 || rank == 0 {
+        return ITEM_REVEAL_BASE;
+    }
+    if count == 2 {
+        // With two items the later rank is a display/plugin item; hold it
+        // back until after both the state text and the draft text have begun.
+        return ITEM_REVEAL_DISPLAY_BASE;
+    }
+    if rank == 1 {
+        // State is rank 0; when present the tag takes rank 1 and starts
+        // after the state text but before the draft text.
+        return ITEM_REVEAL_TAG_START;
+    }
+    // Plugin/display items start after state, tag and draft text, staggered
+    // in row order.
+    ITEM_REVEAL_DISPLAY_BASE + (rank - 2) as f32 * ITEM_REVEAL_DISPLAY_STAGGER
+}
 
 /// Per-item reveal progress for an item at `rank` among `count` items.
-/// Rank 0 (state) starts first, later ranks start after a small stagger, and
-/// every item finishes at the fully expanded endpoint. Because the curve is
-/// monotonic in both expansion and rank, collapsing a pill naturally reverses
-/// the order: later items retract toward the dot before earlier ones.
+/// Rank 0 (state) starts first, tag next, and plugin/display items last after
+/// a generous delay so they never lead the draft text on open. Every item
+/// finishes at the fully expanded endpoint. Because the curve is monotonic in
+/// both expansion and rank, collapsing a pill naturally reverses the order:
+/// later items retract toward the dot before earlier ones.
 pub fn item_reveal_progress(expansion: f32, rank: usize, count: usize) -> f32 {
     let expansion = expansion.clamp(0.0, 1.0);
-    let count = count.max(1);
-    let steps = count.saturating_sub(1) as f32;
-    let stagger = if steps > 0.0 {
-        ITEM_REVEAL_STAGGER.min(ITEM_REVEAL_MAX_SPREAD / steps)
-    } else {
-        0.0
-    };
-    let rank = rank.min(count - 1) as f32;
-    let start = ITEM_REVEAL_BASE + rank * stagger;
+    let start = item_reveal_start(rank, count);
     let duration = (1.0 - start).max(0.05);
     let t = ((expansion - start) / duration).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)

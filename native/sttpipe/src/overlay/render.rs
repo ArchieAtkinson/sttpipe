@@ -1483,14 +1483,13 @@ fn draw_meter(
     pixmap: &mut Pixmap,
     font: &Font,
     x: f32,
-    top: f32,
+    center_y: f32,
     label: &str,
     value: f32,
     alpha: f32,
     scale: f32,
 ) {
     let alpha = alpha.clamp(0.0, 1.0);
-    let center_y = top + ROW_HEIGHT as f32 / 2.0;
     draw_text(
         pixmap,
         font,
@@ -1551,14 +1550,13 @@ fn draw_inline_row(
     pixmap: &mut Pixmap,
     font: &Font,
     items: &[InlineItem],
-    top: f32,
+    center_y: f32,
     offset_x: f32,
     scale: f32,
     expansion: f32,
     dot_center_x: f32,
     state_slot: Option<f32>,
 ) {
-    let center_y = top + ROW_HEIGHT as f32 / 2.0;
     let headline_baseline = text_baseline(font, HEADLINE_FONT_PX, center_y);
     let label_baseline = text_baseline(font, LABEL_FONT_PX, center_y);
     let ranks = inline_item_ranks(items);
@@ -1685,7 +1683,16 @@ fn draw_inline_row(
                     }
                 }
                 DisplayPrimitive::Meter(value) => {
-                    draw_meter(pixmap, font, reveal_x, top, key, *value as f32, progress, scale);
+                    draw_meter(
+                        pixmap,
+                        font,
+                        reveal_x,
+                        center_y,
+                        key,
+                        *value as f32,
+                        progress,
+                        scale,
+                    );
                 }
                 DisplayPrimitive::Light(on) => {
                     let color = if *on {
@@ -1817,7 +1824,7 @@ fn render_overlay(
         pixmap,
         &fonts.ui,
         &panel.items,
-        pill_y,
+        handle_center_y,
         pill_x,
         scale,
         expansion,
@@ -2499,7 +2506,9 @@ mod tests {
         );
 
         let pill_x = layout.handle_rect.x as f32;
-        let dot_y = ((layout.handle_rect.y as f32 + ROW_HEIGHT as f32 / 2.0) * scale) as u32;
+        let dot_y =
+            ((layout.handle_rect.y as f32 + layout.handle_rect.height as f32 / 2.0) * scale)
+                as u32;
         let recording_x =
             ((pill_x + SIDE_PADDING + DOT_DIAMETER / 2.0) * scale) as u32;
         let recording = pixel(&pixmap, recording_x, dot_y);
@@ -2578,6 +2587,107 @@ mod tests {
             ring[0] < 60 && ring[1] < 60 && ring[2] < 60 && ring[3] > 200,
             "dot background should be opaque dark pill colour: {ring:?}"
         );
+    }
+
+    #[test]
+    fn collapsed_dot_inner_dot_stays_concentric_with_background() {
+        let fonts = OverlayFonts::load().unwrap();
+        let panel = PanelModel {
+            style: "idle".to_string(),
+            items: vec![InlineItem::State {
+                text: String::new(),
+                style: "idle".to_string(),
+            }],
+            draft: None,
+        };
+        let row_width = inline_row_width(&fonts.ui, &panel.items);
+        let output = (1280, 800);
+        let cases = [
+            (0.0_f32, 1.0_f32, (120, 100)),
+            (0.0_f32, 2.0_f32, (301, 181)),
+            (0.5_f32, 1.0_f32, (400, 220)),
+            (0.5_f32, 2.0_f32, (401, 221)),
+        ];
+        for (expansion, scale, anchor) in cases {
+            let layout = layout_overlay_animated(
+                anchor,
+                output,
+                OverlayForm::Pill,
+                row_width,
+                false,
+                expansion,
+            );
+            let (width, height) = layout.surface_size;
+            let mut pixmap = Pixmap::new(
+                (width as f32 * scale) as u32,
+                (height as f32 * scale) as u32,
+            )
+            .unwrap();
+            render_overlay(
+                &mut pixmap,
+                &fonts,
+                &panel,
+                None,
+                OverlayForm::Pill,
+                &layout,
+                scale,
+                expansion,
+            );
+            let handle_x = layout.handle_rect.x as f32;
+            let handle_y = layout.handle_rect.y as f32;
+            let handle_w = layout.handle_rect.width as f32;
+            let handle_h = layout.handle_rect.height as f32;
+            let x0 = (handle_x * scale).floor().max(0.0) as u32;
+            let y0 = (handle_y * scale).floor().max(0.0) as u32;
+            let x1 = ((handle_x + handle_w) * scale).ceil() as u32;
+            let y1 = ((handle_y + handle_h) * scale).ceil() as u32;
+            let mut bounds: Option<(u32, u32, u32, u32)> = None;
+            for y in y0..y1.min(pixmap.height()) {
+                for x in x0..x1.min(pixmap.width()) {
+                    let p = pixel(&pixmap, x, y);
+                    let is_inner_dot = p[3] > 200
+                        && p[0] > 70
+                        && p[0] < 170
+                        && p[1] > 75
+                        && p[1] < 170
+                        && p[2] > 85
+                        && p[2] < 190;
+                    if is_inner_dot {
+                        bounds = Some(match bounds {
+                            Some((min_x, min_y, max_x, max_y)) => {
+                                (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                            }
+                            None => (x, y, x, y),
+                        });
+                    }
+                }
+            }
+            let (min_x, min_y, max_x, max_y) =
+                bounds.unwrap_or_else(|| panic!("no inner dot found at expansion {expansion}"));
+            let observed_cx = (min_x as f32 + max_x as f32 + 1.0) / 2.0;
+            let observed_cy = (min_y as f32 + max_y as f32 + 1.0) / 2.0;
+            let expected_cx = (handle_x + handle_w / 2.0) * scale;
+            let expected_cy = (handle_y + handle_h / 2.0) * scale;
+            assert!(
+                (observed_cx - expected_cx).abs() <= 1.0,
+                "inner dot not horizontally centred at expansion {expansion} scale {scale}: \
+                 observed {observed_cx}, expected {expected_cx} \
+                 (bounds {min_x}..={max_x}, {min_y}..={max_y})"
+            );
+            assert!(
+                (observed_cy - expected_cy).abs() <= 1.0,
+                "inner dot not vertically centred at expansion {expansion} scale {scale}: \
+                 observed {observed_cy}, expected {expected_cy} \
+                 (bounds {min_x}..={max_x}, {min_y}..={max_y})"
+            );
+            let top_extent = expected_cy - min_y as f32;
+            let bottom_extent = max_y as f32 + 1.0 - expected_cy;
+            assert!(
+                (top_extent - bottom_extent).abs() <= 1.0,
+                "inner dot vertical extents asymmetric at expansion {expansion} scale {scale}: \
+                 top {top_extent}, bottom {bottom_extent}"
+            );
+        }
     }
 
     #[test]
@@ -2745,6 +2855,122 @@ mod tests {
         .items;
         let reordered_panel = build_panel(&snapshot, &reordered);
         assert_eq!(inline_item_ranks(&reordered_panel.items), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn reveal_timing_puts_draft_before_plugin_display_items() {
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.5,
+            "display": {"silence.speaking": {"type": "light", "on": true}}
+        }));
+        let cases: [(&[&str], usize); 2] = [
+            (&["state", "silence.speaking"], 1),
+            (&["state", "tag", "silence.speaking"], 2),
+        ];
+        for (configured, display_index) in cases {
+            let configured: Vec<String> = configured.iter().map(|s| s.to_string()).collect();
+            let items = parse_overlay_items(&configured).items;
+            let panel = build_panel(&snapshot, &items);
+            let count = panel.items.len();
+            assert!(matches!(
+                &panel.items[display_index],
+                InlineItem::Plugin {
+                    primitive: DisplayPrimitive::Light(_),
+                    ..
+                }
+            ));
+            let ranks = inline_item_ranks(&panel.items);
+            let display_rank = ranks[display_index];
+            let text_rank = ranks[0];
+            assert_eq!(text_rank, 0);
+
+            let mut display_onset = None;
+            for step in 0..=1000 {
+                let expansion = step as f32 / 1000.0;
+                if item_reveal_progress(expansion, display_rank, count) > 1e-6 {
+                    display_onset = Some(expansion);
+                    break;
+                }
+            }
+            let display_onset = display_onset.expect("display item should eventually reveal");
+            assert!(
+                item_reveal_progress(display_onset, text_rank, count) > 0.01,
+                "display item led the state/tag text: onset {display_onset}"
+            );
+            if count == 3 {
+                let tag_rank = ranks[1];
+                let tag_onset = (0..=1000)
+                    .map(|step| step as f32 / 1000.0)
+                    .find(|e| item_reveal_progress(*e, tag_rank, count) > 1e-6)
+                    .expect("tag should reveal");
+                assert!(
+                    tag_onset < display_onset,
+                    "tag must reveal before display item: tag {tag_onset}, display {display_onset}"
+                );
+            }
+            assert_eq!(
+                item_reveal_progress(display_onset * 0.5, display_rank, count),
+                0.0,
+                "display item should have zero progress early in open"
+            );
+
+            let now = Instant::now();
+            let mut form = FormAnimation::new(false);
+            form.update(true, now);
+            let mut draft = DraftAnimation::new();
+            draft.update(true, 80.0, now);
+            let mut state_on = None;
+            let mut tag_on = None;
+            let mut draft_on = None;
+            let mut display_on = None;
+            let mut display_before_draft = false;
+            for step in 1..=240_000u64 {
+                let t = now + Duration::from_micros(step * 10);
+                let expansion = form.expansion(t);
+                let state_progress = item_reveal_progress(expansion, text_rank, count);
+                let display_progress = item_reveal_progress(expansion, display_rank, count);
+                let draft_alpha = draft.text_alpha(t);
+                if state_on.is_none() && state_progress > 1e-6 {
+                    state_on = Some(t);
+                }
+                if count == 3 && tag_on.is_none() {
+                    let tag_progress = item_reveal_progress(expansion, ranks[1], count);
+                    if tag_progress > 1e-6 {
+                        tag_on = Some(t);
+                    }
+                }
+                if draft_on.is_none() && draft_alpha > 1e-6 {
+                    draft_on = Some(t);
+                }
+                if display_on.is_none() && display_progress > 1e-6 {
+                    display_on = Some(t);
+                    display_before_draft = draft_alpha <= 1e-6;
+                    break;
+                }
+            }
+            let state_on = state_on.expect("state should start");
+            let draft_on = draft_on.expect("draft text should start");
+            let display_on = display_on.expect("display item should start");
+            assert!(!display_before_draft, "display item began before draft text");
+            assert!(
+                draft_on > state_on,
+                "draft text should start after state text: state {state_on:?}, draft {draft_on:?}"
+            );
+            assert!(
+                display_on > draft_on,
+                "display item should start after draft text: draft {draft_on:?}, display {display_on:?}"
+            );
+            if let Some(tag_on) = tag_on {
+                assert!(
+                    tag_on > state_on && tag_on < draft_on,
+                    "tag should start between state and draft text: \
+                     state {state_on:?}, tag {tag_on:?}, draft {draft_on:?}"
+                );
+            }
+        }
     }
 
     #[test]
