@@ -1,0 +1,16 @@
+[package]
+name = "sttpipe-demo"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+
+[lib]
+name = "sttpipe_demo"
+path = "src/lib.rs"
+
+[dependencies]
+fontdue = "=0.9.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sttpipe-overlay = { path = "../sttpipe-overlay" }
+tiny-skia = "0.11"
