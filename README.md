@@ -8,7 +8,7 @@ Everything runs locally. There is no cloud service or LLM, and spoken commands a
 
 ![Rendered dictation streaming into an editor while the overlay shows the active tag and the keybind strip highlights each chord](docs/demos/streaming-tags.gif)
 
-*Rendered from a scripted scenario, not a screen recording. The floating panel uses the real overlay renderer; the editor, typing and keybind strip are simulated.*
+*Rendered from a scripted scenario, not a screen recording. The floating panel uses the real overlay renderer, including the speaking light (green during speech, grey during pauses); the editor, typing and keybind strip are simulated.*
 
 ## Requirements
 

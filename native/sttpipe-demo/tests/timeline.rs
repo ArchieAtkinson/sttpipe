@@ -154,6 +154,25 @@ fn draft_text_stays_in_the_overlay_until_it_is_accepted() {
 }
 
 #[test]
+fn speaking_events_mark_speech_and_pauses() {
+    let timeline = timeline(
+        r##"[
+            {"at_ms": 0, "kind": "state", "state": "recording"},
+            {"at_ms": 100, "kind": "speaking", "on": true},
+            {"at_ms": 500, "kind": "speaking", "on": false},
+            {"at_ms": 700, "kind": "speaking", "on": true}
+        ]"##,
+    );
+
+    assert!(!timeline.state_at(0).speaking);
+    assert!(timeline.state_at(100).speaking);
+    assert!(timeline.state_at(499).speaking);
+    assert!(!timeline.state_at(500).speaking);
+    assert!(!timeline.state_at(699).speaking);
+    assert!(timeline.state_at(700).speaking);
+}
+
+#[test]
 fn draft_runs_get_a_boundary_space_when_written_out() {
     let timeline = timeline_for(
         r##"[

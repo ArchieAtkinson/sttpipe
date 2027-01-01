@@ -13,4 +13,5 @@ fontdue = "=0.9.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sttpipe-overlay = { path = "../sttpipe-overlay" }
+sttpipe-protocol = { path = "../sttpipe-protocol" }
 tiny-skia = "0.11"

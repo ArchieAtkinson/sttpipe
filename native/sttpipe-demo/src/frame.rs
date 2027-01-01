@@ -11,6 +11,7 @@ use sttpipe_overlay::metrics::{inline_row_width, SIDE_PADDING};
 use sttpipe_overlay::model::{
     build_panel, overlay_form, DraftView, OverlayForm, OverlayItem, OverlaySnapshot,
 };
+use sttpipe_protocol::display::DisplayPrimitive;
 use tiny_skia::{Paint, Pixmap, PixmapPaint, Transform};
 
 use crate::editor::{EditorArea, EditorRenderer};
@@ -87,16 +88,25 @@ impl FrameRenderer {
             preview: state.draft.preview.clone(),
             tentative: state.draft.tentative.clone(),
         };
+        let mut display = BTreeMap::new();
+        display.insert(
+            "silence.speaking".to_string(),
+            DisplayPrimitive::Light(state.speaking),
+        );
         let snapshot = OverlaySnapshot {
             connected: true,
             state: if state.recording { "recording" } else { "idle" }.to_string(),
             tag: state.tag,
             input_level: state.level,
-            display: BTreeMap::new(),
+            display,
             draft: uses_draft.then(|| draft_view.clone()),
             error: None,
         };
-        let mut items = vec![OverlayItem::State, OverlayItem::Tag];
+        let mut items = vec![
+            OverlayItem::State,
+            OverlayItem::Tag,
+            OverlayItem::Plugin("silence.speaking".to_string()),
+        ];
         if uses_draft {
             items.push(OverlayItem::Draft);
         }

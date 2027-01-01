@@ -80,6 +80,10 @@ pub enum Event {
         at_ms: u64,
         key: Option<String>,
     },
+    Speaking {
+        at_ms: u64,
+        on: bool,
+    },
     Level {
         at_ms: u64,
         level: f32,
@@ -95,6 +99,7 @@ impl Event {
             | Event::DraftType { at_ms, .. }
             | Event::DraftCommit { at_ms, .. }
             | Event::DraftAccept { at_ms, .. }
+            | Event::Speaking { at_ms, .. }
             | Event::Level { at_ms, .. } => *at_ms,
         }
     }
@@ -106,7 +111,7 @@ impl Event {
             | Event::State { key, .. }
             | Event::DraftCommit { key, .. }
             | Event::DraftAccept { key, .. } => key.as_deref(),
-            Event::DraftType { .. } | Event::Level { .. } => None,
+            Event::DraftType { .. } | Event::Speaking { .. } | Event::Level { .. } => None,
         }
     }
 }
@@ -157,6 +162,7 @@ struct RawEvent {
     key: Option<String>,
     suffix: Option<String>,
     zone: Option<RawDraftZone>,
+    on: Option<bool>,
 }
 
 /// The editor and overlay inputs at one point in a demo timeline.
@@ -167,6 +173,7 @@ pub struct DemoState {
     pub recording: bool,
     pub level: f32,
     pub draft: DraftState,
+    pub speaking: bool,
     pub pressed_key: Option<String>,
 }
 
@@ -259,6 +266,7 @@ impl Timeline {
         let mut recording = false;
         let mut tag = None;
         let mut draft = DraftState::default();
+        let mut speaking = false;
         let mut pressed_key = None;
 
         for event in &self.scenario.events {
@@ -305,6 +313,9 @@ impl Timeline {
                     append_draft_run(&mut draft.text, &tentative);
                     draft.text.push_str(suffix);
                 }
+                Event::Speaking { on, .. } => {
+                    speaking = *on;
+                }
                 Event::DraftAccept { .. } => {
                     let parts = [
                         std::mem::take(&mut draft.text),
@@ -326,6 +337,7 @@ impl Timeline {
             recording,
             level: self.level_at(time_ms),
             draft,
+            speaking,
             pressed_key,
         }
     }
@@ -401,6 +413,7 @@ impl RawEvent {
             key,
             suffix,
             zone,
+            on,
         } = self;
         match kind.as_str() {
             "type" => {
@@ -413,6 +426,7 @@ impl RawEvent {
                         ("level", level.is_some()),
                         ("suffix", suffix.is_some()),
                         ("zone", zone.is_some()),
+                        ("on", on.is_some()),
                     ],
                 )?;
                 let over_ms = over_ms.ok_or_else(|| {
@@ -439,6 +453,7 @@ impl RawEvent {
                         ("level", level.is_some()),
                         ("suffix", suffix.is_some()),
                         ("zone", zone.is_some()),
+                        ("on", on.is_some()),
                     ],
                 )?;
                 let tag = tag.ok_or_else(|| {
@@ -457,6 +472,7 @@ impl RawEvent {
                         ("level", level.is_some()),
                         ("suffix", suffix.is_some()),
                         ("zone", zone.is_some()),
+                        ("on", on.is_some()),
                     ],
                 )?;
                 let state = state.ok_or_else(|| {
@@ -483,6 +499,7 @@ impl RawEvent {
                         ("key", key.is_some()),
                         ("suffix", suffix.is_some()),
                         ("zone", zone.is_some()),
+                        ("on", on.is_some()),
                     ],
                 )?;
                 let level = level.ok_or_else(|| {
@@ -500,6 +517,7 @@ impl RawEvent {
                         ("level", level.is_some()),
                         ("key", key.is_some()),
                         ("suffix", suffix.is_some()),
+                        ("on", on.is_some()),
                     ],
                 )?;
                 let over_ms = over_ms.ok_or_else(|| {
@@ -532,6 +550,7 @@ impl RawEvent {
                         ("state", state.is_some()),
                         ("level", level.is_some()),
                         ("zone", zone.is_some()),
+                        ("on", on.is_some()),
                     ],
                 )?;
                 Ok(Event::DraftCommit {
@@ -552,9 +571,30 @@ impl RawEvent {
                         ("level", level.is_some()),
                         ("suffix", suffix.is_some()),
                         ("zone", zone.is_some()),
+                        ("on", on.is_some()),
                     ],
                 )?;
                 Ok(Event::DraftAccept { at_ms, key })
+            }
+            "speaking" => {
+                unexpected(
+                    at_ms,
+                    "speaking",
+                    &[
+                        ("over_ms", over_ms.is_some()),
+                        ("text", text.is_some()),
+                        ("tag", tag.is_some()),
+                        ("state", state.is_some()),
+                        ("level", level.is_some()),
+                        ("key", key.is_some()),
+                        ("suffix", suffix.is_some()),
+                        ("zone", zone.is_some()),
+                    ],
+                )?;
+                let on = on.ok_or_else(|| {
+                    format!("invalid scenario: speaking event at {at_ms} ms is missing on")
+                })?;
+                Ok(Event::Speaking { at_ms, on })
             }
             other => Err(format!(
                 "invalid scenario: unknown event kind `{other}` at {at_ms} ms"
@@ -649,7 +689,7 @@ fn validate(scenario: &Scenario) -> Result<(), String> {
                     return Err(format!("level at {at_ms} ms must be between 0 and 1"));
                 }
             }
-            Event::State { .. } => {}
+            Event::State { .. } | Event::Speaking { .. } => {}
         }
     }
     Ok(())

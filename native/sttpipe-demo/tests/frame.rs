@@ -97,6 +97,25 @@ fn the_overlay_expands_gradually_after_recording_starts() {
 }
 
 #[test]
+fn the_speaking_light_changes_during_speech() {
+    let renderer = renderer(
+        r##"[
+            {"at_ms": 0, "kind": "tag", "tag": "prose"},
+            {"at_ms": 0, "kind": "state", "state": "recording"},
+            {"at_ms": 300, "kind": "speaking", "on": true}
+        ]"##,
+    );
+
+    let silent = renderer.render(280).unwrap();
+    let speaking = renderer.render(320).unwrap();
+
+    assert!(
+        changed_pixels(&silent, &speaking, 0, 70) > 20,
+        "the speaking light should change color when speech starts"
+    );
+}
+
+#[test]
 fn draft_text_is_visible_in_the_overlay_before_it_is_accepted() {
     let plain = renderer(
         r##"[
