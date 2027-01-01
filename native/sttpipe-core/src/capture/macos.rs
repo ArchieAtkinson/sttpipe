@@ -1,6 +1,6 @@
 use super::{AudioFrame, Capture, BYTES_PER_SAMPLE, SAMPLE_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, I24, U24};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig, I24, U24};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
