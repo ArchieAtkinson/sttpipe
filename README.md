@@ -1,65 +1,42 @@
 # sttpipe
 
-Local streaming dictation for Wayland, shipped as a Rust daemon (`sttpipe`) with a separate STT worker and Lua plugins. During a session the daemon captures the microphone, runs **Nemotron Speech Streaming English 0.6B** through transcribe.cpp, and types committed text into the focused window (typically Helix in insert mode). The bundled plugins add tagged prose/thought/comment formatting, numbered markers with a marker log, cue tones, optional hooks, silence events, optional spoken commands and optional pause detection.
+Disclosure: Code written by AI
 
-No cloud service, no LLM, and no spoken commands by default. Everything runs locally.
+Local streaming dictation for Wayland. sttpipe is a Rust daemon with a separate speech-to-text worker and Lua plugins. During a session it records the microphone, transcribes speech with Nemotron Speech Streaming English 0.6B via transcribe.cpp, and types committed text into the focused window (usually Helix in insert mode). Bundled plugins add markdown formatting, numbered markers with a log, cue tones, hooks, silence events, and optional spoken commands and pause detection.
+
+Everything runs locally. There is no cloud service or LLM, and spoken commands are opt-in.
 
 ## Requirements
 
 - Linux on Wayland with Niri (the overlay uses `wlr-layer-shell`), Helix in a terminal, PipeWire (`pw-record`, `pw-play`), and `wtype`.
-- Rust/Cargo to build the binaries. The Nix dev shell (`nix develop` or direnv) also supplies CMake, libclang, Zig, and the Vulkan headers for optional worker backends. A manual setup needs those same build inputs.
-- The **transcribe.cpp** Nemotron Speech Streaming English 0.6B GGUF, normally at `~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf`. Download `nemotron-speech-streaming-en-0.6b-Q8_0.gguf` (730 MB) from `handy-computer/nemotron-speech-streaming-en-0.6b-gguf` and place it there. Do **not** use NVIDIA's `nemotron-speech-streaming-en-0.6b.q8_0.gguf` (700 MB): that is a NeMo-Speech.cpp conversion with a different architecture and transcribe.cpp reports `unsupported architecture`. Parakeet Unified English 0.6B is also supported in buffered mode.
+- Rust/Cargo to build. The Nix dev shell (`nix develop` or direnv) provides CMake, libclang, Zig and Vulkan headers for optional worker backends; manual builds need the same inputs.
+- The transcribe.cpp Nemotron model, normally at `~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf`. Download it from `handy-computer/nemotron-speech-streaming-en-0.6b-gguf` (730 MB). Do not use NVIDIA's `nemotron-speech-streaming-en-0.6b.q8_0.gguf` (700 MB); it is a NeMo-Speech.cpp conversion and transcribe.cpp rejects it with `unsupported architecture`. Parakeet Unified English 0.6B also works in buffered mode.
 - No Helix config changes.
 
 ## Build and setup
 
-Development builds:
-
 ```sh
 cargo build --release -p sttpipe --manifest-path native/Cargo.toml
 cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml
-# optional Vulkan backend instead of CPU:
+# optional Vulkan backend:
 # cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml --features vulkan
 ```
 
-The dev binaries are at `native/target/release/sttpipe` and `native/target/release/sttpipe-worker` (`just build`, `just worker`, `just worker-vulkan` wrap these). `nix build` exposes `packages.<system>.sttpipe`, which installs both binaries, and `packages.<system>.sttpipe-worker` for the worker alone.
+Dev binaries land in `native/target/release/`; `just build`, `just worker` and `just worker-vulkan` wrap these commands. `nix build` provides `packages.<system>.sttpipe` (both binaries) and `packages.<system>.sttpipe-worker`. `just build-static-musl` produces the fully static x86_64 musl release binaries in `native/target/x86_64-unknown-linux-musl/release/`.
 
-The default release binaries are fully static x86_64 musl executables with the CPU-only worker. In the Nix dev shell, `just build-static-musl` (the release workflow's build step) produces them at `native/target/x86_64-unknown-linux-musl/release/`; they have no runtime libc or dynamic-library requirements.
-
-`sttpipe` looks for the worker on `PATH`, next to its own executable, or at `native/target/release/sttpipe-worker`; point `stt_worker_bin` at it explicitly if needed. A minimal `~/.config/sttpipe/config.toml`:
+`sttpipe` finds the worker on `PATH`, beside its own executable, or at `native/target/release/sttpipe-worker`. Set `stt_worker_bin` to override. A minimal `~/.config/sttpipe/config.toml`:
 
 ```toml
-# optional: set only if the worker is not found automatically
 # stt_worker_bin = "/path/to/sttpipe-worker"
-# output_mode = "stream" (default), "segment" (type at segment end), or "draft" (hold in the notepad overlay)
-# output_mode = "stream"
-# optional: choose a PipeWire source instead of the default microphone
+# output_mode = "stream"  # "segment" types at segment end; "draft" holds text in the overlay
 # capture_target = "alsa_input.usb-your-mic"
 ```
 
-The default live model is Nemotron's cache-aware stream with 480 ms lookahead:
+The default model is Nemotron's cache-aware stream: `stt_stream_mode = "cache_aware"`, `stt_att_right = 6` (480 ms lookahead), `stt_feed_ms = 160`, `stt_backend = "auto"`. The worker logs `worker model ready: ... (backend=..., arch=...)`; set `stt_perf_log = true` to log `stream perf:` lines while tuning.
 
-```toml
-stt_stream_mode = "cache_aware"
-stt_att_right = 6        # 6 -> 480 ms lookahead; 13 -> 1040 ms, 1 -> 80 ms
-stt_feed_ms = 160        # batch audio before feeding the worker
-stt_backend = "auto"     # or "vulkan" / "cpu"
-model_path = "~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf"
-```
+For Parakeet Unified, set `stt_stream_mode = "buffered"` and `model_path = "~/.local/share/com.pais.handy/models/parakeet-unified-en-0.6b-Q8_0.gguf"`. The defaults are `stt_left_ms = 5600`, `stt_chunk_ms = 1040`, `stt_right_ms = 1040` (560/560 is faster with GPU headroom).
 
-The worker prints `worker model ready: ... (backend=..., arch=...)` to stderr. Set `stt_perf_log = true` to log `stream perf:` lines once per second while tuning. Check that it reports `vulkan` when built with the Vulkan feature.
-
-Parakeet Unified uses the buffered stream. Its geometry is a throughput trade-off: a small chunk re-encodes the 5.6 s left window many times per second. The defaults are the conservative 1040/1040 ms geometry; 560/560 is the mild step-up if the GPU has headroom:
-
-```toml
-stt_stream_mode = "buffered"
-model_path = "~/.local/share/com.pais.handy/models/parakeet-unified-en-0.6b-Q8_0.gguf"
-stt_left_ms = 5600
-stt_chunk_ms = 1040
-stt_right_ms = 1040
-```
-
-For a declarative Nix/Home Manager setup that installs the package and runs the daemon and overlay as systemd user services, see [docs/installation.md](docs/installation.md): it covers the flake module (`inputs.sttpipe.homeModules.default`), managed `settings`, runtime requirements and the Niri fallback.
+For a Nix/Home Manager setup with systemd user services, see [docs/installation.md](docs/installation.md).
 
 ## Quick start
 
@@ -67,7 +44,7 @@ For a declarative Nix/Home Manager setup that installs the package and runs the 
 native/target/release/sttpipe serve   # binds $XDG_RUNTIME_DIR/sttpipe.sock; preloads the worker
 ```
 
-Add Niri binds (adjust the binary path; `serve` must be running). `session-toggle` and `tag` are built-in commands; `command end-paragraph` and `command marker` are plugin commands supplied by the default `dictation` and `markdown` plugins:
+Add Niri binds (adjust the binary path; `serve` must be running). `session-toggle` and `tag` are built-in commands; `command end-paragraph` and `command marker` are supplied by the default `dictation` and `markdown` plugins:
 
 ```kdl
 binds {
@@ -80,9 +57,9 @@ binds {
 }
 ```
 
-Press the talk key to start capture, speak, and press it again to stop. While recording, the active tag is sticky: tag changes, `command end-paragraph`, `command marker` and stop each record a boundary at the current capture sample, so audio before the boundary belongs to the old segment and audio after it to the next one. Capture continues across boundaries, so there is no gap.
+Press the talk key to start capture, speak, and press it again to stop. While recording, tag changes, `end-paragraph`, `marker` and stop apply at the current capture sample, so audio before a boundary stays in the old segment and audio after it goes to the next one. Capture continues across boundaries.
 
-To show the floating overlay as well:
+To include the floating overlay:
 
 ```kdl
 spawn-at-startup "sh" "-c" "cd /path/to/checkout && native/target/release/sttpipe serve --overlay"
@@ -90,13 +67,13 @@ spawn-at-startup "sh" "-c" "cd /path/to/checkout && native/target/release/sttpip
 
 ## Default plugins
 
-By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silence"]`, loaded in order. Each name resolves to `<plugin_dir>/<name>.lua` if that file exists, otherwise to the bundled plugin embedded in the binary. See [docs/api.md](docs/api.md#bundled-plugins) for what each bundled plugin does and the plugin contract, and [docs/api.md](docs/api.md#plugin-settings) for its settings and defaults.
+By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silence"]`, loaded in order. Each name resolves to `<plugin_dir>/<name>.lua` if present, otherwise to the bundled copy embedded in the binary. See [docs/api.md](docs/api.md#bundled-plugins) for the plugin contract and [docs/api.md](docs/api.md#plugin-settings) for settings and defaults.
 
-Set `plugins = []` to disable every plugin: the toolkit still produces plain untagged text with no default tag, formatters, typing, cues or hooks. If you override `plugins`, include `dictation` if you want the default `prose` tag and `end-paragraph`, and include `helix` if you want text typed.
+Set `plugins = []` to disable all plugins. The daemon then produces plain untagged text with no default tag, formatters, typing, cues or hooks. If you override `plugins`, include `dictation` for the `prose` default tag and `end-paragraph`, and `helix` to type text.
 
 ### Tags and output formats
 
-Tags are opaque non-empty names. With the default plugins the `dictation` plugin sets the starting tag to `prose` at daemon startup, so it is visible before the first session; `sttpipe tag <name>` changes it, including while idle. A tag chosen while idle is kept when the next session starts; a tag left over from a finished session is reset to `prose`. The bundled `markdown` plugin adds wrappers for `thought` and `comment`; other tags (including `prose`) are typed as plain text. A paragraph can mix tags. Empty segments produce no text.
+Tags are opaque non-empty names. The `dictation` plugin sets the starting tag to `prose` at daemon startup, and `sttpipe tag <name>` changes it, including while idle. A tag chosen while idle is kept when the next session starts; a tag left over from a finished session resets to `prose`. The `markdown` plugin wraps `thought` and `comment`; other tags, including `prose`, are plain text. A paragraph can mix tags, and empty segments produce no text.
 
 | Tag | Formatted block | Inline segment | Paragraph-ending segment |
 |---|---|---|---|
@@ -104,7 +81,7 @@ Tags are opaque non-empty names. With the default plugins the `dictation` plugin
 | thought | `*body*` (`*` escaped) | `*body* ` | `*body*⏎⏎` |
 | comment | `<!-- body -->` (`--` → `- -`) | `<!-- body --> ` | `<!-- body -->⏎⏎` |
 
-Example of one mixed paragraph:
+Example:
 
 ```markdown
 I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue.
@@ -112,35 +89,19 @@ I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue
 
 ### Streaming output and typing
 
-The STT worker streams append-only `committed` text and volatile `tentative` text. With `output_mode = "stream"` (default), only committed extensions are typed as text grows; tentative text is never typed. At a segment boundary the remaining final suffix is typed, the wrapper is closed and the separator is added. With `output_mode = "segment"`, text is typed only when each segment ends; formatters and transformers still run. With `output_mode = "draft"`, finalized text is held in a draft buffer instead of being typed until you accept it (see [Draft mode](#draft-mode)). The `helix` plugin types with `wtype` and does not send `Esc`, `Esc`, `i` first: leave Helix in insert mode at the caret where dictation should go. Queued text deltas are coalesced into one `wtype` call while preserving order around markers and boundaries. Each consumer plugin has its own serial worker, so capture and STT never wait for typing.
+The worker streams append-only `committed` text and volatile `tentative` text. With `output_mode = "stream"` (default), only committed extensions are typed; tentative text is never typed. At a segment boundary the final suffix is typed, the wrapper closed and the separator added. With `"segment"`, text is typed once at segment end. With `"draft"`, finalized text is held until accepted (see [Draft mode](#draft-mode)). The `helix` plugin types with `wtype` and does not send `Esc`, `Esc`, `i` first, so leave Helix in insert mode at the caret. Queued deltas are coalesced into one `wtype` call while preserving order around markers and boundaries. Each consumer plugin has its own worker, so capture and STT never wait for typing.
 
 ### Markers and the marker log
 
-`command marker` asks the `markdown` plugin to allocate the next `[Mn]`, finish the current segment, and ask Helix to type `[Mn] `, then use `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode. The previous segment's text and tag are logged to `markers_path` (default `$XDG_STATE_HOME/sttpipe/markers.md`). Numbers persist from the highest number already in the file. Recording continues under the same tag. Empty segments log `(no utterance)`. The log format is `- [M<n>] YYYY-MM-DD HH:MM:SS [tag] — text`.
+`command marker` asks `markdown` to allocate the next `[Mn]`, finish the current segment, type `[Mn] ` in Helix, then use `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode. The previous segment's text and tag are logged to `markers_path` (default `$XDG_STATE_HOME/sttpipe/markers.md`). Numbers continue from the highest number in the file. Recording continues under the same tag. Empty segments log `(no utterance)`. Format: `- [M<n>] YYYY-MM-DD HH:MM:SS [tag] — text`.
 
 ### Cue tones
 
-The `cues` plugin plays generated tones for tags, markers, paragraph breaks and errors. Default tones, trigger rules and the schema are documented in [docs/api.md](docs/api.md#plugin-settings). Any tag, command or event name can be mapped to a tone, so plugins can add their own cues through configuration:
-
-```toml
-[plugin_config.cues.tones]
-note = { freq = 600, duration_ms = 80 }
-
-[plugin_config.cues.tag_cues]
-note = "note"
-
-[plugin_config.cues.command_cues]
-my-command = "note"
-
-[plugin_config.cues.event_cues]
-my_event = "marker"
-```
-
-Trigger maps merge with the defaults; tone names refer to the built-in tones or entries under `tones`. Unknown keys, unknown tone names or invalid cue values abort startup.
+The `cues` plugin plays generated tones for tags, markers, paragraph breaks and errors. Default tones and trigger rules are in [docs/api.md](docs/api.md#plugin-settings). Define a tone with `[plugin_config.cues.tones] note = { freq = 600, duration_ms = 80 }`, then map it under `tag_cues`, `command_cues` or `event_cues`; for example `[plugin_config.cues.tag_cues] note = "note"`. Trigger maps merge with the defaults; unknown keys, unknown tone names or invalid values abort startup.
 
 ### Hooks
 
-The `hooks` plugin runs one-shot subprocesses for events listed under `[hooks]`; see [docs/api.md](docs/api.md#hooks) for event delivery, the JSON payload, action format and failure handling. Any non-empty event name is accepted, including lifecycle events and generic plugin events:
+The `hooks` plugin runs one-shot subprocesses for events listed under `[hooks]`. See [docs/api.md](docs/api.md#hooks) for event JSON, action format and failure handling. Any non-empty event name works, including lifecycle and generic plugin events:
 
 ```toml
 [hooks]
@@ -151,80 +112,33 @@ silence_end = ["~/bin/after-silence"]
 
 ### Silence events
 
-The default `silence` plugin emits generic `silence_start` / `silence_tick` / `silence_end` events while recording and publishes the `silence.speaking` display light; see [docs/api.md](docs/api.md#silence) for event payloads and [docs/api.md](docs/api.md#plugin-settings) for settings and defaults. A plugin or hook can react to these events; the `pause` plugin is the bundled consumer. Configure the token-gap timeout and tick interval under `[plugin_config.silence]`:
-
-```toml
-[plugin_config.silence]
-timeout_ms = 1000
-tick_ms = 250
-```
+The `silence` plugin emits `silence_start`, `silence_tick` and `silence_end` while recording and publishes the `silence.speaking` display light. See [docs/api.md](docs/api.md#silence) for payloads. The opt-in `pause` plugin consumes these events. `plugin_config.silence.timeout_ms` (default 1000) and `tick_ms` (default 250) control the timeout and tick interval.
 
 ## Optional plugins
 
 ### Spoken commands
 
-The bundled `commands` plugin is an opt-in transformer that recognises deterministic spoken commands in committed STT text. It holds the guard word until the next word arrives, drops command tokens from typed output, and raises the matching command action. Add it to the plugin list, placing it before any other transformer that rewrites words:
+The `commands` plugin is an opt-in transformer that recognises fixed spoken commands in committed STT text. It holds the guard word until the next word arrives, drops command tokens from typed output, and raises the matching action. Add it before other transformers:
 
 ```toml
 plugins = ["commands", "dictation", "markdown", "helix", "hooks", "cues", "silence"]
 ```
 
-Default vocabulary (case and surrounding punctuation ignored):
+Spoken phrases use the guard `vex` (case and surrounding punctuation ignored). The full default vocabulary is in `plugins/commands.lua`; common examples are `vex mark`, `vex blank`, `vex prose`, `vex comment`, `vex thought`, `vex scratch that`, `vex delete last sentence`, `vex delete paragraph`, `vex delete everything`, `vex send draft` and `vex discard draft`.
 
-| Spoken tokens | Effect |
-|---|---|
-| `vex mark` / `vex marker` | runs the `marker` command; `markdown` allocates `[Mn]`, logs it and Helix types it |
-| `vex blank` / `vex paragraph` / `vex para` | runs the `end-paragraph` command (blank line, back to prose) |
-| `vex norm` / `vex text` / `vex prose` / `vex pros` | sets tag to `prose` |
-| `vex note` / `vex comment` | sets tag to `comment` |
-| `vex thought` / `vex think` | sets tag to `thought` |
-| `vex scratch that` / `vex delete last word` / `vex delete word` | `draft.delete_word` (plus `delete last two/three words` count variants) |
-| `vex delete last sentence` / `vex delete last two/three sentences` | `draft.delete_sentence` |
-| `vex delete character` | `draft.delete_char` |
-| `vex delete last paragraph` / `vex delete paragraph` | `draft.delete_paragraph` |
-| `vex delete last segment` / `vex delete last utterance` | `draft.delete_segment` |
-| `vex delete everything` / `vex clear draft` / `vex wipe draft` | `draft.delete_all` |
-| `vex undo last` / `vex undo draft` | `draft.undo` |
-| `vex send draft` / `vex send it` / `vex accept draft` | `draft.accept` |
-| `vex discard draft` / `vex drop draft` | `draft.discard` |
+The short one-syllable words are defaults; longer alternatives are aliases. The guard may appear anywhere; only `guard + phrase` is consumed. On a prefix mismatch the held tokens are released in order; segment end releases held tokens without triggering. Override `guard` and `phrases` under `[commands]`; phrases are lists of alternatives, unspecified keys keep their defaults, and ambiguous or empty lists and unknown keys abort startup.
 
-The short one-syllable words are the defaults; longer alternatives remain aliases. The guard may appear anywhere; only `guard + phrase` is consumed. Ordinary sentences pass through unchanged. On a prefix mismatch the held tokens are released in order; segment end (`flush`) releases held tokens without triggering. Override the guard or phrase lists under `[commands]`:
-
-```toml
-[commands]
-guard = "vex"
-
-[commands.phrases]
-marker = ["mark", "marker"]
-paragraph = ["blank", "paragraph", "para"]
-prose = ["norm", "text", "prose", "pros"]
-comment = ["note", "comment"]
-thought = ["thought", "think"]
-```
-
-Phrases are lists of alternatives; multi-word phrases are allowed (`paragraph = ["new paragraph"]`), and unspecified keys keep their defaults. One command phrase may not be a prefix of another; ambiguous phrases, an empty guard, empty phrase lists and unknown keys abort startup through `validate(config)`.
-
-Spoken commands are recognised when their final word is committed by streaming STT, roughly 0.5-1 s after speech. The resulting action applies at the current capture sample rather than retroactively at the token timestamp, so a boundary can land after you have started the next words. Tokens committed after the command in the old segment are held and released into the next segment once it starts, so speech following `vex mark` or `vex blank` is typed after the marker or paragraph break. No pause is required; the cue tone is the confirmation. If a tag command names the tag already active, no boundary is created and following text is not held. Timeline tokens and hook payloads record the raw STT tokens (including command words), while typed text, segment text and the marker log use the transformed text.
+Commands match when their final word is committed by streaming STT, roughly 0.5–1 s after speech. The action applies at the current capture sample, so a boundary can land after you have started the next words. Tokens committed after the command in the old segment are held and released into the next segment, so speech after `vex mark` or `vex blank` is typed after the marker or break. If a tag command names the active tag, no boundary is created and following text is not held. Timeline tokens and hook payloads record raw STT tokens; typed text, segment text and the marker log use transformed text.
 
 ### Pause
 
-The bundled `pause` plugin is opt-in:
+Add `"pause"` to `plugins` after `silence`, and configure it under `[plugin_config.pause]`: `pause_ms` (default 1500), `action` (`paragraph`, `marker`, `tag`, `stop` or `none`; default `paragraph`), `tag` (required for `action = "tag"`), and `emit_marker` (default false, emits a generic `silence` event with `{ duration_ms }` before acting).
 
-```toml
-plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silence", "pause"]
-
-[plugin_config.pause]
-pause_ms = 1500
-action = "paragraph"  # paragraph | marker | tag | stop | none
-tag = "prose"         # required when action = "tag"
-emit_marker = false   # emit a generic `silence` event with { duration_ms } before acting
-```
-
-It consumes `silence_tick` events and once `pause_ms` of silence passes performs one configured action per silence stretch: `paragraph` runs `command end-paragraph`, `marker` runs `command marker`, `tag` sets the configured tag, `stop` toggles the session off, and `none` performs no action. With `emit_marker = true` it first records a generic `silence` event with `{ duration_ms }` (even for `none`). It requires at least one new STT token since the session started or since its previous action, so an empty session or noise-only pause does not add paragraphs; it never acts on `silence_end` or while idle. Actions apply asynchronously, so a pause boundary can land slightly after speech resumes.
+It consumes `silence_tick` events and performs one action per silence stretch once `pause_ms` passes: `paragraph` runs `command end-paragraph`, `marker` runs `command marker`, `tag` sets the tag, `stop` toggles the session off, and `none` does nothing. It requires at least one new STT token since the session started or its previous action, so an empty or noise-only pause does not add paragraphs, and it never acts on `silence_end` or while idle. Actions apply asynchronously, so a boundary can land slightly after speech resumes.
 
 ## Floating overlay
 
-The overlay is a separate, read-only client process, not part of the daemon. It opens a small always-on-top panel at the top center of the output (Wayland layer-shell, top anchor, no keyboard focus, pointer input passes through), polls the daemon over the socket every 80 ms, and shows `OFF` when the daemon is not running or unreachable. It renders one compact row and, when the `draft` item is selected, reserves an invisible transparent envelope for the draft card so expansion never resizes the surface; the envelope has an empty input region and still passes pointer input through. It uses software rendering (tiny-skia/fontdue) with embedded Inter SemiBold and Inter Regular (SIL Open Font License 1.1, `native/sttpipe/assets/Inter-LICENSE.txt`), with no GTK stack. It does not need to be running for dictation to work.
+The overlay is a separate read-only client, not part of the daemon. It opens a small always-on-top panel at the top center of the output (layer-shell, no keyboard focus, pointer input passes through), polls the daemon every 80 ms, and shows `OFF` when the daemon is down or unreachable. It uses tiny-skia/fontdue with embedded Inter fonts, with no GTK stack. Dictation works without it.
 
 ```sh
 native/target/release/sttpipe serve --overlay   # launches overlay as a child and stops it with the daemon
@@ -233,35 +147,27 @@ native/target/release/sttpipe overlay           # standalone panel
 
 If the overlay cannot start, `serve --overlay` logs it and dictation keeps running.
 
-The panel renders a fixed set of items chosen by `overlay_items` in order. Default: `["state", "tag", "silence.speaking"]`.
+The panel renders the items in `overlay_items`, in order. Default: `["state", "tag", "silence.speaking"]`.
 
-- `state`: a recording dot plus `REC` (recording), `IDLE`, or `OFF` (offline/unreachable).
-- `tag`: the active tag (omitted when none is active).
-- `draft`: the draft notepad card (finalized draft text, corrected in-progress text, and the tentative tail in three shades). It expands from under the pill when recording starts, even before text arrives, and collapses when the draft is cleared or the session goes idle empty. Only useful with `output_mode = "draft"`.
-- `<plugin>.<item>`: a display item published by a plugin. The default `silence.speaking` is a light that is lit after committed tokens arrive and dim when tokens time out; it is omitted outside recording. Missing or unpublished items are skipped.
+- `state`: a recording dot plus `REC`, `IDLE`, or `OFF` (offline/unreachable).
+- `tag`: the active tag, omitted when none is active.
+- `draft`: the draft notepad card (finalized text, corrected in-progress text, tentative tail in three shades). It expands when recording starts and collapses when the draft is cleared or the session goes idle empty. Shown automatically when `output_mode = "draft"`; listing it in `overlay_items` is redundant but still accepted.
+- `<plugin>.<item>`: a plugin display item. The default `silence.speaking` light is lit after committed tokens arrive and dim when tokens time out; it is omitted outside recording. Missing items are skipped.
 
-Unknown item names are skipped and logged once at startup. There is no stylesheet, script module, click handling or free-form bar configuration in this pass.
-
-```toml
-overlay_items = ["state", "tag", "silence.speaking"]
-```
-
-For example, `overlay_items = ["state", "tag", "silence.speaking", "myplugin.status"]` adds a plugin item after the defaults. The available plugin display types are listed in [docs/api.md](docs/api.md#display-items).
+Unknown item names are skipped and logged once at startup. There is no stylesheet, script module, click handling or free-form bar configuration. Plugin display types are in [docs/api.md](docs/api.md#display-items).
 
 ### Draft mode
 
-With `output_mode = "draft"`, tokens are processed live through the transformer/formatter pipeline (so spoken commands, tags and paragraph boundaries take effect as you speak), but formatted output is held in the toolkit's draft buffer instead of being typed into Helix. Add `"draft"` to `overlay_items` to show it; the panel keeps its compact pill and shows a separate wider draft box below it: finalized draft text, then the corrected committed text of the in-progress segment, then its tentative tail in a slightly dimmer shade. As the STT commits, the corrected committed text replaces the tentative tail and command words disappear from the preview; at segment end the final-pass text is used for the segment (for segments without transformer edits; final suffix corrections apply normally). The draft card unfurls from under the pill when recording starts, alongside the recording light and `REC`, and animates back into the pill when the draft is cleared or the session goes idle empty. The daemon logs `draft final pass: segment N streamed=... final=... changed=...` for each segment so the streamed vs final-pass text can be compared.
+With `output_mode = "draft"`, tokens still pass through transformers, tags and boundaries while you speak, but formatted output is held in a draft buffer until accepted. The draft card is enabled automatically in this mode: the panel keeps its pill and shows a wider draft box below with finalized text, corrected committed text and the tentative tail. At segment end the final-pass text is used; the daemon logs `draft final pass: segment N streamed=... final=... changed=...`.
 
-Draft commands work through `sttpipe command <name>` (and are mapped to spoken phrases by the opt-in `commands` plugin):
+Draft commands work through `sttpipe command <name>`:
 
-- `draft.accept` — type the draft into the focused window immediately (through the normal output consumers, e.g. Helix) and clear it. Stopping a session with `session-toggle` does the same automatically.
-- `draft.discard` — drop the draft (including the active in-progress segment text).
-- `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all` (optional `count=N`, default 1) — delete from the end of the visible draft, spanning the active in-progress segment and earlier finalized segments. `delete_all` (also the `clear draft` phrase) empties everything without stopping the session.
-- `draft.undo` — restore the draft (finalized entries and active segment text) before the last edit.
+- `draft.accept` types the draft through normal output consumers and clears it; stopping with `session-toggle` does the same.
+- `draft.discard` drops the draft, including active in-progress segment text.
+- `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment` and `draft.delete_all` (optional `count=N`, default 1) delete from the end of the visible draft. `delete_all` empties everything without stopping the session.
+- `draft.undo` restores the draft before the last edit.
 
-Spoken phrases added by `commands` (in addition to `scratch that`, `delete last word`, `delete last sentence`, `delete character`, `send draft`, `discard draft`, `undo draft`): `delete last two / three words`, `delete last two / three sentences`, `delete last paragraph`, `delete last segment`, `delete everything` / `clear draft`. Count phrases pass `count=2` or `count=3` to the matching `draft.delete_*` command.
-
-While recording, the draft is held and can be edited; `session-toggle` stop writes out whatever remains in the draft and clears it. Starting a session with an empty draft leaves nothing pending. Marker commands (`vex mark`, `command marker`) are held in the draft as `[Mn] ` at their position while `markdown` still allocates numbers and writes the marker log; in draft mode the `type_marker` action is not sent to Helix (no `[Mn] ` typing or jumplist step) and `helix` receives no marker insertion for it.
+Stopping while recording writes out what remains in the draft and clears it. Marker commands (`vex mark`, `command marker`) are held in the draft as `[Mn] ` while `markdown` allocates numbers and writes the marker log; in draft mode no `type_marker` action or jumplist step is sent to Helix.
 
 ## CLI
 
@@ -276,7 +182,7 @@ command <name> [key=value ...]    # run a plugin command; values are strings
 status                            # print "<state> <tag>", e.g. "recording thought"
 ```
 
-`--config PATH` (or `--config=PATH`) must come before the subcommand. `command <name>` accepts optional `key=value` arguments that become the command's `args` object. With the default plugins, `command end-paragraph` and `command marker` are the common binds; they are defined by plugins, so with `plugins = []` or without those plugins they have no handler. There are no `end-paragraph`, `marker`, `hook` or `install-hook` CLI aliases; unknown subcommands are rejected. The socket protocol is documented in [docs/protocol.md](docs/protocol.md).
+`--config PATH` (or `--config=PATH`) must come before the subcommand. `command <name>` accepts optional `key=value` arguments that become the command's `args` object. With the default plugins, `command end-paragraph` and `command marker` are the common binds. There are no CLI aliases for those commands, and unknown subcommands are rejected. The socket protocol is in [docs/protocol.md](docs/protocol.md).
 
 ## Configuration
 
@@ -284,15 +190,15 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 
 | Key | Default | Notes |
 |---|---|---|
-| `socket_path` | `$XDG_RUNTIME_DIR/sttpipe.sock` (else `/tmp/sttpipe-<uid>.sock`) | Unix socket for CLI, overlay and other clients. Created with mode `0600`. |
-| `wtype_bin` | `wtype` | Used by the `helix` plugin. |
+| `socket_path` | `$XDG_RUNTIME_DIR/sttpipe.sock` (else `/tmp/sttpipe-<uid>.sock`) | Unix socket for CLI, overlay and other clients. Mode `0600`. |
+| `wtype_bin` | `wtype` | Used by `helix`. |
 | `key_delay_ms` | `25` | Delay between `wtype` steps. |
 | `player_cmd` | `["pw-play"]` | Command prefix for cue tones. |
 | `cue_dir` | `$XDG_CACHE_HOME/sttpipe/cues` | Generated WAV cache for cues. |
 | `markers_path` | `$XDG_STATE_HOME/sttpipe/markers.md` | Marker log written by `markdown`. |
 | `capture_bin` | `pw-record` | Capture process. |
 | `capture_target` | unset | PipeWire source; empty/unset uses the default source. |
-| `stt_worker_bin` | `sttpipe-worker` resolved from `PATH`, executable dir, or `native/target/release/sttpipe-worker` | STT worker binary. |
+| `stt_worker_bin` | `sttpipe-worker` from `PATH`, executable dir, or `native/target/release/sttpipe-worker` | STT worker binary. |
 | `model_path` | `$XDG_DATA_HOME/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf` | STT model GGUF. |
 | `stt_stream_mode` | `cache_aware` | `cache_aware` or `buffered`. |
 | `stt_att_right` | `6` | Lookahead frames for cache-aware (6 = 480 ms). |
@@ -300,38 +206,34 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 | `stt_backend` | `auto` | `auto`, `vulkan` or `cpu`. |
 | `stt_perf_log` | `false` | Log `stream perf:` lines. |
 | `stt_left_ms` / `stt_chunk_ms` / `stt_right_ms` | `5600` / `1040` / `1040` | Buffered-mode geometry. |
-| `output_mode` | `"stream"` | `"stream"` emits committed text as segments grow; `"segment"` emits final text at segment end; `"draft"` holds final text in the draft buffer until accepted. |
+| `output_mode` | `"stream"` | `"stream"` types committed text as segments grow; `"segment"` types at segment end; `"draft"` holds text until accepted. |
 | `overlay_items` | `["state", "tag", "silence.speaking"]` | Ordered overlay display items. |
 | `plugin_dir` | `$XDG_CONFIG_HOME/sttpipe/plugins` | User plugin override directory. |
 | `plugins` | `["dictation", "markdown", "helix", "hooks", "cues", "silence"]` | Ordered plugin list; `plugins = []` disables all. |
 | `hook_timeout_ms` | `2000` | Timeout for each hook command. |
-| `hooks` | `{}` | Table of event name to list of command strings. |
-| `commands` | `{}` | Optional `guard` and `phrases` overrides for the `commands` plugin. |
+| `hooks` | `{}` | Event name to list of command strings. |
+| `commands` | `{}` | Optional `guard` and `phrases` overrides for `commands`. |
 | `plugin_config` | `{}` | Per-plugin settings; sections for unloaded plugins are ignored. |
 
-`live_typing` and `stream_output` were replaced by `output_mode`; a config that still sets either is rejected at startup with a migration error.
+`live_typing` and `stream_output` were replaced by `output_mode`; a config that sets either is rejected at startup with a migration error.
 
-Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by each loaded plugin. The bundled settings are `plugin_config.cues` (`tag_cues`), `plugin_config.silence` (`timeout_ms`, `tick_ms`) and `plugin_config.pause` (`pause_ms`, `action`, `tag`, `emit_marker`). Unknown keys in a loaded plugin's section abort startup. `hooks` and `commands` are top-level tables for their plugins, not `plugin_config` sections.
+Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by each loaded plugin. The bundled sections are `cues` (`tones`, `tag_cues`, `command_cues`, `event_cues`), `silence` (`timeout_ms`, `tick_ms`) and `pause` (`pause_ms`, `action`, `tag`, `emit_marker`). Unknown keys in a loaded plugin's section abort startup. `hooks` and `commands` are top-level tables, not `plugin_config` sections.
 
-## Troubleshooting and caveats
+## Troubleshooting
 
-- **Daemon status.** `sttpipe serve` logs to stderr; `sttpipe status` prints the current state and tag over the socket. Check the configured `socket_path` and that `serve` is actually running.
-- **Worker or model errors.** Look for `worker model ready: ...` on startup. Wrong model path or the wrong GGUF conversion produces a worker error and an error event/tone. `config.toml` (including `model_path`) is loaded once at `serve` startup; restart `serve` after changing it or after rebuilding. A healthy worker is reused across sessions and is restarted (reloading the model) only after a worker failure or stop timeout.
-- **No text is typed.** Check that `helix` is in `plugins`, `wtype` is on `PATH` (or `wtype_bin`), Helix is focused in insert mode at the caret, and `output_mode` matches what you expect (`"draft"` holds text until `draft.accept`). A `wtype` failure calls `vb.fail`, which ends the session with a plugin error.
-- **Streaming text is irreversible.** With `output_mode = "stream"`, only the append-only committed prefix is typed. If the final segment text revises that prefix, sttpipe does not repair Helix: it keeps already typed text, logs the divergence, emits an `stt-final` error event and plays the error tone. Set `output_mode = "segment"` if your backend/preset revises final text; then the final text is typed once at segment end. Use `"draft"` to review or edit it before it is typed.
-- **English-only and accuracy.** The cache-aware live engine is English-only and has slightly lower accuracy than Parakeet Unified. Its committed text is final in Helix; it is not replaced by a later Parakeet pass.
-- **Focused window and caret.** All typing targets the focused window. Moving the caret mid-utterance moves subsequent text too. Do not press another dictation tool's hotkey during a session; both would record and type independently.
-- **Boundary timing.** Tag changes and boundaries land on 80 ms capture frames, so audio ownership has up to that quantisation plus PipeWire latency. A sentence already in flight may cross a late key.
-- **Failure isolation.** A Lua error, invalid return, invalid action or instruction-budget overrun disables only that plugin (or role VM) and drops its state/items; capture, STT and other plugins continue. A capture, worker or `vb.fail` failure stops the session, closes the open wrapper, keeps already typed text, logs an error, emits the error event and plays the error tone. Nothing is captured or typed while idle.
-- **Overlay problems.** The overlay needs a Wayland compositor with layer-shell. It shows `OFF` when the daemon is down and reconnects on its next poll. If the panel does not open, run `sttpipe overlay` directly to see the error; dictation still works without it. Unknown `overlay_items` names are skipped and logged.
-- **Cues are silent.** Ensure `player_cmd` exists (default `pw-play`) and `cue_dir` is writable; generated WAVs are cached there.
-- **Hooks or spoken commands not reacting.** Check `plugins` includes `hooks` / `commands`, the event name matches exactly, hook stdout is a JSON list, and the hook exits zero within `hook_timeout_ms`. Spoken commands need an exact guard+phrase phrase match and are applied only when the final word is committed. Misconfigured `commands` or plugin settings abort startup with a validation error.
+- **Daemon status.** `sttpipe serve` logs to stderr; `sttpipe status` prints state and tag over the socket. Check `socket_path` and that `serve` is running.
+- **Worker or model errors.** Look for `worker model ready: ...` at startup. A wrong model path or GGUF conversion causes a worker error and an error event/tone. `config.toml` is loaded once at `serve` startup; restart after changing it or rebuilding.
+- **No text is typed.** Check that `helix` is in `plugins`, `wtype` is available (`wtype_bin`), Helix is focused in insert mode, and `output_mode` is not `"draft"`. A `wtype` failure ends the session with a plugin error.
+- **Streaming text is irreversible.** With `output_mode = "stream"`, only the append-only committed prefix is typed. If final text revises that prefix, sttpipe does not repair Helix: it logs the divergence, emits an `stt-final` error event and plays the error tone. Use `"segment"` if your backend revises final text, or `"draft"` to review before typing.
+- **Focused window and timing.** All typing targets the focused window; moving the caret mid-utterance moves subsequent text too. Do not use another dictation tool during a session. Boundaries land on 80 ms capture frames, so a sentence already in flight may cross a late key.
+- **Failure isolation.** A plugin error disables only that plugin (or role VM) and drops its state and items; capture, STT and other plugins continue. A capture, worker or `vb.fail` failure stops the session, closes the open wrapper, keeps typed text, logs an error, emits the error event and plays the error tone. Nothing is captured or typed while idle.
+- **Overlay, cues and hooks.** The overlay needs layer-shell and shows `OFF` when the daemon is down; run `sttpipe overlay` to see startup errors. Ensure `player_cmd` exists and `cue_dir` is writable for cues. For hooks and spoken commands, check `plugins`, exact event names, hook JSON output and `hook_timeout_ms`; spoken commands need an exact guard+phrase match.
 
 ## Releases
 
-Pushing a tag `vX.Y.Z` whose version matches `[workspace.package] version` in `native/Cargo.toml` runs the release workflow and publishes a GitHub Release with:
+Pushing a tag `vX.Y.Z` matching `[workspace.package] version` in `native/Cargo.toml` publishes a GitHub Release with:
 
-- `sttpipe-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`: `bin/sttpipe` and `bin/sttpipe-worker` (CPU-only, fully static musl), the bundled `plugins/*.lua`, README, docs, and both license files.
+- `sttpipe-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`: static CPU-only `bin/sttpipe` and `bin/sttpipe-worker`, bundled `plugins/*.lua`, README, docs and both license files.
 - `SHA256SUMS`.
 
 ```sh
@@ -341,22 +243,9 @@ install -Dm755 sttpipe-vX.Y.Z-x86_64-unknown-linux-musl/bin/sttpipe ~/.local/bin
 install -Dm755 sttpipe-vX.Y.Z-x86_64-unknown-linux-musl/bin/sttpipe-worker ~/.local/bin/sttpipe-worker
 ```
 
-The release binaries are built as static x86_64 musl executables (CPU-only worker) from the locked Nix dev shell, so they require no glibc or dynamic libraries; only the runtime tools listed under Requirements (PipeWire, `wtype`, and Wayland). The bundled plugins are embedded in the binary; the tarball's `plugins/` directory is there if you want to copy them into `plugin_dir` to customise. Nix users can build the flake instead (`nix build .#sttpipe`), which supports `x86_64-linux` and `aarch64-linux`.
+The release binaries require only PipeWire, `wtype` and Wayland at runtime. Bundled plugins are embedded in the binary; the tarball's `plugins/` directory is there if you want to customise them. Nix users can build with `nix build .#sttpipe` (`x86_64-linux` and `aarch64-linux`).
 
-To cut a release, bump `[workspace.package] version` in `native/Cargo.toml`, refresh `native/Cargo.lock`, commit both, then tag and push:
-
-```sh
-cargo metadata --manifest-path native/Cargo.toml --format-version 1 >/dev/null
-git add native/Cargo.toml native/Cargo.lock
-git commit -m "release: vX.Y.Z"
-git tag -a vX.Y.Z -m "sttpipe vX.Y.Z"
-git push
-git push origin vX.Y.Z
-```
-
-The release `verify` job fails if the tag, workspace version, and `native/Cargo.lock` disagree.
-
-CI (`.github/workflows/ci.yml`) runs `just ci` (formatting, clippy and workspace tests) and the static musl release build inside `nix develop` with the pinned `flake.lock`, plus `nix flake check --no-build`, on pull requests and `main`. `just ci` runs the same Rust checks locally; `.venv/bin/pytest tests/integration -m integration` is local-only and not run in CI. `just release-check vX.Y.Z` verifies a tag against the workspace version before you push it.
+To cut a release, bump `[workspace.package] version` in `native/Cargo.toml`, refresh `native/Cargo.lock`, commit, then tag `vX.Y.Z` and push the commit and tag. The release `verify` job fails if the tag, workspace version and lockfile disagree. CI runs `just ci`, the static musl build inside `nix develop`, and `nix flake check --no-build`; `just release-check vX.Y.Z` verifies a tag locally.
 
 ## Development and docs
 
@@ -366,15 +255,16 @@ cargo build --release -p sttpipe --manifest-path native/Cargo.toml
 .venv/bin/pytest tests/integration -m integration       # real-Helix PTY test; skips without hx
 ```
 
-Set `STTPIPE_BIN` to test another build for the integration test. Install the test-only Python dependencies separately (`python3 -m venv .venv && .venv/bin/pip install pytest pexpect`) since there is no Python project file. `just test`, `just test-integration`, `just check`, `just ci` and `just release-check` wrap the common commands.
+Set `STTPIPE_BIN` to test another build. Install the test-only Python dependencies with `python3 -m venv .venv && .venv/bin/pip install pytest pexpect`; there is no Python project file. `just test`, `just test-integration`, `just check`, `just ci` and `just release-check` wrap common commands.
 
 - [docs/architecture.md](docs/architecture.md): layers, crate map, data flow and extension surfaces.
 - [docs/api.md](docs/api.md): Lua plugin API v2, actions, events, commands, display items, jobs and failure semantics.
-- [docs/protocol.md](docs/protocol.md): Unix socket protocol v2 (control, queries, subscriptions, limits).
-- [docs/design.md](docs/design.md): design principles and rationale behind the architecture.
+- [docs/protocol.md](docs/protocol.md): Unix socket protocol v2.
+- [docs/design.md](docs/design.md): design principles.
+- [docs/installation.md](docs/installation.md): Home Manager and systemd setup.
 
-The native worker lives in `native/sttpipe-worker/`. Its protocol is newline-delimited JSON: commands `begin`, `audio` (base64 f32le), `end`, `cancel`, `shutdown`; events `ready`, `update(committed, tentative)`, `final`, `error`.
+The worker lives in `native/sttpipe-worker/`. Its protocol is newline-delimited JSON: commands `begin`, `audio` (base64 f32le), `end`, `cancel`, `shutdown`; events `ready`, `update(committed, tentative)`, `final`, `error`.
 
 ## License
 
-Licensed under MIT OR Apache-2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.
+MIT OR Apache-2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.

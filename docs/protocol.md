@@ -1,6 +1,6 @@
 # sttpipe socket protocol (v2)
 
-This is the wire reference for the toolkit's local Unix socket. It matches plugin API version 2: control and query requests return one reply, and `subscribe` turns a connection into a best-effort stream of events, tokens and output operations. Limits: 64 KiB request lines, 64 concurrent connections, a 256-message per-subscriber queue and a 250 ms subscriber write timeout.
+Wire reference for the local Unix socket, matching plugin API version 2. Control and query requests return one reply; `subscribe` streams events, tokens and output operations best-effort. Limits: 64 KiB request lines, 64 connections, a 256-message per-subscriber queue and a 250 ms subscriber write timeout.
 
 ## Transport and framing
 
@@ -19,8 +19,10 @@ There are two error reply shapes. Protocol-level failures (malformed JSON, unkno
 | `display` | `{"cmd":"display"}` | `{"ok":true,"items":{...}}`: plugin-published display items only. |
 | `session-toggle` | `{"cmd":"session-toggle"}` | Status reply. |
 | `tag` | `{"cmd":"tag","tag":"<name>"}` | Status reply. An empty tag is rejected with `ok:false` and `tag must not be empty`; it leaves any active session and the current tag unchanged. |
-| `command` | `{"cmd":"command","name":"<name>","args":{...}}` | Status reply. `name` is required and non-empty; `args` is optional, `null` is accepted as `{}`, and any other non-object value is rejected. Toolkit commands include `session-toggle`, `tag` (`args.name`), and the `draft.*` commands (`draft.accept`, `draft.discard`, `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all`, `draft.undo`; the delete commands take an optional positive `count`); all other names are forwarded to plugins. Direct socket/CLI `session-toggle` is synchronous and waits for session-start event actions before replying; plugin-triggered `session-toggle` actions use the daemon control queue (start asynchronous, stop synchronous) as described in `docs/api.md`. |
+| `command` | `{"cmd":"command","name":"<name>","args":{...}}` | Status reply. `name` is required and non-empty; `args` is optional (`null` means `{}`, other non-objects are rejected). Toolkit commands are `session-toggle`, `tag` (`args.name`) and `draft.*`; other names go to plugins. |
 | `subscribe` | `{"cmd":"subscribe","topics":["events","tokens","output","display"]}` | `{"ok":true,"topics":[...]}` acknowledgement, then stream messages. |
+
+`draft.*` commands are `draft.accept`, `draft.discard`, `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all` and `draft.undo`; the delete commands take an optional positive `count`. Direct socket/CLI `session-toggle` is synchronous and waits for session-start event actions before replying. Plugin-triggered `session-toggle` actions use the daemon control queue (start asynchronous, stop synchronous), described in [api.md](api.md).
 
 A status reply has:
 
@@ -42,11 +44,11 @@ In `output_mode = "draft"` status replies also include a `draft` object:
 "draft": {"text": "hello world\n\n", "preview": "and this is", "tentative": " a test"}
 ```
 
-`text` is the formatted finalized draft text, `preview` is the formatted corrected committed text of the in-progress segment, and `tentative` is the remaining tentative tail (all empty while idle or when nothing is drafting). The field is omitted in the other output modes and is not part of the plugin display store. A `session-toggle` stop writes out any pending draft as an append output op and clears it (after the final segment of the session has been added).
+`text` is the formatted finalized draft text, `preview` is the formatted corrected committed text of the in-progress segment, and `tentative` is the remaining tentative tail (empty while idle or when nothing is drafting). The field is omitted in the other output modes and is not part of the display store. A `session-toggle` stop writes any pending draft as an append output op and clears it.
 
-`state` is `"idle"` or `"recording"`. Capture, STT or plugin failures stop an active session and report `idle` with an `error` event; an `stt-final` text-divergence error emits the `error` event while the session stays `recording`. `tag` is the active opaque tag string or `null` when no tag is active. `input_level` is the current smoothed input level (0–1) rounded to three decimals, and is 0 while idle. `display` is the same map as the `display` reply's `items`.
+`state` is `"idle"` or `"recording"`. Capture, STT or plugin failures stop an active session and report `idle` with an `error` event; an `stt-final` text-divergence error emits the `error` event while the session stays `recording`. `tag` is the active opaque tag string or `null`, `input_level` is the smoothed input level (0–1, three decimals) and 0 while idle, and `display` matches the `display` reply's `items`.
 
-While the daemon is holding an error from a failed or interrupted recording, successful status/query replies also include a transient `"error": "<message>"` field. The plugin status snapshot (`status()`; see [docs/api.md](api.md)) exposes the same optional field. It holds across the failure's idle state until the next recording actually starts, at which point it is cleared and omitted; a daemon restart clears it as well. Failed replies keep their own `error` message.
+While the daemon holds an error from a failed or interrupted recording, successful status/query replies include a transient `"error": "<message>"` field. The plugin `status()` snapshot exposes the same field. It stays until the next recording starts, then clears; a daemon restart also clears it. Failed replies keep their own `error` message.
 
 ### Display items
 

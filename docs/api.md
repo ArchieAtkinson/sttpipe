@@ -1,6 +1,6 @@
 # sttpipe plugin API v2
 
-This document is the normative contract for Lua plugins, plugin-emitted events, plugin settings, display items and hooks in sttpipe. It covers plugin API version `2` (`sttpipe.api_version = 2`). Plugins are Lua 5.4 and run in-process under the toolkit's plugin host. The host owns roles, per-role VMs, serial worker queues, jobs, the per-plugin message bus and failure isolation.
+Normative contract for Lua plugins, plugin-emitted events, plugin settings, display items and hooks, covering plugin API version `2` (`sttpipe.api_version = 2`). Plugins are Lua 5.4 and run in-process under the plugin host, which owns roles, per-role VMs, serial worker queues, jobs, the per-plugin message bus and failure isolation.
 
 ## Lua host module
 
@@ -30,7 +30,7 @@ This document is the normative contract for Lua plugins, plugin-emitted events, 
 
 ## Roles and callbacks
 
-A plugin's Lua module returns a table. Roles are detected from callback functions (`on_tick` and `on_token` count as consumer callbacks); a plugin with several roles is loaded into one independent Lua VM per role, with separate Lua state. `validate(config)` runs at startup in every role VM and a raised error aborts startup with a validation error. A plugin name must be 1..=64 ASCII letters, digits, `_` or `-`; an invalid name fails loading.
+A plugin's Lua module returns a table. Roles are detected from callbacks (`on_tick` and `on_token` count as consumer callbacks); a plugin with several roles gets one independent Lua VM per role. `validate(config)` runs at startup in every role VM and a raised error aborts startup. Plugin names must be 1..=64 ASCII letters, digits, `_` or `-`; an invalid name fails loading.
 
 | Role | Callbacks |
 |---|---|
@@ -48,7 +48,7 @@ Consumer callback details:
 - `on_job(job, result)` receives `spawn` completions.
 - `on_message(from_role, message)` receives messages sent from another role of the same plugin.
 
-A consumer may return a list of actions from `on_ops`, `on_event`, `on_tick`, `on_token`, `on_job` and `on_message`; returning `nil` (or no value) means no actions. `on_command` may return an action list or `true`/`false`/`nil`; non-table return values there are ignored. Any other non-table return or malformed action list raises a plugin error and disables the plugin. Actions returned from a callback belong to the session generation active when that callback ran and are dropped if the generation changed before they apply, with two exceptions: actions returned from `on_job` belong to the session captured when the job was spawned, and actions returned by a consumer's `on_message` belong to the sending callback's session (each message carries the sender's generation).
+A consumer may return an action list from `on_ops`, `on_event`, `on_tick`, `on_token`, `on_job` and `on_message`; `nil` means no actions. `on_command` may return an action list or `true`/`false`/`nil`; non-table returns there are ignored. Other malformed returns or action lists raise a plugin error and disable it. Actions belong to the session generation active when the callback ran and are dropped if it changed. Actions from `on_job` use the spawn-time session, and consumer `on_message` actions use the sending callback's session.
 
 `on_message` may also be defined on formatter and transformer VMs. There it runs at the start of the next `format` / `feed` / `flush` call in that VM, and its return value is ignored. A formatter or transformer without `on_message` still drains/discards messages. An error disables only that role VM; queued messages are discarded.
 
@@ -85,7 +85,7 @@ By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silen
 
 ### Display items
 
-Plugins publish named items with `vb.display(name, item)` or remove them with `vb.display(name, nil)`. The toolkit namespaces every key as `<plugin>.<name>`. Plugin and item names must each be 1..=64 ASCII letters, digits, `_` or `-`, and must not contain `.`. Publishing the same name replaces the item; only the owning plugin can write or clear its namespace. An invalid name or item raises a Lua error.
+Plugins publish named items with `vb.display(name, item)` and remove them with `vb.display(name, nil)`. Keys are namespaced as `<plugin>.<name>`. Plugin and item names must each be 1..=64 ASCII letters, digits, `_` or `-` and must not contain `.`. Publishing the same name replaces it; only the owning plugin can write its namespace. Invalid names or items raise a Lua error.
 
 | `type` | Required additional fields | Meaning |
 |---|---|---|
@@ -95,11 +95,11 @@ Plugins publish named items with `vb.display(name, item)` or remove them with `v
 | `meter` | `value` (finite number in `0..=1`) | Bar meter value. |
 | `light` | `on` (boolean) | Indicator dot, lit when `on` is true and dim when false. |
 
-Extra fields are rejected. The bundled `silence` plugin publishes `silence.speaking` as a `light` while recording, reflecting token activity: it publishes `on` when a committed token arrives, `false` when token silence times out, and clears the item when recording stops. Plugin items are cleared for the owning plugin when that plugin role disables (callback error or action validation failure). All plugin items are also cleared on each session transition (start, stop, failure) before the corresponding lifecycle event is delivered, so a plugin may publish fresh items from its `session_start`, `session_stop` or `error` handler. Items are not persisted across daemon restarts. See [docs/protocol.md](protocol.md) for the socket shape.
+Extra fields are rejected. The bundled `silence` plugin publishes `silence.speaking` as a `light` while recording: `on` when a committed token arrives, `false` when token silence times out, cleared when recording stops. A role disabling clears its plugin's items. All plugin items clear on each session transition (start, stop, failure) before the lifecycle event, so a plugin may publish fresh items from its handler. Items do not persist across daemon restarts. See [protocol.md](protocol.md) for the socket shape.
 
 ### Message bus, jobs and spawn
 
-`vb.send(role, message)` sends a JSON-serialized copy to another role VM of the same plugin (a message to the sending role is allowed). Delivery is asynchronous and fire-and-forget. Messages are FIFO per sending-role to target-role pair; ordering between different pairs is not globally synchronized. Each non-consumer inbox holds at most 64 messages; a full inbox makes `send` return `false`. Consumer messages go through the consumer's serial worker queue. Each message carries the sender callback's session generation; consumer actions returned by `on_message` from a stale generation are dropped like other plugin actions. Formatter and transformer callbacks refresh the generation from the active session before invoking Lua. The bus is per plugin and process-lifetime; messages queued when a plugin disables or the daemon shuts down are dropped.
+`vb.send(role, message)` sends a JSON-serialized copy to another role VM of the same plugin (including itself). Delivery is asynchronous and fire-and-forget; messages are FIFO per sending-to-target role pair, with no global ordering between pairs. Non-consumer inboxes hold at most 64 messages; a full inbox makes `send` return `false`. Consumer messages go through the serial worker queue. Messages carry the sender callback's session generation; stale actions are dropped. Formatter and transformer callbacks refresh the generation before invoking Lua. The bus is per plugin and process-lifetime; queued messages are dropped when a plugin disables or the daemon shuts down.
 
 `vb.run(argv, opts)` executes synchronously and returns its result table. `vb.spawn(argv, opts)` is available only on consumer VMs, starts a background process, returns its job id, and later queues `on_job(job, result)` on that consumer's serial worker. Jobs continue across callbacks; shutdown cancels them after the drain window. A process is killed on timeout and reports `timed_out = true`.
 
