@@ -6,7 +6,11 @@ license = "MIT OR Apache-2.0"
 members = [
     "sttpipe-worker",
     "sttpipe-core",
+    "sttpipe-protocol",
+    "sttpipe-dictation",
+    "sttpipe-plugin",
     "sttpipe-toolkit",
+    "sttpipe-overlay",
     "sttpipe",
 ]
 resolver = "2"

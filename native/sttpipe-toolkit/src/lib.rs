@@ -1,12 +1,9 @@
 pub mod config;
-pub mod dictation;
-pub mod display;
-pub mod formatting;
-pub mod output;
-pub mod pipeline;
-pub mod plugin;
+pub use sttpipe_dictation::{
+    dictation, display, formatting, output, pipeline, stream, tag, timeline, tokens,
+};
+pub use sttpipe_plugin as plugin;
 pub mod server;
-pub mod stream;
-pub mod tag;
-pub mod timeline;
-pub mod tokens;
+
+#[cfg(test)]
+mod dictation_tests;

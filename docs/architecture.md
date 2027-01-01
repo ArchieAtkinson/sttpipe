@@ -1,25 +1,32 @@
 # sttpipe architecture
 
-sttpipe is split into a narrow native **core**, a native **toolkit**, bundled **Lua plugins**, and standalone **clients**. The core turns microphone audio into live text samples and errors; the toolkit owns the stateful dictation model and extension host; plugins supply policy; clients drive and observe the toolkit over a local socket. The design record is [docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md](superpowers/specs/2026-12-31-toolkit-architecture-design.md).
+sttpipe is split into a narrow native **core**, a **dictation** model crate, a **plugin** host crate, a thin **toolkit** server/wiring crate, a pure **overlay** crate, a wire **protocol** crate, bundled **Lua plugins**, and the **clients** in the binary. Core turns microphone audio into live text samples and errors; dictation owns the stateful model; plugins supply policy; the toolkit wires them to the socket server; clients drive and observe the daemon over that socket. The design record is [docs/superpowers/specs/2026-12-31-toolkit-architecture-design.md](superpowers/specs/2026-12-31-toolkit-architecture-design.md).
 
 ## Layers
 
 ```
 pw-record / capture ─→ sttpipe-core ─→ tokens, clock, level, session, errors
-                                             │
-                       sttpipe-toolkit ─┘
-                       segments, barriers, opaque tags, output ledger, timeline,
-                       commands, plugin host, socket server, config, display state
-                              │                         │
-                    bundled Lua plugins        clients: CLI, overlay
-                    (policy, formatting,       (control, queries, subscriptions)
-                     typing, cues, hooks…)
+                              │
+                    sttpipe-dictation ─→ segments, barriers, opaque tags,
+                              │           output ledger, timeline, commands,
+                              │           display store, pipeline
+                 ┌────────────┼─────────────┐
+          sttpipe-plugin   sttpipe-toolkit  sttpipe-overlay
+          (Lua host)       (socket server,  (pure model, layout,
+                            config, wiring)  drawing, drag)
+                 └────────────┼─────────────┘
+                       sttpipe binary: CLI + Wayland layer-shell overlay
+              sttpipe-protocol: wire types + client transport (no daemon deps)
 ```
 
 - **Core (`sttpipe-core`)** does audio capture, the STT worker process, committed/tentative tokens with `t0`/`t1` sample timestamps, the session-relative sample clock, session state, raw audio level and errors. It has no tags, segments, formatting, output ledger, plugins, commands, timeline or views. It is not an embeddable library and carries no public stability promise.
-- **Toolkit (`sttpipe-toolkit`)** sits above core and owns the dictation model: segments, barriers, opaque tag labelling of audio, the output ledger and edit barriers, the event timeline, command dispatch, the plugin host (roles, per-role VMs, serial workers, jobs, message bus, display items), the socket server, configuration and display state. Dictation stays built in because its synchronisation (live prefix, final edits, barriers, sample timing) is core to the product and cannot be implemented reliably inside a Lua plugin.
-- **Plugins (`plugins/*.lua`)** supply every policy choice that is not required for synchronisation: the default `prose` tag and its reset, `end-paragraph`, markdown formatting, Helix typing, cue tones, hooks, spoken commands, silence detection and pause. Bundled plugins are embedded in the binary; a file under `plugin_dir` with the same name overrides the embedded one. Plugins run as Lua 5.4 under the toolkit's plugin host.
-- **Clients** are the CLI (`sttpipe` subcommands) and the overlay (`sttpipe overlay`). Both are standalone processes that talk to the toolkit through the socket protocol and never own daemon state. The overlay is read-only and its failure or absence cannot affect dictation; the toolkit still serves display state with no overlay running.
+- **Protocol (`sttpipe-protocol`)** holds the wire vocabulary shared by daemon and clients: display primitives, overlay config/items, and the socket client transport. It depends only on serde/serde_json, so clients never link the Lua host or toolkit.
+- **Dictation (`sttpipe-dictation`)** owns the dictation model: segments, barriers, opaque tag labelling of audio, the output ledger and edit barriers, the event timeline, command/action dispatch, the draft model, the text pipeline and the display store. Dictation stays built in because its synchronisation (live prefix, final edits, barriers, sample timing) is core to the product and cannot be implemented reliably inside a Lua plugin.
+- **Plugin (`sttpipe-plugin`)** is the Lua extension host: roles, per-role VMs, serial workers, jobs, message bus, formatting/transform adapters, plugin loading/validation and process execution. It has no knowledge of the socket server or configuration.
+- **Toolkit (`sttpipe-toolkit`)** is the thin layer that wires dictation, plugin host and core together and owns the socket server, subscriptions, configuration loading and daemon wiring.
+- **Overlay (`sttpipe-overlay`)** is the pure overlay client library: snapshot model, animation, layout, drag/position state and tiny-skia/fontdue drawing. The binary adds only the Wayland layer-shell surface and event loop on top of it.
+- **Plugins (`plugins/*.lua`)** supply every policy choice that is not required for synchronisation: the default `prose` tag and its reset, `end-paragraph`, markdown formatting, Helix typing, cue tones, hooks, spoken commands, silence detection and pause. Bundled plugins are embedded in the binary; a file under `plugin_dir` with the same name overrides the embedded one. Plugins run as Lua 5.4 under the plugin host.
+- **Clients** are the CLI (`sttpipe` subcommands) and the overlay (`sttpipe overlay`). Both are standalone processes that talk to the daemon through the socket protocol and never own daemon state. The overlay is read-only and its failure or absence cannot affect dictation; the daemon still serves display state with no overlay running.
 
 ## Native only what a plugin cannot do
 
@@ -38,13 +45,17 @@ Everything above that is policy and lives in plugins: formatting wrappers, the d
 
 | Crate / path | Responsibility | Key modules |
 |---|---|---|
-| `native/sttpipe-core` | Audio capture, STT worker process, token stream with sample timestamps, base sample clock, session lifecycle, raw audio level, errors. | `engine.rs` (`CoreEngine`, engine events), `capture.rs` (`pw-record` and frame level), `stt.rs` (worker process protocol), `tokens.rs` |
-| `native/sttpipe-toolkit` | Dictation model and extension host; everything a Lua plugin cannot do reliably. | `config.rs`, `dictation.rs` (segments, barriers, ledger driver, commands, events), `display.rs`, `formatting.rs`, `output.rs` (ledger/edit barriers), `pipeline.rs` (transformers), `plugin/` (`host.rs`, `loader.rs`, `format.rs`, `transform.rs`, `dispatch.rs`), `server.rs` (socket v2, subscriptions), `stream.rs`, `tag.rs`, `timeline.rs`, `tokens.rs` |
+| `native/sttpipe-core` | Audio capture, STT worker process, token stream with sample timestamps, base sample clock, session lifecycle, raw audio level, errors. | `engine/` (`mod.rs`, `session.rs`, `stream.rs`), `capture.rs` (`pw-record` and frame level), `stt.rs` (worker process protocol), `tokens.rs` |
+| `native/sttpipe-protocol` | Wire types and client transport shared by daemon and clients; serde-only. | `display.rs` (`DisplayPrimitive`), `overlay.rs` (`OverlayConfig`, default items), `client.rs` (`send_command`) |
+| `native/sttpipe-dictation` | Dictation model and shared vocabulary; no Lua, socket or config. | `dictation/` (`mod.rs`, `session.rs`, `engine_events.rs`, `draft.rs`, `actions.rs`, `commands.rs`, `emission.rs`), `display.rs`, `formatting.rs`, `output.rs` (ledger/edit barriers), `pipeline.rs` (transformers), `stream.rs`, `tag.rs`, `timeline.rs`, `tokens.rs` |
+| `native/sttpipe-plugin` | Lua extension host: roles, workers, jobs, messaging, transforms, loading. | `host/` (`mod.rs`, `shared.rs`, `jobs.rs`, `lua.rs`, `process.rs`), `dispatch/` (`mod.rs`, `queue.rs`, `consumer.rs`, `dispatcher.rs`, `convert.rs`), `transform/` (`mod.rs`, `parse.rs`, `token.rs`, `transformer.rs`), `loader/` (`mod.rs`, `source.rs`, `roles.rs`, `validate.rs`), `format.rs` |
+| `native/sttpipe-toolkit` | Wiring, socket server, subscriptions and configuration loading. | `server/` (`mod.rs`, `broadcaster.rs`, `sink.rs`, `connection.rs`), `config/` (`mod.rs`, `env.rs`, `paths.rs`, `load.rs`), integration tests |
+| `native/sttpipe-overlay` | Pure overlay client: model, animation, layout, drag/positions and drawing; no Wayland or Lua. | `model.rs`, `snapshot.rs`, `anim.rs`, `layout.rs`, `metrics.rs`, `drag.rs`, `position.rs`, `draft.rs`, `draw/` (`mod.rs`, `overlay.rs`, `shapes.rs`, `text.rs`, `items.rs`) |
 | `native/sttpipe-worker` (`package sttpipe-worker`) | STT process protocol around transcribe.cpp. | `main.rs` |
-| `native/sttpipe` | Binary, CLI transport and standalone Wayland overlay client. | `main.rs`, `cli.rs` (`serve`, `overlay`, `session-toggle`, `tag`, `command`, `status`), `overlay/` (`client.rs`, `model.rs`, `niri.rs`, `render.rs`) |
-| `plugins/` | Bundled Lua plugins: `dictation`, `markdown`, `helix`, `hooks`, `cues`, `silence`, plus opt-in `commands` and `pause`. | embedded via `native/sttpipe-toolkit/src/plugin/loader.rs` |
+| `native/sttpipe` | Binary, CLI transport and thin Wayland layer-shell overlay client. | `main.rs`, `cli/` (`mod.rs`, `args.rs`, `overlay_process.rs`, `client.rs`, `daemon.rs`, `serve.rs`), `overlay/wayland/` (`mod.rs`, `events.rs`) |
+| `plugins/` | Bundled Lua plugins: `dictation`, `markdown`, `helix`, `hooks`, `cues`, `silence`, plus opt-in `commands` and `pause`. | embedded via `native/sttpipe-plugin/src/loader/` |
 
-Dependency direction is `sttpipe-core` ← `sttpipe-toolkit` ← `sttpipe`. The toolkit may depend on core; core must not depend on toolkit concepts. `sttpipe-worker` is a separate process spawned by the binary/core, not a library dependency.
+Dependency direction is `sttpipe-core` and `sttpipe-protocol` at the bottom; `sttpipe-dictation` depends on core and protocol; `sttpipe-plugin` and `sttpipe-toolkit` build on dictation; `sttpipe-overlay` depends only on protocol plus drawing crates; `sttpipe` depends on toolkit, overlay, core and protocol. Core must not depend on dictation, plugin, toolkit or overlay concepts, and the overlay never depends on the toolkit or Lua. `sttpipe-worker` is a separate process spawned by the binary/core, not a library dependency.
 
 ## Data flow
 

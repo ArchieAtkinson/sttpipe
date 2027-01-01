@@ -1,0 +1,227 @@
+use crate::cli::daemon::{dispatch_request, DaemonActions, DaemonQueries};
+use crate::cli::overlay_process::{start_overlay, stop_overlay};
+use serde_json::{Map, Value};
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use sttpipe_core::capture::{AudioFrame, Capture, PwRecordCapture};
+use sttpipe_core::stt::SttProcess;
+use sttpipe_toolkit::config::{resolve_worker_bin, Config, Env};
+use sttpipe_toolkit::dictation::Daemon;
+use sttpipe_toolkit::display::DisplayStore;
+use sttpipe_toolkit::formatting::{Formatter, FormatterChain};
+use sttpipe_toolkit::pipeline::TextPipeline;
+use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
+use sttpipe_toolkit::plugin::format::LuaFormatter;
+use sttpipe_toolkit::plugin::host::{LogFn, SessionFn, StatusFn, TimelineFn};
+use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
+use sttpipe_toolkit::plugin::transform::LuaTransformer;
+use sttpipe_toolkit::server::{BroadcastSink, Broadcaster, Server};
+use sttpipe_toolkit::stream::{CoreSink, Event, Transformer};
+
+pub(crate) fn build_plugins(
+    loaded: Vec<LoadedPlugin>,
+    actions: Arc<dyn ActionSink>,
+    display: &Arc<DisplayStore>,
+    queries: &Arc<DaemonQueries>,
+    log: LogFn,
+) -> (
+    Vec<Box<dyn Transformer>>,
+    Vec<Arc<dyn Formatter>>,
+    Vec<LuaConsumer>,
+) {
+    let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
+    let mut formatters: Vec<Arc<dyn Formatter>> = Vec::new();
+    let mut consumers: Vec<LuaConsumer> = Vec::new();
+    for plugin in loaded {
+        let role_count = plugin.roles.transformer as u8
+            + plugin.roles.formatter as u8
+            + plugin.roles.consumer as u8;
+        if role_count > 1 {
+            log(&format!(
+                "plugin {} failed: multi-role plugin was not split into separate Lua hosts",
+                plugin.name
+            ));
+            continue;
+        }
+        plugin.host.set_display_store(Arc::clone(display));
+        let fatal_actions = actions.clone();
+        plugin.host.set_fatal_handler(Arc::new(move |message| {
+            fatal_actions.fatal(message.to_string());
+        }));
+        let status_queries = Arc::clone(queries);
+        let status_provider: StatusFn = Arc::new(move || status_queries.status());
+        plugin.host.set_status_provider(status_provider);
+        let timeline_queries = Arc::clone(queries);
+        let timeline_provider: TimelineFn = Arc::new(move || timeline_queries.timeline());
+        plugin.host.set_timeline_provider(timeline_provider);
+        let session_queries = Arc::clone(queries);
+        let session_provider: SessionFn = Arc::new(move || session_queries.session());
+        plugin.host.set_session_provider(session_provider);
+        if plugin.roles.transformer {
+            match LuaTransformer::from_plugin(&plugin) {
+                Ok(transformer) => transformers.push(Box::new(transformer)),
+                Err(error) => log(&format!("plugin {} failed: {error}", plugin.name)),
+            }
+        }
+        if plugin.roles.formatter {
+            match LuaFormatter::from_plugin(&plugin) {
+                Ok(formatter) => formatters.push(Arc::new(formatter)),
+                Err(error) => log(&format!("plugin {} failed: {error}", plugin.name)),
+            }
+        }
+        if plugin.roles.consumer {
+            consumers.push(LuaConsumer::from_plugin(plugin));
+        }
+    }
+    (transformers, formatters, consumers)
+}
+
+struct BinaryCapture(PwRecordCapture);
+
+impl Capture for BinaryCapture {
+    fn start(
+        &mut self,
+        on_frame: Box<dyn Fn(AudioFrame) + Send>,
+        on_error: Box<dyn Fn(String) + Send>,
+    ) -> io::Result<()> {
+        self.0.start(on_frame, on_error)
+    }
+
+    fn stop(&mut self) {
+        self.0.stop();
+    }
+}
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_signal: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    unsafe {
+        libc::signal(libc::SIGINT, handle_shutdown_signal as usize);
+        libc::signal(libc::SIGTERM, handle_shutdown_signal as usize);
+    }
+}
+
+pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Option<&Path>) -> i32 {
+    let log: LogFn = Arc::new(|message: &str| eprintln!("sttpipe: {message}"));
+    let view = config.config_view(env);
+    let loaded = match load_plugins(&view, log.clone()) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("sttpipe: {error}");
+            return 1;
+        }
+    };
+    let actions = Arc::new(DaemonActions::new());
+    let queries = Arc::new(DaemonQueries::new());
+    let display = Arc::new(DisplayStore::new());
+    let hub = Arc::new(Broadcaster::new());
+    let (transformers, formatters, consumers) = build_plugins(
+        loaded,
+        actions.clone(),
+        &display,
+        &queries,
+        log.clone(),
+    );
+    let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
+    let sink: Arc<dyn CoreSink> = Arc::new(BroadcastSink::new(
+        dispatcher.clone() as Arc<dyn CoreSink>,
+        Arc::clone(&hub),
+    ));
+    let pipeline = TextPipeline::new(transformers, log.clone());
+    let formatter: Arc<dyn Formatter> = Arc::new(FormatterChain::new(formatters));
+
+    let worker_bin = resolve_worker_bin(&config.stt_worker_bin);
+    let mut stt_command = vec![
+        worker_bin,
+        "--model".to_string(),
+        config.model_path.to_string_lossy().into_owned(),
+        "--backend".to_string(),
+        config.stt_backend.clone(),
+    ];
+    if config.stt_perf_log {
+        stt_command.push("--perf-log".to_string());
+    }
+    let make_stt = {
+        let command = stt_command.clone();
+        let log = log.clone();
+        move || SttProcess::new(command.clone(), log.clone())
+    };
+    let stt = make_stt();
+    let capture = BinaryCapture(PwRecordCapture::new(
+        config.capture_bin.clone(),
+        config.capture_target.clone(),
+        80,
+    ));
+    let core_config = config.core_config();
+    let daemon = Daemon::new(
+        core_config,
+        Arc::clone(&display),
+        Box::new(capture),
+        stt,
+        Box::new(make_stt),
+        pipeline,
+        formatter,
+        sink,
+        log.clone(),
+    );
+    daemon.set_broadcaster(hub.clone());
+    actions.attach(&daemon);
+    queries.attach(&daemon);
+    daemon.prepare();
+    dispatcher.event(Event::lifecycle(
+        "startup",
+        0,
+        "idle",
+        None,
+        Map::new(),
+        queries.timeline(),
+    ));
+    if !dispatcher.drain(Duration::from_secs(1)) {
+        log("startup plugin actions did not finish within 1s");
+    }
+
+    let handler_daemon = Arc::clone(&daemon);
+    let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> =
+        Arc::new(move |request| dispatch_request(&handler_daemon, request));
+    let socket_path = config.socket_path.clone();
+    let server = match Server::bind_with_broadcaster(&socket_path, handler, Arc::clone(&hub)) {
+        Ok(server) => Arc::new(server),
+        Err(error) => {
+            eprintln!("sttpipe: {error}");
+            daemon.close();
+            dispatcher.close();
+            return 1;
+        }
+    };
+
+    let mut overlay_child = if overlay {
+        start_overlay(config_path)
+    } else {
+        None
+    };
+
+    install_signal_handlers();
+    let serve_server = Arc::clone(&server);
+    let server_thread = std::thread::spawn(move || serve_server.serve_forever());
+    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.shutdown();
+    let _ = server_thread.join();
+    if let Some(mut child) = overlay_child.take() {
+        stop_overlay(&mut child);
+    }
+    daemon.close();
+    dispatcher.close();
+    let _ = fs::remove_file(&socket_path);
+    0
+}

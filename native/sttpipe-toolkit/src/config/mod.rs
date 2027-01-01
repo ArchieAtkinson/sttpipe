@@ -1,0 +1,144 @@
+mod env;
+mod load;
+mod paths;
+
+pub use env::{state_dir, Env};
+pub use load::load_config;
+pub use paths::{resolve_worker_bin, WORKER_RELATIVE_PATH};
+
+use crate::dictation::OutputMode;
+use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+
+pub const DEFAULT_PLAYER_CMD: &[&str] = &["pw-play"];
+pub const DEFAULT_MODEL_NAME: &str = "nemotron-speech-streaming-en-0.6b-Q8_0.gguf";
+pub const STREAM_MODES: &[&str] = &["cache_aware", "buffered"];
+pub use sttpipe_protocol::overlay::DEFAULT_OVERLAY_ITEMS;
+pub const DEFAULT_PLUGINS: &[&str] = &[
+    "dictation", "markdown", "helix", "hooks", "cues", "silence",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommandsConfig {
+    pub guard: Option<String>,
+    pub phrases: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub socket_path: PathBuf,
+    pub wtype_bin: String,
+    pub key_delay_ms: i64,
+    pub player_cmd: Vec<String>,
+    pub cue_dir: PathBuf,
+    pub markers_path: PathBuf,
+    pub capture_bin: String,
+    pub capture_target: Option<String>,
+    pub stt_worker_bin: String,
+    pub model_path: PathBuf,
+    pub stt_stream_mode: String,
+    pub stt_att_right: i64,
+    pub stt_feed_ms: i64,
+    pub stt_backend: String,
+    pub stt_perf_log: bool,
+    pub stt_left_ms: i64,
+    pub stt_chunk_ms: i64,
+    pub stt_right_ms: i64,
+    pub output_mode: OutputMode,
+    pub overlay_items: Vec<String>,
+    pub plugin_dir: PathBuf,
+    pub plugins: Vec<String>,
+    pub hook_timeout_ms: i64,
+    pub hooks: BTreeMap<String, Vec<String>>,
+    pub commands: CommandsConfig,
+    pub plugin_config: serde_json::Map<String, JsonValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl Config {
+    pub fn config_view(&self, env: &Env) -> JsonValue {
+        let hooks: serde_json::Map<String, JsonValue> = self
+            .hooks
+            .iter()
+            .map(|(name, commands)| (name.clone(), serde_json::json!(commands)))
+            .collect();
+        let mut commands = serde_json::Map::new();
+        if let Some(guard) = &self.commands.guard {
+            commands.insert("guard".to_string(), serde_json::json!(guard));
+        }
+        if !self.commands.phrases.is_empty() {
+            let phrases: serde_json::Map<String, JsonValue> = self
+                .commands
+                .phrases
+                .iter()
+                .map(|(name, phrases)| (name.clone(), serde_json::json!(phrases)))
+                .collect();
+            commands.insert("phrases".to_string(), JsonValue::Object(phrases));
+        }
+        serde_json::json!({
+            "state_dir": state_dir(env).to_string_lossy().into_owned(),
+            "socket_path": self.socket_path.to_string_lossy().into_owned(),
+            "wtype_bin": self.wtype_bin,
+            "key_delay_ms": self.key_delay_ms,
+            "player_cmd": self.player_cmd,
+            "cue_dir": self.cue_dir.to_string_lossy().into_owned(),
+            "markers_path": self.markers_path.to_string_lossy().into_owned(),
+            "capture_bin": self.capture_bin,
+            "capture_target": self.capture_target,
+            "stt_worker_bin": self.stt_worker_bin,
+            "model_path": self.model_path.to_string_lossy().into_owned(),
+            "stt_stream_mode": self.stt_stream_mode,
+            "stt_att_right": self.stt_att_right,
+            "stt_feed_ms": self.stt_feed_ms,
+            "stt_backend": self.stt_backend,
+            "stt_perf_log": self.stt_perf_log,
+            "stt_left_ms": self.stt_left_ms,
+            "stt_chunk_ms": self.stt_chunk_ms,
+            "stt_right_ms": self.stt_right_ms,
+            "output_mode": self.output_mode.as_str(),
+            "overlay_items": self.overlay_items,
+            "plugin_dir": self.plugin_dir.to_string_lossy().into_owned(),
+            "plugins": self.plugins,
+            "hook_timeout_ms": self.hook_timeout_ms,
+            "hooks": hooks,
+            "commands": commands,
+            "plugin_config": self.plugin_config,
+        })
+    }
+
+    pub fn core_config(&self) -> crate::dictation::CoreConfig {
+        use crate::dictation::{CoreConfig, SttStreamMode};
+        CoreConfig {
+            socket_path: self.socket_path.clone(),
+            capture_bin: self.capture_bin.clone(),
+            capture_target: self.capture_target.clone(),
+            stt_worker_bin: self.stt_worker_bin.clone(),
+            model_path: self.model_path.clone(),
+            stt_stream_mode: if self.stt_stream_mode == "buffered" {
+                SttStreamMode::Buffered
+            } else {
+                SttStreamMode::CacheAware
+            },
+            stt_att_right: self.stt_att_right,
+            stt_feed_ms: self.stt_feed_ms,
+            stt_left_ms: self.stt_left_ms,
+            stt_chunk_ms: self.stt_chunk_ms,
+            stt_right_ms: self.stt_right_ms,
+            stt_backend: self.stt_backend.clone(),
+            stt_perf_log: self.stt_perf_log,
+            output_mode: self.output_mode,
+        }
+    }
+}

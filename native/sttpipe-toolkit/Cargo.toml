@@ -6,8 +6,9 @@ edition = "2021"
 
 [dependencies]
 libc = "0.2"
-mlua = { version = "0.10", features = ["lua54", "vendored", "send", "serialize"] }
-serde = { version = "1", features = ["derive"] }
+sttpipe-plugin = { path = "../sttpipe-plugin" }
 serde_json = "1"
 toml = "0.8"
 sttpipe-core = { path = "../sttpipe-core" }
+sttpipe-dictation = { path = "../sttpipe-dictation" }
+sttpipe-protocol = { path = "../sttpipe-protocol" }
