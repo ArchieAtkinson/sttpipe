@@ -146,6 +146,19 @@ struct DraftLayout {
     clipped: bool,
 }
 
+impl DraftLayout {
+    fn has_visible_text(&self) -> bool {
+        self.lines.iter().any(|line| {
+            line.spans.iter().any(|span| {
+                span.text.chars().any(|ch| {
+                    !ch.is_whitespace()
+                        && !matches!(ch, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+                })
+            })
+        })
+    }
+}
+
 struct DraftRender<'a> {
     layout: &'a DraftLayout,
     open: f32,
@@ -330,6 +343,11 @@ fn draft_layout(font: &Font, draft: &DraftView, max_width: f32) -> DraftLayout {
         lines = lines.split_off(lines.len() - DRAFT_MAX_LINES);
     }
     DraftLayout { lines, clipped }
+}
+
+fn visible_draft_layout(font: &Font, draft: &DraftView, max_width: f32) -> Option<DraftLayout> {
+    let layout = draft_layout(font, draft, max_width);
+    layout.has_visible_text().then_some(layout)
 }
 
 fn draft_box_height(line_count: usize) -> f32 {
@@ -1005,7 +1023,7 @@ fn render_panel(
         let target_width = (DRAFT_MAX_WIDTH as f32).max(row_width);
         let card_width = row_width + (target_width - row_width) * open;
         let card_height = draft.height.max(0.0);
-        if open > 0.0 && card_height > 0.0 {
+        if open > 0.0 && card_height > 0.0 && draft.layout.has_visible_text() {
             let card_x = ((logical_width - card_width) / 2.0).max(0.0);
             let card_y = pill_y + ROW_HEIGHT as f32 + DRAFT_GAP;
             let radius = PILL_RADIUS + (CARD_RADIUS - PILL_RADIUS) * open;
@@ -1097,9 +1115,9 @@ impl App {
             .shown_draft
             .as_ref()
             .filter(|_| self.anim.is_visible(now))
-            .map(|draft| {
+            .and_then(|draft| {
                 let max_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
-                draft_layout(&self.fonts.draft, draft, max_width)
+                visible_draft_layout(&self.fonts.draft, draft, max_width)
             });
         let draft = layout.as_ref().map(|layout| DraftRender {
             layout,
@@ -1269,10 +1287,13 @@ pub fn run(config: &Config) -> Result<(), String> {
                     app.height = height;
                     app._layer.set_size(width, height);
                 }
-                match panel.draft.clone() {
-                    Some(draft) => {
-                        let max_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
-                        let layout = draft_layout(&app.fonts.draft, &draft, max_width);
+                let visible_draft = panel.draft.clone().and_then(|draft| {
+                    let max_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
+                    visible_draft_layout(&app.fonts.draft, &draft, max_width)
+                        .map(|layout| (draft, layout))
+                });
+                match visible_draft {
+                    Some((draft, layout)) => {
                         let target_height = draft_box_height(layout.lines.len().max(1));
                         app.shown_draft = Some(draft);
                         app.anim.update(true, target_height, now);
@@ -1471,6 +1492,66 @@ mod tests {
         assert_eq!(collapsed.draft, None);
         let (_, pill_height) = envelope_size(row_width, false);
         assert!(pill_height < height);
+    }
+
+    #[test]
+    fn visible_draft_layout_rejects_blank_drafts() {
+        let fonts = OverlayFonts::load().unwrap();
+        let max_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
+        for blank in [
+            draft_view("", "", ""),
+            draft_view("  ", "\n", "\t"),
+            draft_view("\n\n", "", " "),
+        ] {
+            assert!(
+                visible_draft_layout(&fonts.draft, &blank, max_width).is_none(),
+                "blank draft must not open a card: {blank:?}"
+            );
+        }
+        let layout = visible_draft_layout(&fonts.draft, &draft_view("", "word", ""), max_width)
+            .expect("visible preview text should open the card");
+        assert!(layout.lines.iter().any(|line| !line.spans.is_empty()));
+    }
+
+    #[test]
+    fn empty_draft_layout_draws_no_card() {
+        let fonts = OverlayFonts::load().unwrap();
+        let items = parse_overlay_items(&[
+            "state".to_string(),
+            "tag".to_string(),
+            "draft".to_string(),
+        ])
+        .items;
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.3,
+            "display": {},
+            "draft": {"text": "", "preview": "", "tentative": ""}
+        }));
+        let panel = build_panel(&snapshot, &items);
+        assert!(panel.draft.is_none());
+        let row_width = inline_row_width(&fonts.ui, &panel.items);
+        let (width, height) = envelope_size(row_width, true);
+        let empty = DraftLayout {
+            lines: Vec::new(),
+            clipped: false,
+        };
+        let draft = DraftRender {
+            layout: &empty,
+            open: 1.0,
+            height: draft_box_height(1),
+            text_alpha: 1.0,
+        };
+        let mut pixmap = Pixmap::new(width, height).unwrap();
+        render_panel(&mut pixmap, &fonts, &panel, Some(&draft), 1.0);
+        let probe = pixel(
+            &pixmap,
+            width / 2,
+            (ENVELOPE_PAD + ROW_HEIGHT as f32 + DRAFT_GAP + draft_box_height(1) / 2.0) as u32,
+        );
+        assert_eq!(probe[3], 0, "empty draft layout drew a card frame: {probe:?}");
     }
 
     #[test]
