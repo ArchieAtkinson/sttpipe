@@ -6,6 +6,8 @@ Local streaming dictation for Wayland. sttpipe is a Rust daemon with a separate 
 
 Everything runs locally. There is no cloud service or LLM, and spoken commands are opt-in.
 
+![Scripted dictation streaming into an editor while the overlay shows the active tag](docs/demos/streaming-tags.gif)
+
 ## Requirements
 
 - Linux on Wayland with Niri (the overlay uses `wlr-layer-shell`), Helix in a terminal, PipeWire (`pw-record`, `pw-play`), and `wtype`.
@@ -94,6 +96,10 @@ The worker streams append-only `committed` text and volatile `tentative` text. W
 ### Markers and the marker log
 
 `command marker` asks `markdown` to allocate the next `[Mn]`, finish the current segment, type `[Mn] ` in Helix, then use `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode. The previous segment's text and tag are logged to `markers_path` (default `$XDG_STATE_HOME/sttpipe/markers.md`). Numbers continue from the highest number in the file. Recording continues under the same tag. Empty segments log `(no utterance)`. Format: `- [M<n>] YYYY-MM-DD HH:MM:SS [tag] — text`.
+
+![A marker inserted while dictation continues](docs/demos/marker.gif)
+
+The GIFs are scripted illustrations, not screen recordings: the floating panel uses the real overlay renderer, while the editor and typing are simulated. See [docs/demos/README.md](docs/demos/README.md) for regeneration.
 
 ### Cue tones
 

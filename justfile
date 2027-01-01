@@ -24,6 +24,11 @@ worker:
 worker-vulkan:
     cargo build --release -p sttpipe-worker --manifest-path {{manifest}} --features vulkan
 
+# Regenerate the README demo GIFs (requires ffmpeg).
+demos:
+    cargo run --quiet -p sttpipe-demo --manifest-path {{manifest}} -- native/sttpipe-demo/scenarios/streaming-tags.json docs/demos/streaming-tags.gif
+    cargo run --quiet -p sttpipe-demo --manifest-path {{manifest}} -- native/sttpipe-demo/scenarios/marker.json docs/demos/marker.gif
+
 # Check formatting.
 fmt-check:
     cargo fmt --manifest-path {{manifest}} --all -- --check
