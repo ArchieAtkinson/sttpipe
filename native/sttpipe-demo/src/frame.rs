@@ -74,10 +74,7 @@ impl FrameRenderer {
         };
         let row_width = inline_row_width(&self.fonts.ui, &panel.items);
         let stable = stable_handle_size(row_width);
-        let anchor = (
-            ((width as i32 - stable.0) / 2).max(0),
-            OVERLAY_TOP,
-        );
+        let anchor = (((width as i32 - stable.0) / 2).max(0), OVERLAY_TOP);
         let layout = layout_overlay_animated(
             anchor,
             (width as i32, height as i32),
@@ -152,7 +149,8 @@ fn fill_canvas(pixmap: &mut Pixmap, color: [u8; 3]) {
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], 255);
     pixmap.fill_rect(
-        tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32).unwrap(),
+        tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
+            .unwrap(),
         &paint,
         Transform::identity(),
         None,

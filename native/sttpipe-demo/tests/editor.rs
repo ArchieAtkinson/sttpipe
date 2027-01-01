@@ -5,7 +5,11 @@ use tiny_skia::{Color, Pixmap};
 fn wraps_on_character_boundaries_and_keeps_source_lines() {
     let wrapped = wrap_text("one two\n\nabcde", 4);
 
-    let texts: Vec<&str> = wrapped.lines.iter().map(|line| line.text.as_str()).collect();
+    let texts: Vec<&str> = wrapped
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
     assert_eq!(texts, vec!["one ", "two", "", "abcd", "e"]);
     assert_eq!(wrapped.caret_line, 4);
     assert_eq!(wrapped.caret_col, 1);
@@ -23,7 +27,11 @@ fn wraps_on_character_boundaries_and_keeps_source_lines() {
 fn breaks_at_spaces_instead_of_splitting_a_word() {
     let wrapped = wrap_text("I will try that tomorrow.", 12);
 
-    let texts: Vec<&str> = wrapped.lines.iter().map(|line| line.text.as_str()).collect();
+    let texts: Vec<&str> = wrapped
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
     assert_eq!(texts, vec!["I will try ", "that ", "tomorrow."]);
     assert_eq!(wrapped.caret_line, 2);
     assert_eq!(wrapped.caret_col, 9);
@@ -76,11 +84,7 @@ fn drawing_text_changes_the_pane_and_an_empty_buffer_still_shows_a_caret() {
     let mut blank_again = Pixmap::new(420, 220).unwrap();
     blank_again.fill(Color::WHITE);
     editor.draw(&mut blank_again, "", area);
-    assert_eq!(
-        blank.data(),
-        blank_again.data(),
-        "drawing is deterministic"
-    );
+    assert_eq!(blank.data(), blank_again.data(), "drawing is deterministic");
 
     let mut typed = Pixmap::new(420, 220).unwrap();
     typed.fill(Color::WHITE);

@@ -56,7 +56,8 @@ pub fn export_gif(
 
 pub fn encode_with_ffmpeg(frames: &Path, fps: u32, output: &Path) -> Result<(), String> {
     let input = frames.join("frame-%05d.png");
-    let filter = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5";
+    let filter =
+        "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5";
     let result = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-framerate"])
         .arg(fps.to_string())
@@ -65,9 +66,7 @@ pub fn encode_with_ffmpeg(frames: &Path, fps: u32, output: &Path) -> Result<(), 
         .args(["-filter_complex", filter, "-loop", "0", "-f", "gif"])
         .arg(output)
         .output()
-        .map_err(|error| {
-            format!("failed to run ffmpeg (required to encode GIFs): {error}")
-        })?;
+        .map_err(|error| format!("failed to run ffmpeg (required to encode GIFs): {error}"))?;
 
     if result.status.success() {
         Ok(())
@@ -85,10 +84,7 @@ pub fn encode_with_ffmpeg(frames: &Path, fps: u32, output: &Path) -> Result<(), 
 fn create_temp_dir(parent: &Path) -> Result<PathBuf, String> {
     loop {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(
-            ".sttpipe-demo-{}-{sequence}",
-            std::process::id()
-        ));
+        let candidate = parent.join(format!(".sttpipe-demo-{}-{sequence}", std::process::id()));
         match fs::create_dir(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,

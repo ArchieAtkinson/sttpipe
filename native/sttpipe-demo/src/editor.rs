@@ -120,11 +120,7 @@ impl EditorRenderer {
     pub fn load(title: &str) -> Result<Self, String> {
         let font = Font::from_bytes(MONO_FONT, FontSettings::default())
             .map_err(|error| format!("failed to load embedded demo font: {error}"))?;
-        let cell_width = font
-            .metrics('M', FONT_PX)
-            .advance_width
-            .ceil()
-            .max(1.0);
+        let cell_width = font.metrics('M', FONT_PX).advance_width.ceil().max(1.0);
         Ok(Self {
             font,
             title: title.to_string(),
@@ -152,14 +148,7 @@ impl EditorRenderer {
             STATUS_BAR,
         );
         fill_rect(pixmap, area.x, area.y, area.width, 1.0, BORDER);
-        fill_rect(
-            pixmap,
-            area.x,
-            pane_bottom - 1.0,
-            area.width,
-            1.0,
-            BORDER,
-        );
+        fill_rect(pixmap, area.x, pane_bottom - 1.0, area.width, 1.0, BORDER);
         fill_rect(
             pixmap,
             area.x,
@@ -179,15 +168,11 @@ impl EditorRenderer {
 
         let inner_left = area.x + 14.0;
         let inner_right = pane_right - 14.0;
-        let max_title_chars = ((area.width - 28.0 - 78.0) / self.cell_width).floor().max(1.0) as usize;
+        let max_title_chars = ((area.width - 28.0 - 78.0) / self.cell_width)
+            .floor()
+            .max(1.0) as usize;
         let title: String = self.title.chars().take(max_title_chars).collect();
-        self.draw_text(
-            pixmap,
-            &title,
-            inner_left,
-            area.y + 21.0,
-            TEXT,
-        );
+        self.draw_text(pixmap, &title, inner_left, area.y + 21.0, TEXT);
         self.draw_text(
             pixmap,
             "INSERT",
@@ -242,14 +227,12 @@ impl EditorRenderer {
                 self.draw_text(pixmap, &number, number_x, baseline, MUTED);
             }
             for (column, character) in line.text.chars().enumerate() {
-                let color = if caret_visible
-                    && visible_row == caret_row
-                    && column == wrapped.caret_col
-                {
-                    CARET_TEXT
-                } else {
-                    TEXT
-                };
+                let color =
+                    if caret_visible && visible_row == caret_row && column == wrapped.caret_col {
+                        CARET_TEXT
+                    } else {
+                        TEXT
+                    };
                 draw_char(
                     pixmap,
                     &self.font,
@@ -262,26 +245,14 @@ impl EditorRenderer {
         }
 
         let status_left = "-- INSERT --";
-        self.draw_text(
-            pixmap,
-            status_left,
-            inner_left,
-            pane_bottom - 8.0,
-            ACCENT,
-        );
+        self.draw_text(pixmap, status_left, inner_left, pane_bottom - 8.0, ACCENT);
         let source_line = wrapped
             .lines
             .get(wrapped.caret_line)
             .map_or(1, |line| line.source_line);
         let position = format!("Ln {}, Col {}", source_line, wrapped.caret_col + 1);
         let position_x = inner_right - position.chars().count() as f32 * self.cell_width;
-        self.draw_text(
-            pixmap,
-            &position,
-            position_x,
-            pane_bottom - 8.0,
-            MUTED,
-        );
+        self.draw_text(pixmap, &position, position_x, pane_bottom - 8.0, MUTED);
     }
 
     fn draw_text(&self, pixmap: &mut Pixmap, text: &str, x: f32, baseline: f32, color: [u8; 3]) {
@@ -307,7 +278,14 @@ fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, color
     pixmap.fill_rect(rect, &paint, Transform::identity(), None);
 }
 
-fn draw_char(pixmap: &mut Pixmap, font: &Font, character: char, x: f32, baseline: f32, color: [u8; 3]) {
+fn draw_char(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    character: char,
+    x: f32,
+    baseline: f32,
+    color: [u8; 3],
+) {
     let (metrics, bitmap) = font.rasterize(character, FONT_PX);
     if metrics.width == 0 || metrics.height == 0 {
         return;

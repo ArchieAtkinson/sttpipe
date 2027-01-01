@@ -34,9 +34,7 @@ fn typing_advances_one_character_at_a_time_and_completes_at_the_end() {
 
 #[test]
 fn typing_uses_characters_not_byte_offsets_for_unicode() {
-    let timeline = timeline(
-        r##"[{"at_ms": 0, "kind": "type", "over_ms": 300, "text": "é—x"}]"##,
-    );
+    let timeline = timeline(r##"[{"at_ms": 0, "kind": "type", "over_ms": 300, "text": "é—x"}]"##);
 
     assert_eq!(timeline.state_at(100).text, "# Notes\n\né");
     assert_eq!(timeline.state_at(200).text, "# Notes\n\né—");
@@ -100,9 +98,7 @@ fn canvas_dimensions_can_be_overridden_before_rendering() {
     assert_eq!(resized.scenario().width, 800);
     assert_eq!(resized.scenario().height, 450);
 
-    let error = timeline("[]")
-        .with_dimensions(Some(0), None)
-        .unwrap_err();
+    let error = timeline("[]").with_dimensions(Some(0), None).unwrap_err();
     assert!(error.contains("positive"), "{error}");
 }
 
@@ -147,7 +143,10 @@ fn rejects_fields_the_generator_does_not_understand() {
             "editor": {{"filename": "notes.md", "text": ""}}, "events": {unknown_kind}}}"##
     ))
     .unwrap_err();
-    assert!(error.contains("pause") || error.contains("unknown"), "{error}");
+    assert!(
+        error.contains("pause") || error.contains("unknown"),
+        "{error}"
+    );
 
     let error = Timeline::from_json(
         r##"{"width": 640, "height": 360, "fps": 10, "duration_ms": 1000,

@@ -52,15 +52,12 @@ fn run() -> Result<(), String> {
                     options.scenario.display()
                 )
             })?;
-            let timeline = Timeline::from_json(&json)?
-                .with_dimensions(options.width, options.height)?;
+            let timeline =
+                Timeline::from_json(&json)?.with_dimensions(options.width, options.height)?;
             let frame_count = timeline.frame_count();
             let renderer = FrameRenderer::new(timeline)?;
             export_gif(&renderer, &options.output, &encode_with_ffmpeg)?;
-            println!(
-                "wrote {} ({frame_count} frames)",
-                options.output.display()
-            );
+            println!("wrote {} ({frame_count} frames)", options.output.display());
             Ok(())
         }
     }
@@ -92,9 +89,7 @@ where
     }
 
     if positional.len() < 2 {
-        return Err(format!(
-            "missing output GIF path\n\n{USAGE}"
-        ));
+        return Err(format!("missing output GIF path\n\n{USAGE}"));
     }
     if positional.len() > 2 {
         return Err(format!(
@@ -111,10 +106,7 @@ where
     }))
 }
 
-fn parse_dimension(
-    args: &mut impl Iterator<Item = String>,
-    option: &str,
-) -> Result<u32, String> {
+fn parse_dimension(args: &mut impl Iterator<Item = String>, option: &str) -> Result<u32, String> {
     let value = args
         .next()
         .ok_or_else(|| format!("{option} needs a positive number"))?;

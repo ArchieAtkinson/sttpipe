@@ -78,8 +78,10 @@ fn encoder_failure_leaves_no_output_or_temporary_files() {
     fs::create_dir_all(&directory).unwrap();
     let output = directory.join("demo.gif");
 
-    let error = export_gif(&renderer(), &output, &|_, _, _| Err("encoder exploded".to_string()))
-        .unwrap_err();
+    let error = export_gif(&renderer(), &output, &|_, _, _| {
+        Err("encoder exploded".to_string())
+    })
+    .unwrap_err();
 
     assert!(error.contains("encoder exploded"), "{error}");
     assert!(!output.exists());
