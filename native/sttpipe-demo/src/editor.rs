@@ -50,12 +50,26 @@ pub fn wrap_text(text: &str, columns: usize) -> Wrapped {
             });
             continue;
         }
-        for (chunk_index, chunk) in chars.chunks(columns).enumerate() {
+        let mut start = 0;
+        let mut first = true;
+        while start < chars.len() {
+            let remaining = chars.len() - start;
+            let take = if remaining <= columns {
+                remaining
+            } else {
+                let window = &chars[start..start + columns];
+                window
+                    .iter()
+                    .rposition(|character| character.is_whitespace())
+                    .map_or(columns, |space| space + 1)
+            };
             lines.push(VisualLine {
-                text: chunk.iter().collect(),
+                text: chars[start..start + take].iter().collect(),
                 source_line,
-                first: chunk_index == 0,
+                first,
             });
+            first = false;
+            start += take;
         }
     }
 

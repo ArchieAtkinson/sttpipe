@@ -20,6 +20,16 @@ fn wraps_on_character_boundaries_and_keeps_source_lines() {
 }
 
 #[test]
+fn breaks_at_spaces_instead_of_splitting_a_word() {
+    let wrapped = wrap_text("I will try that tomorrow.", 12);
+
+    let texts: Vec<&str> = wrapped.lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(texts, vec!["I will try ", "that ", "tomorrow."]);
+    assert_eq!(wrapped.caret_line, 2);
+    assert_eq!(wrapped.caret_col, 9);
+}
+
+#[test]
 fn a_full_last_line_leaves_the_caret_on_the_next_visual_line() {
     let wrapped = wrap_text("abcdefgh", 4);
 
