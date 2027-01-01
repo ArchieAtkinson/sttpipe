@@ -699,6 +699,7 @@ dependencies = [
  "sttpipe-toolkit",
  "tiny-skia",
  "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

@@ -1,8 +1,8 @@
 use sttpipe_toolkit::config::Config;
 use sttpipe_toolkit::display::DisplayPrimitive;
 use crate::overlay::anim::{
-    form_content_alpha, form_content_offset, form_dot_center_x, form_handle_height,
-    form_handle_width, DraftAnimation, FormAnimation, FRAME_INTERVAL,
+    form_content_offset, form_dot_center_x, form_handle_height, form_handle_width,
+    item_reveal_progress, DraftAnimation, FormAnimation, FRAME_INTERVAL,
 };
 use crate::overlay::client::{fetch_snapshot, POLL_TIMEOUT};
 use crate::overlay::model::{
@@ -29,6 +29,9 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+};
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
@@ -38,7 +41,6 @@ use tiny_skia::{
 };
 
 const ROW_HEIGHT: u32 = 28;
-const DOT_ONLY_DIAMETER: f32 = 12.0;
 const HANDLE_HIT_SIZE: i32 = 24;
 const DRAG_THRESHOLD: f64 = 3.0;
 const DRAG_LOG_INTERVAL: Duration = Duration::from_millis(100);
@@ -137,6 +139,29 @@ fn inline_state_slot_center(font: &Font, items: &[InlineItem], offset_x: f32) ->
         x += inline_item_width(font, item);
     }
     None
+}
+
+/// Reveal priority per item: state first, then tag, then remaining display
+/// items in their configured row order.
+fn inline_item_ranks(items: &[InlineItem]) -> Vec<usize> {
+    let mut order: Vec<(usize, usize)> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let priority = match item {
+                InlineItem::State { .. } => 0,
+                InlineItem::Tag { .. } => 1,
+                InlineItem::Plugin { .. } => 2,
+            };
+            (priority, index)
+        })
+        .collect();
+    order.sort();
+    let mut ranks = vec![0; items.len()];
+    for (rank, (_, index)) in order.into_iter().enumerate() {
+        ranks[index] = rank;
+    }
+    ranks
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,20 +416,45 @@ fn draft_card_reserved(configured: bool, form: OverlayForm, draft_visible: bool)
     configured && (form == OverlayForm::Pill || draft_visible)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    Relative,
+    Absolute,
+}
+
+fn drag_mode(relative_available: bool) -> DragMode {
+    if relative_available {
+        DragMode::Relative
+    } else {
+        DragMode::Absolute
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DragState {
     start_pointer: (f64, f64),
     start_surface_pos: (i32, i32),
     start_anchor: (i32, i32),
+    mode: DragMode,
+    relative_dx: f64,
+    relative_dy: f64,
     moved: bool,
 }
 
 impl DragState {
-    fn begin(pointer: (f64, f64), surface_pos: (i32, i32), anchor: (i32, i32)) -> Self {
+    fn begin(
+        pointer: (f64, f64),
+        surface_pos: (i32, i32),
+        anchor: (i32, i32),
+        mode: DragMode,
+    ) -> Self {
         Self {
             start_pointer: pointer,
             start_surface_pos: surface_pos,
             start_anchor: anchor,
+            mode,
+            relative_dx: 0.0,
+            relative_dy: 0.0,
             moved: false,
         }
     }
@@ -416,6 +466,9 @@ impl DragState {
         handle_size: (i32, i32),
         output_size: (i32, i32),
     ) -> (i32, i32) {
+        if self.mode != DragMode::Absolute {
+            return self.start_anchor;
+        }
         let dx = (committed_surface_pos.0 as f64 + pointer.0)
             - (self.start_surface_pos.0 as f64 + self.start_pointer.0);
         let dy = (committed_surface_pos.1 as f64 + pointer.1)
@@ -430,6 +483,37 @@ impl DragState {
             (
                 self.start_anchor.0 + dx.round() as i32,
                 self.start_anchor.1 + dy.round() as i32,
+            ),
+            handle_size,
+            output_size,
+        )
+    }
+
+    fn relative_motion(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        handle_size: (i32, i32),
+        output_size: (i32, i32),
+    ) -> (i32, i32) {
+        if self.mode != DragMode::Relative {
+            return self.start_anchor;
+        }
+        self.relative_dx += dx;
+        self.relative_dy += dy;
+        if !self.moved
+            && self.relative_dx * self.relative_dx + self.relative_dy * self.relative_dy
+                > DRAG_THRESHOLD * DRAG_THRESHOLD
+        {
+            self.moved = true;
+        }
+        if !self.moved {
+            return self.start_anchor;
+        }
+        clamp_anchor(
+            (
+                self.start_anchor.0 + self.relative_dx.round() as i32,
+                self.start_anchor.1 + self.relative_dy.round() as i32,
             ),
             handle_size,
             output_size,
@@ -777,6 +861,8 @@ struct App {
     closed: bool,
     _seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
+    relative_pointer_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
+    relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
     pointer_pos: (f64, f64),
     drag: Option<DragState>,
     preferred_anchor: (i32, i32),
@@ -869,12 +955,44 @@ impl Dispatch<wl_seat::WlSeat, GlobalData> for App {
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 if state.pointer.is_none() {
                     state.pointer = Some(seat.get_pointer(qh, ()));
+                    state.ensure_relative_pointer(qh);
                 }
             } else if let Some(pointer) = state.pointer.take() {
+                if let Some(relative) = state.relative_pointer.take() {
+                    relative.destroy();
+                }
                 if pointer.version() >= 3 {
                     pointer.release();
                 }
             }
+        }
+    }
+}
+
+impl Dispatch<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1, GlobalData> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+        _event: zwp_relative_pointer_manager_v1::Event,
+        _data: &GlobalData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
+            // wayland-scanner decodes the protocol fixed-point values to f64.
+            state.relative_motion(qh, dx, dy);
         }
     }
 }
@@ -1367,6 +1485,7 @@ fn animated_row_offset(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_inline_row(
     pixmap: &mut Pixmap,
     font: &Font,
@@ -1374,90 +1493,106 @@ fn draw_inline_row(
     top: f32,
     offset_x: f32,
     scale: f32,
-    alpha: f32,
-    row_offset: f32,
+    expansion: f32,
+    dot_center_x: f32,
+    state_slot: Option<f32>,
 ) {
-    let alpha = alpha.clamp(0.0, 1.0);
     let center_y = top + ROW_HEIGHT as f32 / 2.0;
     let headline_baseline = text_baseline(font, HEADLINE_FONT_PX, center_y);
     let label_baseline = text_baseline(font, LABEL_FONT_PX, center_y);
-    let mut x = offset_x + SIDE_PADDING + row_offset;
+    let ranks = inline_item_ranks(items);
+    let count = items.len();
+    let dot_right = dot_center_x + DOT_DIAMETER / 2.0;
+    let final_dot_right = state_slot.unwrap_or(dot_center_x) + DOT_DIAMETER / 2.0;
+    let final_origin = final_dot_right + DOT_TEXT_GAP;
+    let mut cursor = offset_x + SIDE_PADDING;
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
-            if alpha > 0.0 {
-                draw_divider(pixmap, x + INLINE_GAP / 2.0, center_y, alpha, scale);
-            }
-            x += INLINE_GAP;
+            cursor += INLINE_GAP;
         }
+        let final_x = cursor;
         let width = inline_item_width(font, item);
+        let progress = item_reveal_progress(expansion, ranks[index], count);
+        if index > 0 && progress > 0.0 {
+            draw_divider(
+                pixmap,
+                final_x - INLINE_GAP / 2.0,
+                center_y,
+                progress,
+                scale,
+            );
+        }
+        let reveal_x = dot_right
+            + DOT_TEXT_GAP
+            + (final_x - final_origin) * progress;
         match item {
             InlineItem::State { text, style } => {
                 let dot = palette(style).dot;
                 draw_dot(
                     pixmap,
-                    x + DOT_DIAMETER / 2.0,
+                    dot_center_x,
                     center_y,
                     DOT_DIAMETER,
                     (dot.0, dot.1, dot.2, 255),
                     scale,
                 );
-                if alpha > 0.0 && !text.is_empty() {
+                if progress > 0.0 && !text.is_empty() {
                     draw_text(
                         pixmap,
                         font,
                         text,
-                        x + DOT_DIAMETER + DOT_TEXT_GAP,
+                        dot_right + DOT_TEXT_GAP,
                         headline_baseline,
                         HEADLINE_FONT_PX,
                         TEXT_COLOR,
-                        alpha,
+                        progress,
                         scale,
                     );
                 }
             }
             InlineItem::Tag { text } => {
-                if alpha > 0.0 {
+                if progress > 0.0 {
                     draw_text(
                         pixmap,
                         font,
                         text,
-                        x,
+                        reveal_x,
                         headline_baseline,
                         HEADLINE_FONT_PX,
                         TEXT_COLOR,
-                        alpha,
+                        progress,
                         scale,
                     );
                 }
             }
             InlineItem::Plugin { key, primitive } => match primitive {
                 DisplayPrimitive::Text(text) => {
-                    if alpha > 0.0 {
+                    if progress > 0.0 {
                         draw_text(
                             pixmap,
                             font,
                             text,
-                            x,
+                            reveal_x,
                             label_baseline,
                             LABEL_FONT_PX,
                             TEXT_COLOR,
-                            alpha,
+                            progress,
                             scale,
                         );
                     }
                 }
                 DisplayPrimitive::Value(value) => {
-                    if alpha > 0.0 {
+                    if progress > 0.0 {
                         let text = format!("{key}: {}", value_text(value));
                         draw_text(
                             pixmap,
                             font,
                             &text,
-                            x,
+                            reveal_x,
                             label_baseline,
                             LABEL_FONT_PX,
                             TEXT_COLOR,
-                            alpha,
+                            progress,
                             scale,
                         );
                     }
@@ -1466,40 +1601,40 @@ fn draw_inline_row(
                     let badge_width = text_width(font, text, LABEL_FONT_PX) + CELL_PADDING;
                     fill_rounded(
                         pixmap,
-                        x,
+                        reveal_x,
                         center_y - 10.0,
                         badge_width,
                         20.0,
                         10.0,
-                        Color::from_rgba8(196, 181, 253, (45.0 * alpha).round() as u8),
+                        Color::from_rgba8(196, 181, 253, (45.0 * progress).round() as u8),
                         scale,
                     );
-                    if alpha > 0.0 {
+                    if progress > 0.0 {
                         draw_text(
                             pixmap,
                             font,
                             text,
-                            x + CELL_PADDING / 2.0,
+                            reveal_x + CELL_PADDING / 2.0,
                             label_baseline,
                             LABEL_FONT_PX,
                             TEXT_COLOR,
-                            alpha,
+                            progress,
                             scale,
                         );
                     }
                 }
                 DisplayPrimitive::Meter(value) => {
-                    draw_meter(pixmap, font, x, top, key, *value as f32, alpha, scale);
+                    draw_meter(pixmap, font, reveal_x, top, key, *value as f32, progress, scale);
                 }
                 DisplayPrimitive::Light(on) => {
                     let color = if *on {
-                        (74, 222, 128, (255.0 * alpha).round() as u8)
+                        (74, 222, 128, (255.0 * progress).round() as u8)
                     } else {
-                        (75, 85, 99, (100.0 * alpha).round() as u8)
+                        (75, 85, 99, (100.0 * progress).round() as u8)
                     };
                     draw_dot(
                         pixmap,
-                        x + DOT_DIAMETER / 2.0,
+                        reveal_x + DOT_DIAMETER / 2.0,
                         center_y,
                         DOT_DIAMETER,
                         color,
@@ -1508,7 +1643,7 @@ fn draw_inline_row(
                 }
             },
         }
-        x += width;
+        cursor += width;
     }
 }
 
@@ -1523,31 +1658,7 @@ fn render_overlay(
     expansion: f32,
 ) {
     let row_width = inline_row_width(&fonts.ui, &panel.items);
-    let handle_center_x = layout.handle_rect.x as f32 + layout.handle_rect.width as f32 / 2.0;
-    let handle_center_y = layout.handle_rect.y as f32 + layout.handle_rect.height as f32 / 2.0;
     let expansion = expansion.clamp(0.0, 1.0);
-    if expansion <= 0.0 {
-        let dot = palette(&panel.style).dot;
-        for (grow, alpha, offset_y) in [(4.0_f32, 10_u8, 2.0_f32), (2.0, 16, 1.0)] {
-            draw_dot(
-                pixmap,
-                handle_center_x,
-                handle_center_y + offset_y,
-                DOT_ONLY_DIAMETER + grow * 2.0,
-                (0, 0, 0, alpha),
-                scale,
-            );
-        }
-        draw_dot(
-            pixmap,
-            handle_center_x,
-            handle_center_y,
-            DOT_ONLY_DIAMETER,
-            (dot.0, dot.1, dot.2, 255),
-            scale,
-        );
-        return;
-    }
     let pill_rect = layout.handle_rect;
     let pill_x = pill_rect.x as f32;
     let pill_y = pill_rect.y as f32;
@@ -1634,17 +1745,12 @@ fn render_overlay(
         pill_radius,
         scale,
     );
-    let content_alpha = if expansion >= 1.0 {
-        1.0
-    } else {
-        form_content_alpha(expansion)
-    };
     let handle_center_x = pill_x + pill_width / 2.0;
+    let handle_center_y = pill_y + pill_height / 2.0;
     let state_slot = inline_state_slot_center(&fonts.ui, &panel.items, pill_x);
-    let row_offset = if expansion >= 1.0 {
-        0.0
-    } else {
-        animated_row_offset(expansion, handle_center_x, state_slot)
+    let dot_center_x = match state_slot {
+        Some(slot) => slot + animated_row_offset(expansion, handle_center_x, Some(slot)),
+        None => handle_center_x,
     };
     draw_inline_row(
         pixmap,
@@ -1653,9 +1759,21 @@ fn render_overlay(
         pill_y,
         pill_x,
         scale,
-        content_alpha,
-        row_offset,
+        expansion,
+        dot_center_x,
+        state_slot,
     );
+    if state_slot.is_none() && expansion <= 0.0 {
+        let dot = palette(&panel.style).dot;
+        draw_dot(
+            pixmap,
+            handle_center_x,
+            handle_center_y,
+            DOT_DIAMETER,
+            (dot.0, dot.1, dot.2, 255),
+            scale,
+        );
+    }
 }
 
 impl App {
@@ -1742,22 +1860,42 @@ impl App {
         }
     }
 
+    fn ensure_relative_pointer(&mut self, qh: &QueueHandle<Self>) {
+        if self.relative_pointer.is_some() {
+            return;
+        }
+        let relative = match (&self.relative_pointer_manager, &self.pointer) {
+            (Some(manager), Some(pointer)) => {
+                Some(manager.get_relative_pointer(pointer, qh, ()))
+            }
+            _ => None,
+        };
+        self.relative_pointer = relative;
+    }
+
     fn pointer_pressed(&mut self, button: u32) {
         if button != BTN_LEFT || self.drag.is_some() {
             return;
         }
         if self.layout.hit_rect.contains(self.pointer_pos) {
+            let mode = drag_mode(self.relative_pointer.is_some());
             self.drag = Some(DragState::begin(
                 self.pointer_pos,
                 self.committed_surface_pos,
                 self.anchor,
+                mode,
             ));
             self.debug_drag("press", Instant::now());
         }
     }
 
     fn pointer_moved(&mut self, qh: &QueueHandle<Self>) {
-        if self.drag.is_none() {
+        let Some(drag) = self.drag.as_ref() else {
+            return;
+        };
+        // Relative-pointer drags ignore absolute surface motion for the anchor
+        // so moving the surface cannot feed back into the input coordinate.
+        if drag.mode != DragMode::Absolute {
             return;
         }
         let now = Instant::now();
@@ -1781,6 +1919,27 @@ impl App {
             self.sync_layout(qh, now);
             self.needs_redraw = true;
         }
+    }
+
+    fn relative_motion(&mut self, qh: &QueueHandle<Self>, dx: f64, dy: f64) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        if drag.mode != DragMode::Relative {
+            return;
+        }
+        let now = Instant::now();
+        let handle_size = (self.layout.handle_rect.width, self.layout.handle_rect.height);
+        let new_anchor = drag.relative_motion(dx, dy, handle_size, self.output_size);
+        let moved = drag.moved;
+        if moved && new_anchor != self.anchor {
+            self.anchor = new_anchor;
+            self.preferred_anchor = new_anchor;
+            self.anchor_explicit = true;
+            self.sync_layout(qh, now);
+            self.needs_redraw = true;
+        }
+        self.debug_drag("motion", now);
     }
 
     fn pointer_released(&mut self, button: u32) {
@@ -1814,8 +1973,21 @@ impl App {
             }
         }
         self.last_drag_log = Some(now);
+        let (mode, relative_dx, relative_dy) = match &self.drag {
+            Some(drag) => (
+                match drag.mode {
+                    DragMode::Relative => "relative",
+                    DragMode::Absolute => "fallback-absolute",
+                },
+                drag.relative_dx,
+                drag.relative_dy,
+            ),
+            None => ("none", 0.0, 0.0),
+        };
         eprintln!(
-            "sttpipe overlay: drag {event} pointer_local=({:.2},{:.2}) committed_surface_pos=({},{}) anchor=({},{}) output_logical={}x{} scale={}",
+            "sttpipe overlay: drag {event} mode={mode} relative_delta=({:.2},{:.2}) pointer_local=({:.2},{:.2}) committed_surface_pos=({},{}) anchor=({},{}) output_logical={}x{} scale={}",
+            relative_dx,
+            relative_dy,
             self.pointer_pos.0,
             self.pointer_pos.1,
             self.committed_surface_pos.0,
@@ -1925,6 +2097,16 @@ pub fn run(config: &Config) -> Result<(), String> {
         .map_err(|error| format!("Wayland layer shell (wlr-layer-shell) is unavailable: {error}"))?;
     let output_state = OutputState::new(&globals, &qh);
     let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=8, GlobalData).ok();
+    let relative_pointer_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1> =
+        globals.bind(&qh, 1..=1, GlobalData).ok();
+    debug_log(
+        debug,
+        if relative_pointer_manager.is_some() {
+            "relative pointer manager bound"
+        } else {
+            "relative pointer manager unavailable; using absolute drag fallback"
+        },
+    );
     debug_log(debug, "Wayland globals bound");
 
     let surface = compositor.create_surface(&qh, ());
@@ -2016,6 +2198,8 @@ pub fn run(config: &Config) -> Result<(), String> {
         closed: false,
         _seat: seat,
         pointer: None,
+        relative_pointer_manager,
+        relative_pointer: None,
         pointer_pos: (0.0, 0.0),
         drag: None,
         preferred_anchor,
@@ -2242,6 +2426,144 @@ mod tests {
             speech[1] > 180 && speech[0] < 160,
             "speech light should be green: {speech:?}"
         );
+    }
+
+    #[test]
+    fn collapsed_dot_has_dark_background_and_gray_inner_dot() {
+        let fonts = OverlayFonts::load().unwrap();
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "idle",
+            "tag": null,
+            "input_level": 0.0,
+            "display": {}
+        }));
+        let items = parse_overlay_items(&["state".to_string()]).items;
+        let panel = build_panel(&snapshot, &items);
+        let row_width = inline_row_width(&fonts.ui, &panel.items);
+        let layout = layout_overlay(
+            (100, 100),
+            (4000, 4000),
+            OverlayForm::Dot,
+            row_width,
+            false,
+        );
+        assert_eq!(layout.handle_rect.width, HANDLE_HIT_SIZE);
+        let (width, height) = layout.surface_size;
+        let mut pixmap = Pixmap::new(width, height).unwrap();
+        render_overlay(
+            &mut pixmap,
+            &fonts,
+            &panel,
+            None,
+            OverlayForm::Dot,
+            &layout,
+            1.0,
+            0.0,
+        );
+        let cx = (layout.handle_rect.x + layout.handle_rect.width / 2) as u32;
+        let cy = (layout.handle_rect.y + layout.handle_rect.height / 2) as u32;
+        let center = pixel(&pixmap, cx, cy);
+        assert!(
+            center[0] > 80
+                && center[0] < 140
+                && center[1] > 90
+                && center[1] < 140
+                && center[2] > 100
+                && center[2] < 160
+                && center[3] > 240,
+            "inner dot should be opaque gray: {center:?}"
+        );
+        let ring = pixel(&pixmap, cx + 7, cy);
+        assert!(
+            ring[0] < 60 && ring[1] < 60 && ring[2] < 60 && ring[3] > 200,
+            "dot background should be opaque dark pill colour: {ring:?}"
+        );
+    }
+
+    #[test]
+    fn item_reveal_never_lets_later_items_lead_and_reverses_on_close() {
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.5,
+            "display": {"silence.speaking": {"type": "light", "on": true}}
+        }));
+        assert!(snapshot.connected);
+        let items = parse_overlay_items(&[
+            "state".to_string(),
+            "tag".to_string(),
+            "silence.speaking".to_string(),
+        ])
+        .items;
+        let panel = build_panel(&snapshot, &items);
+        assert_eq!(panel.items.len(), 3);
+        assert!(matches!(
+            panel.items.last(),
+            Some(InlineItem::Plugin {
+                primitive: DisplayPrimitive::Light(_),
+                ..
+            })
+        ));
+        let ranks = inline_item_ranks(&panel.items);
+        assert_eq!(ranks, vec![0, 1, 2]);
+        let progress = |expansion: f32| -> Vec<f32> {
+            panel
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, _)| item_reveal_progress(expansion, ranks[index], panel.items.len()))
+                .collect()
+        };
+        let mut saw_strict_order = false;
+        for step in 0..=100 {
+            let expansion = step as f32 / 100.0;
+            let p = progress(expansion);
+            for index in 1..p.len() {
+                assert!(
+                    p[index] <= p[index - 1] + 1e-6,
+                    "later item led earlier item at expansion {expansion}: {p:?}"
+                );
+            }
+            if p[0] > p[1] + 0.01 && p[1] > p[2] + 0.01 {
+                saw_strict_order = true;
+            }
+        }
+        assert!(saw_strict_order, "items should reveal with a strict stagger");
+
+        // Closing walks expansion back down; the silence light retracts before
+        // the earlier state text reappears.
+        let closing = progress(0.2);
+        assert!(
+            closing[0] > 0.0 && closing[2] == 0.0,
+            "silence light should retract before state text: {closing:?}"
+        );
+        let mut onset: Vec<Option<f32>> = vec![None; 3];
+        for step in (0..=100).rev() {
+            let expansion = step as f32 / 100.0;
+            let p = progress(expansion);
+            for index in 0..3 {
+                if p[index] > 1e-6 {
+                    onset[index] = Some(expansion);
+                }
+            }
+        }
+        let onset: Vec<f32> = onset.into_iter().map(|value| value.unwrap()).collect();
+        assert!(
+            onset[0] < onset[1] && onset[1] < onset[2],
+            "close order should reverse open onset: {onset:?}"
+        );
+
+        // Semantic priority wins even when tag is configured before state.
+        let reordered = parse_overlay_items(&[
+            "tag".to_string(),
+            "state".to_string(),
+            "silence.speaking".to_string(),
+        ])
+        .items;
+        let reordered_panel = build_panel(&snapshot, &reordered);
+        assert_eq!(inline_item_ranks(&reordered_panel.items), vec![1, 0, 2]);
     }
 
     #[test]
@@ -2874,7 +3196,7 @@ mod tests {
     fn drag_click_without_movement_does_nothing() {
         let handle = (40, 28);
         let output = (800, 600);
-        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100));
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Absolute);
         let anchor = drag.motion((12.0, 11.0), (100, 100), handle, output);
         assert_eq!(anchor, (100, 100));
         assert_eq!(drag.finish(anchor), None);
@@ -2884,12 +3206,12 @@ mod tests {
     fn drag_motion_past_threshold_updates_and_clamps_anchor() {
         let handle = (40, 28);
         let output = (800, 600);
-        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100));
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Absolute);
         let anchor = drag.motion((30.0, 25.0), (100, 100), handle, output);
         assert_eq!(anchor, (120, 115));
         assert_eq!(drag.finish(anchor), Some((120, 115)));
 
-        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100));
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Absolute);
         let anchor = drag.motion((1000.0, 600.0), (100, 100), handle, output);
         assert_eq!(anchor, (780, 586));
         let anchor = drag.motion((-200.0, -200.0), (100, 100), handle, output);
@@ -2900,10 +3222,85 @@ mod tests {
     fn drag_accounts_for_surface_movement_during_commits() {
         let handle = (40, 28);
         let output = (800, 600);
-        let mut drag = DragState::begin((10.0, 10.0), (90, 90), (100, 100));
+        let mut drag = DragState::begin((10.0, 10.0), (90, 90), (100, 100), DragMode::Absolute);
         // Surface moved by 20px with the pointer, local coordinate is unchanged.
         let anchor = drag.motion((10.0, 10.0), (110, 90), handle, output);
         assert_eq!(anchor, (120, 100));
+    }
+
+    #[test]
+    fn drag_mode_uses_relative_when_available_and_falls_back_otherwise() {
+        assert_eq!(drag_mode(true), DragMode::Relative);
+        assert_eq!(drag_mode(false), DragMode::Absolute);
+
+        let handle = (40, 28);
+        let output = (800, 600);
+        let mut relative = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Relative);
+        // Absolute pointer motion must not move a relative drag.
+        let anchor = relative.motion((30.0, 25.0), (120, 120), handle, output);
+        assert_eq!(anchor, (100, 100));
+        assert_eq!(relative.finish(anchor), None);
+
+        let mut absolute = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Absolute);
+        // Relative motion must not move an absolute fallback drag.
+        let anchor = absolute.relative_motion(20.0, 15.0, handle, output);
+        assert_eq!(anchor, (100, 100));
+        assert_eq!(absolute.finish(anchor), None);
+    }
+
+    #[test]
+    fn relative_drag_accumulates_and_clamps() {
+        let handle = (40, 28);
+        let output = (800, 600);
+
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Relative);
+        let anchor = drag.relative_motion(3.0, 1.0, handle, output);
+        assert_eq!(anchor, (103, 101));
+        let anchor = drag.relative_motion(-1.0, 2.0, handle, output);
+        assert_eq!(anchor, (102, 103));
+        assert_eq!(drag.finish(anchor), Some((102, 103)));
+
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Relative);
+        let anchor = drag.relative_motion(5000.0, 5000.0, handle, output);
+        assert_eq!(anchor, (780, 586));
+        // Returning to the start recovers the original anchor (no clamping drift).
+        let anchor = drag.relative_motion(-5000.0, -5000.0, handle, output);
+        assert_eq!(anchor, (100, 100));
+
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Relative);
+        let anchor = drag.relative_motion(-5000.0, -5000.0, handle, output);
+        assert_eq!(anchor, (20, 14));
+    }
+
+    #[test]
+    fn relative_drag_threshold_uses_accumulated_motion() {
+        let handle = (40, 28);
+        let output = (800, 600);
+        let mut drag = DragState::begin((10.0, 10.0), (100, 100), (100, 100), DragMode::Relative);
+        let anchor = drag.relative_motion(1.5, 0.5, handle, output);
+        assert_eq!(anchor, (100, 100));
+        assert_eq!(drag.finish(anchor), None);
+        // Still within the threshold when accumulated.
+        let anchor = drag.relative_motion(1.0, 0.5, handle, output);
+        assert_eq!(anchor, (100, 100));
+        assert_eq!(drag.finish(anchor), None);
+        // Accumulated 3.5, 1.5 crosses the threshold and keeps the full offset.
+        let anchor = drag.relative_motion(1.0, 0.5, handle, output);
+        assert_eq!(anchor, (104, 102));
+        assert_eq!(drag.finish(anchor), Some((104, 102)));
+    }
+
+    #[test]
+    fn relative_drag_surface_motion_does_not_feed_back_into_anchor() {
+        let handle = (40, 28);
+        let output = (800, 600);
+        let mut drag = DragState::begin((10.0, 10.0), (90, 90), (100, 100), DragMode::Relative);
+        // The surface moved with the pointer after commit, but relative deltas
+        // are the sole source of anchor movement so it is applied only once.
+        assert_eq!(drag.motion((10.0, 10.0), (140, 110), handle, output), (100, 100));
+        let anchor = drag.relative_motion(20.0, 0.0, handle, output);
+        assert_eq!(anchor, (120, 100));
+        assert_eq!(drag.finish(anchor), Some((120, 100)));
     }
 
     #[test]
