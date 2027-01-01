@@ -99,6 +99,7 @@ impl CoreEngine {
                 final_timings,
             });
             inner.ending = false;
+            inner.finalizing = false;
             inner.capturing = false;
             inner.state = SessionState::Idle;
             events.push(EngineEvent::SessionState {

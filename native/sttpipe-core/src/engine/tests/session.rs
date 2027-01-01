@@ -167,11 +167,10 @@ fn stop_session_times_out_and_returns_to_idle_when_final_never_arrives() {
     let before_stop = h.sink.events().len();
     h.engine.stop_session();
     assert_eq!(h.engine.session_state(), SessionState::Recording);
-
-    let deadline = std::time::Instant::now() + STOP_TIMEOUT + Duration::from_secs(2);
-    while h.engine.session_state() != SessionState::Idle && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    h.engine.handle_stop_timeout(0);
+    assert_eq!(h.engine.session_state(), SessionState::Recording);
+    h.stt.finalizing(0);
+    h.engine.handle_stop_timeout(0);
     assert_eq!(h.engine.session_state(), SessionState::Idle);
     let events = h.sink.events();
     let terminal = &events[before_stop..];
@@ -195,6 +194,44 @@ fn stop_session_times_out_and_returns_to_idle_when_final_never_arrives() {
     h.engine.start_session().unwrap();
     assert_eq!(h.engine.session_state(), SessionState::Recording);
     h.engine.close();
+}
+
+#[test]
+fn stop_before_first_token_ignores_start_until_final_arrives() {
+    let h = harness();
+    h.engine.start_session().unwrap();
+    h.engine.stop_session();
+    assert_eq!(h.engine.session_state(), SessionState::Recording);
+    let calls = h.stt.calls().len();
+    h.engine.start_session().unwrap();
+    assert_eq!(h.engine.session_state(), SessionState::Recording);
+    assert_eq!(h.stt.calls().len(), calls);
+    assert_eq!(h.capture.starts(), 1);
+    h.engine.handle_stop_timeout(0);
+    assert_eq!(h.engine.session_state(), SessionState::Recording);
+    h.stt.finalizing(0);
+    h.stt.final_stream(0, "early", vec![]);
+    assert_eq!(h.engine.session_state(), SessionState::Idle);
+    assert!(h.sink.events().iter().any(|event| matches!(
+        event,
+        EngineEvent::Tokens { committed, .. } if committed == "early"
+    )));
+}
+
+#[test]
+fn stale_timeout_after_new_session_is_ignored() {
+    let h = harness();
+    h.engine.start_session().unwrap();
+    h.engine.stop_session();
+    h.stt.finalizing(0);
+    h.engine.handle_stop_timeout(0);
+    assert_eq!(h.engine.session_state(), SessionState::Idle);
+    h.engine.start_session().unwrap();
+    assert_eq!(h.engine.session_state(), SessionState::Recording);
+    let before = h.sink.events().len();
+    h.engine.handle_stop_timeout(0);
+    assert_eq!(h.engine.session_state(), SessionState::Recording);
+    assert_eq!(h.sink.events().len(), before);
 }
 
 #[test]

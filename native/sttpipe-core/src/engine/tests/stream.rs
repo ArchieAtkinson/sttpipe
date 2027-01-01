@@ -197,6 +197,9 @@ fn final_and_timeout_race_only_settles_once() {
     timed_out.capture.emit_samples(0.0, 1280);
     timed_out.engine.stop_session();
     timed_out.engine.handle_stop_timeout(0);
+    assert_eq!(timed_out.engine.session_state(), SessionState::Recording);
+    timed_out.stt.finalizing(0);
+    timed_out.engine.handle_stop_timeout(0);
     assert_eq!(timed_out.engine.session_state(), SessionState::Idle);
     assert!(timed_out.sink.events().iter().any(|event| matches!(
         event,

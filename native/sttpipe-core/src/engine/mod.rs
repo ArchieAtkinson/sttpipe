@@ -18,7 +18,7 @@ use std::time::Duration;
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub const CLOSED_ERROR: &str = "engine is closed";
-pub const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -78,6 +78,7 @@ struct Inner {
     sample: i64,
     capturing: bool,
     ending: bool,
+    finalizing: bool,
     stream_id: u64,
     next_stream_id: u64,
     token_builder: TokenBuilder,
@@ -126,6 +127,7 @@ impl CoreEngine {
                 sample: 0,
                 capturing: false,
                 ending: false,
+                finalizing: false,
                 stream_id: 0,
                 next_stream_id: 0,
                 token_builder: TokenBuilder::new(0),
@@ -197,6 +199,12 @@ impl CoreEngine {
                 engine.handle_update(stream, committed, tentative, tokens);
             }
         });
+        let finalizing_engine = weak.clone();
+        let on_finalizing = Arc::new(move |stream| {
+            if let Some(engine) = finalizing_engine.upgrade() {
+                engine.handle_finalizing(stream);
+            }
+        });
         let final_engine = weak.clone();
         let on_final = Arc::new(move |stream, text, tokens| {
             if let Some(engine) = final_engine.upgrade() {
@@ -217,6 +225,7 @@ impl CoreEngine {
         }));
         SttCallbacks {
             on_update,
+            on_finalizing,
             on_final,
             on_error,
             on_ready,
@@ -289,6 +298,7 @@ impl CoreEngine {
             }
             inner.capturing = false;
             inner.ending = true;
+            inner.finalizing = false;
             let stream = inner.stream_id;
             let feed = std::mem::take(&mut inner.feed_buffer);
             if !feed.is_empty() {
@@ -312,19 +322,6 @@ impl CoreEngine {
             }
             stt.backend.end(stream);
         }
-        let still_ending = {
-            let inner = lock(&self.inner);
-            inner.ending && inner.stream_id == stream
-        };
-        if still_ending {
-            let weak = lock(&self.self_ref).clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(STOP_TIMEOUT);
-                if let Some(engine) = weak.upgrade() {
-                    engine.handle_stop_timeout(stream);
-                }
-            });
-        }
     }
 
     /// Immediately abort the active session without waiting for an STT final.
@@ -337,6 +334,7 @@ impl CoreEngine {
             }
             inner.capturing = false;
             inner.ending = false;
+            inner.finalizing = false;
             inner.feed_buffer.clear();
             inner.state = SessionState::Idle;
             let at = inner.sample;
@@ -365,6 +363,7 @@ impl CoreEngine {
             inner.closed = true;
             inner.capturing = false;
             inner.ending = false;
+            inner.finalizing = false;
             inner.state = SessionState::Idle;
         }
         lock(&self.capture).stop();

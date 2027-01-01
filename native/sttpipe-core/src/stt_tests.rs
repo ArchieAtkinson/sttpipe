@@ -107,6 +107,7 @@ fn stt_process_roundtrip_and_base64_audio() {
                     .push((segment, committed, tentative, tokens));
             })
         },
+        on_finalizing: Arc::new(|_| {}),
         on_final: {
             let finals = finals.clone();
             let done_tx = done_tx.clone();
@@ -185,6 +186,7 @@ fn missing_tokens_yields_empty_list() {
                     .push((segment, committed, tentative, tokens));
             })
         },
+        on_finalizing: Arc::new(|_| {}),
         on_final: {
             let finals = finals.clone();
             let done_tx = done_tx.clone();
@@ -225,6 +227,7 @@ fn error_callbacks(errors: Arc<Mutex<Vec<String>>>) -> (SttCallbacks, mpsc::Rece
     let (tx, rx) = mpsc::channel();
     let callbacks = SttCallbacks {
         on_update: Arc::new(|_, _, _, _| {}),
+        on_finalizing: Arc::new(|_| {}),
         on_final: Arc::new(|_, _, _| {}),
         on_error: {
             let tx = tx.clone();

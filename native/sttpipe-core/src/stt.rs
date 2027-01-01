@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct SttCallbacks {
     pub on_update: Arc<dyn Fn(u64, String, String, Vec<SttToken>) + Send + Sync>,
+    pub on_finalizing: Arc<dyn Fn(u64) + Send + Sync>,
     pub on_final: Arc<dyn Fn(u64, String, Vec<SttToken>) + Send + Sync>,
     pub on_error: Arc<dyn Fn(String) + Send + Sync>,
     pub on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -321,6 +322,13 @@ fn dispatch_event(event: &Value, callbacks: &SttCallbacks) -> Result<Option<Stri
             let tentative = json_text(event.get("tentative"), "");
             let tokens = parse_tokens(event)?;
             (callbacks.on_update)(segment, committed, tentative, tokens);
+        }
+        Some("finalizing") => {
+            let segment = event
+                .get("segment")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "bad stt event: finalizing missing segment".to_string())?;
+            (callbacks.on_finalizing)(segment);
         }
         Some("final") => {
             let segment = event

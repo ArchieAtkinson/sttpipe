@@ -209,6 +209,10 @@ impl FakeStt {
         (self.callbacks().on_final)(stream, text.to_string(), tokens);
     }
 
+    fn finalizing(&self, stream: u64) {
+        (self.callbacks().on_finalizing)(stream);
+    }
+
     fn error(&self, message: &str) {
         (self.callbacks().on_error)(message.to_string());
     }
@@ -244,6 +248,7 @@ impl SttBackend for FakeStt {
         };
         if let Some(text) = final_text {
             let callbacks = self.callbacks();
+            (callbacks.on_finalizing)(stream);
             (callbacks.on_final)(stream, text, Vec::new());
         }
     }

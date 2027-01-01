@@ -18,6 +18,7 @@ impl CoreEngine {
             inner.raw_fed.clear();
             inner.token_builder = TokenBuilder::new(0);
             inner.ending = false;
+            inner.finalizing = false;
             inner.state = SessionState::Recording;
             inner.capturing = true;
         }
@@ -45,12 +46,35 @@ impl CoreEngine {
         Ok(())
     }
 
+    pub(super) fn handle_finalizing(&self, stream: u64) {
+        {
+            let mut inner = lock(&self.inner);
+            if inner.closed
+                || inner.state != SessionState::Recording
+                || !inner.ending
+                || inner.finalizing
+                || inner.stream_id != stream
+            {
+                return;
+            }
+            inner.finalizing = true;
+        }
+        let weak = lock(&self.self_ref).clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(STOP_TIMEOUT);
+            if let Some(engine) = weak.upgrade() {
+                engine.handle_stop_timeout(stream);
+            }
+        });
+    }
+
     pub(super) fn handle_stop_timeout(&self, stream: u64) {
         let events = {
             let mut inner = lock(&self.inner);
             if inner.closed
                 || inner.state != SessionState::Recording
                 || !inner.ending
+                || !inner.finalizing
                 || inner.stream_id != stream
             {
                 return;
@@ -58,6 +82,7 @@ impl CoreEngine {
             let message = "stt final timed out".to_string();
             inner.stt_error = Some(message.clone());
             inner.ending = false;
+            inner.finalizing = false;
             inner.capturing = false;
             inner.feed_buffer.clear();
             inner.state = SessionState::Idle;
@@ -139,6 +164,7 @@ impl CoreEngine {
             let mut inner = lock(&self.inner);
             inner.capturing = false;
             inner.ending = false;
+            inner.finalizing = false;
             inner.state = SessionState::Idle;
             inner.sample
         };
@@ -172,6 +198,7 @@ impl CoreEngine {
             let mut inner = lock(&self.inner);
             inner.capturing = false;
             inner.ending = false;
+            inner.finalizing = false;
             inner.state = SessionState::Idle;
             inner.feed_buffer.clear();
             let at = inner.sample;

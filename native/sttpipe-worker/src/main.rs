@@ -51,6 +51,9 @@ enum Event {
         tentative: String,
         tokens: Vec<TokenRow>,
     },
+    Finalizing {
+        segment: u64,
+    },
     Final {
         segment: u64,
         text: String,
@@ -235,6 +238,12 @@ fn serve_stream(
                         "end for segment {segment} while serving segment {segment_id}"
                     ));
                 }
+                emit(
+                    out,
+                    &Event::Finalizing {
+                        segment: segment_id,
+                    },
+                )?;
                 stream.finalize().map_err(|e| e.to_string())?;
                 let text = stream.text();
                 let tokens = stream_tokens(stream);
