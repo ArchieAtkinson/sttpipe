@@ -3,4 +3,5 @@
 pub mod editor;
 pub mod export;
 pub mod frame;
+pub mod keybinds;
 pub mod scenario;

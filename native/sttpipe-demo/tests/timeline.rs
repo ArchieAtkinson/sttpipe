@@ -1,12 +1,16 @@
 use sttpipe_demo::scenario::Timeline;
 
 fn timeline(events: &str) -> Timeline {
+    timeline_for(events, 1000)
+}
+
+fn timeline_for(events: &str, duration_ms: u64) -> Timeline {
     let json = format!(
         r##"{{
             "width": 640,
             "height": 360,
             "fps": 10,
-            "duration_ms": 1000,
+            "duration_ms": {duration_ms},
             "editor": {{"filename": "notes.md", "text": "# Notes\n\n"}},
             "events": {events}
         }}"##
@@ -88,6 +92,87 @@ fn frames_cover_the_scenario_duration() {
     .unwrap();
     assert_eq!(odd.frame_count(), 11);
     assert_eq!(odd.frame_time_ms(10), 1000);
+}
+
+#[test]
+fn standard_keys_are_reported_while_they_are_highlighted() {
+    let timeline = timeline(
+        r##"[
+            {"at_ms": 100, "kind": "tag", "tag": "prose", "key": "Mod+1"},
+            {"at_ms": 200, "kind": "state", "state": "recording", "key": "Mod+A"}
+        ]"##,
+    );
+
+    assert_eq!(timeline.state_at(99).pressed_key, None);
+    assert_eq!(timeline.state_at(100).pressed_key.as_deref(), Some("Mod+1"));
+    assert_eq!(timeline.state_at(199).pressed_key.as_deref(), Some("Mod+1"));
+    assert_eq!(timeline.state_at(200).pressed_key.as_deref(), Some("Mod+A"));
+    assert_eq!(timeline.state_at(649).pressed_key.as_deref(), Some("Mod+A"));
+    assert_eq!(timeline.state_at(650).pressed_key, None);
+}
+
+#[test]
+fn draft_text_stays_in_the_overlay_until_it_is_accepted() {
+    let timeline = timeline_for(
+        r##"[
+            {"at_ms": 0, "kind": "tag", "tag": "prose"},
+            {"at_ms": 100, "kind": "state", "state": "recording", "key": "Mod+A"},
+            {"at_ms": 200, "kind": "draft_type", "over_ms": 400, "zone": "preview", "text": "hello"},
+            {"at_ms": 700, "kind": "draft_commit", "suffix": "\n\n", "key": "Mod+Return"},
+            {"at_ms": 800, "kind": "draft_type", "over_ms": 200, "zone": "tentative", "text": "world"},
+            {"at_ms": 1100, "kind": "draft_accept", "key": "Mod+A"},
+            {"at_ms": 1100, "kind": "state", "state": "idle", "key": "Mod+A"}
+        ]"##,
+        1300,
+    );
+
+    assert!(timeline.uses_draft());
+
+    let recording = timeline.state_at(100);
+    assert!(recording.recording);
+    assert!(recording.draft.is_empty());
+    assert_eq!(recording.text, "# Notes\n\n");
+
+    let preview = timeline.state_at(400);
+    assert_eq!(preview.draft.preview, "he");
+    assert_eq!(preview.text, "# Notes\n\n");
+
+    let committed = timeline.state_at(750);
+    assert_eq!(committed.draft.text, "hello\n\n");
+    assert!(committed.draft.preview.is_empty());
+
+    let tentative = timeline.state_at(900);
+    assert_eq!(tentative.draft.text, "hello\n\n");
+    assert_eq!(tentative.draft.tentative, "wo");
+    assert!(tentative.recording);
+    assert_eq!(tentative.text, "# Notes\n\n");
+
+    let accepted = timeline.state_at(1100);
+    assert!(!accepted.recording);
+    assert!(accepted.draft.is_empty());
+    assert_eq!(accepted.text, "# Notes\n\nhello\n\nworld");
+}
+
+#[test]
+fn rejects_unknown_keybinds_and_draft_edits_during_typing() {
+    let error = Timeline::from_json(
+        r##"{"width": 640, "height": 360, "fps": 10, "duration_ms": 1000,
+            "editor": {"filename": "notes.md", "text": ""},
+            "events": [{"at_ms": 0, "kind": "tag", "tag": "prose", "key": "Mod+Z"}]}"##,
+    )
+    .unwrap_err();
+    assert!(error.contains("Mod+Z"), "{error}");
+
+    let error = Timeline::from_json(
+        r##"{"width": 640, "height": 360, "fps": 10, "duration_ms": 1000,
+            "editor": {"filename": "notes.md", "text": ""},
+            "events": [
+                {"at_ms": 0, "kind": "draft_type", "over_ms": 500, "zone": "preview", "text": "x"},
+                {"at_ms": 100, "kind": "draft_commit", "suffix": ""}
+            ]}"##,
+    )
+    .unwrap_err();
+    assert!(error.contains("overlap"), "{error}");
 }
 
 #[test]

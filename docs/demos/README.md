@@ -1,8 +1,8 @@
 # README demo GIFs
 
-These GIFs are scripted illustrations, not screen recordings. Each frame composites the real overlay drawing code from `sttpipe-overlay` with a simulated editor pane and typed text. They show how the UI looks and moves; they are not evidence that the daemon or Helix ran.
+These GIFs are rendered from scripted scenarios, not recorded from a desktop. Each frame composites the real overlay drawing code from `sttpipe-overlay` with a simulated editor pane, typed text and a keybind strip. The strip uses the standard keybinds and highlights the chord used at each step. The GIFs show how the UI looks and moves; they are not evidence that the daemon or Helix ran.
 
-Each GIF is generated from a JSON timeline in `native/sttpipe-demo/scenarios/`. Regenerate both from the repository root with:
+Each GIF is generated from a JSON timeline in `native/sttpipe-demo/scenarios/`. Regenerate them from the repository root with:
 
 ```sh
 just demos

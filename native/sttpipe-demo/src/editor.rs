@@ -1,7 +1,7 @@
 use fontdue::{Font, FontSettings};
 use tiny_skia::{Paint, Pixmap, Rect, Transform};
 
-const MONO_FONT: &[u8] = include_bytes!("../assets/LiberationMono-Regular.ttf");
+pub(crate) const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/LiberationMono-Regular.ttf");
 
 const CANVAS: [u8; 3] = [14, 16, 20];
 const PANE: [u8; 3] = [27, 30, 36];
@@ -118,7 +118,7 @@ pub struct EditorRenderer {
 
 impl EditorRenderer {
     pub fn load(title: &str) -> Result<Self, String> {
-        let font = Font::from_bytes(MONO_FONT, FontSettings::default())
+        let font = Font::from_bytes(MONO_FONT_BYTES, FontSettings::default())
             .map_err(|error| format!("failed to load embedded demo font: {error}"))?;
         let cell_width = font.metrics('M', FONT_PX).advance_width.ceil().max(1.0);
         Ok(Self {
@@ -269,7 +269,14 @@ impl EditorRenderer {
     }
 }
 
-fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, color: [u8; 3]) {
+pub(crate) fn fill_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: [u8; 3],
+) {
     let Some(rect) = Rect::from_xywh(x, y, width.max(0.0), height.max(0.0)) else {
         return;
     };
@@ -278,7 +285,7 @@ fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, color
     pixmap.fill_rect(rect, &paint, Transform::identity(), None);
 }
 
-fn draw_char(
+pub(crate) fn draw_char(
     pixmap: &mut Pixmap,
     font: &Font,
     character: char,

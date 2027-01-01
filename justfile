@@ -28,6 +28,7 @@ worker-vulkan:
 demos:
     cargo run --quiet -p sttpipe-demo --manifest-path {{manifest}} -- native/sttpipe-demo/scenarios/streaming-tags.json docs/demos/streaming-tags.gif
     cargo run --quiet -p sttpipe-demo --manifest-path {{manifest}} -- native/sttpipe-demo/scenarios/marker.json docs/demos/marker.gif
+    cargo run --quiet -p sttpipe-demo --manifest-path {{manifest}} -- native/sttpipe-demo/scenarios/draft-review.json docs/demos/draft-review.gif
 
 # Check formatting.
 fmt-check:

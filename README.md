@@ -6,7 +6,9 @@ Local streaming dictation for Wayland. sttpipe is a Rust daemon with a separate 
 
 Everything runs locally. There is no cloud service or LLM, and spoken commands are opt-in.
 
-![Scripted dictation streaming into an editor while the overlay shows the active tag](docs/demos/streaming-tags.gif)
+![Rendered dictation streaming into an editor while the overlay shows the active tag and the keybind strip highlights each chord](docs/demos/streaming-tags.gif)
+
+*Rendered from a scripted scenario, not a screen recording. The floating panel uses the real overlay renderer; the editor, typing and keybind strip are simulated.*
 
 ## Requirements
 
@@ -50,14 +52,16 @@ Add Niri binds (adjust the binary path; `serve` must be running). `session-toggl
 
 ```kdl
 binds {
-    Mod+Alt+1 { spawn "/path/to/sttpipe" "tag" "prose"; }
-    Mod+Alt+2 { spawn "/path/to/sttpipe" "tag" "comment"; }
-    Mod+Alt+3 { spawn "/path/to/sttpipe" "tag" "thought"; }
-    Mod+Alt+V { spawn "/path/to/sttpipe" "session-toggle"; }
-    Mod+Alt+Return { spawn "/path/to/sttpipe" "command" "end-paragraph"; }
-    Mod+Alt+M { spawn "/path/to/sttpipe" "command" "marker"; }
+    Mod+1 { spawn "/path/to/sttpipe" "tag" "prose"; }
+    Mod+2 { spawn "/path/to/sttpipe" "tag" "comment"; }
+    Mod+3 { spawn "/path/to/sttpipe" "tag" "thought"; }
+    Mod+A { spawn "/path/to/sttpipe" "session-toggle"; }
+    Mod+Return { spawn "/path/to/sttpipe" "command" "end-paragraph"; }
+    Mod+M { spawn "/path/to/sttpipe" "command" "marker"; }
 }
 ```
+
+These are the standard keybinds used by the rendered demos.
 
 Press the talk key to start capture, speak, and press it again to stop. While recording, tag changes, `end-paragraph`, `marker` and stop apply at the current capture sample, so audio before a boundary stays in the old segment and audio after it goes to the next one. Capture continues across boundaries.
 
@@ -97,9 +101,9 @@ The worker streams append-only `committed` text and volatile `tentative` text. W
 
 `command marker` asks `markdown` to allocate the next `[Mn]`, finish the current segment, type `[Mn] ` in Helix, then use `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode. The previous segment's text and tag are logged to `markers_path` (default `$XDG_STATE_HOME/sttpipe/markers.md`). Numbers continue from the highest number in the file. Recording continues under the same tag. Empty segments log `(no utterance)`. Format: `- [M<n>] YYYY-MM-DD HH:MM:SS [tag] — text`.
 
-![A marker inserted while dictation continues](docs/demos/marker.gif)
+![A rendered marker being inserted while dictation continues](docs/demos/marker.gif)
 
-The GIFs are scripted illustrations, not screen recordings: the floating panel uses the real overlay renderer, while the editor and typing are simulated. See [docs/demos/README.md](docs/demos/README.md) for regeneration.
+See [docs/demos/README.md](docs/demos/README.md) for how the rendered GIFs are generated.
 
 ### Cue tones
 
@@ -165,6 +169,8 @@ Unknown item names are skipped and logged once at startup. There is no styleshee
 ### Draft mode
 
 With `output_mode = "draft"`, tokens still pass through transformers, tags and boundaries while you speak, but formatted output is held in a draft buffer until accepted. The draft card is enabled automatically in this mode: the panel keeps its pill and shows a wider draft box below with finalized text, corrected committed text and the tentative tail. At segment end the final-pass text is used; the daemon logs `draft final pass: segment N streamed=... final=... changed=...`.
+
+![Rendered draft text reviewed in the overlay and accepted into the editor](docs/demos/draft-review.gif)
 
 Draft commands work through `sttpipe command <name>`:
 

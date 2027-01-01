@@ -1,5 +1,9 @@
 use serde::Deserialize;
 
+use crate::keybinds::is_standard_keybind;
+
+pub const KEY_HIGHLIGHT_MS: u64 = 450;
+
 #[derive(Debug, Clone)]
 pub struct Scenario {
     pub width: u32,
@@ -22,20 +26,59 @@ pub enum RunState {
     Recording,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftZone {
+    Preview,
+    Tentative,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DraftState {
+    pub text: String,
+    pub preview: String,
+    pub tentative: String,
+}
+
+impl DraftState {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.preview.trim().is_empty()
+            && self.tentative.trim().is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     Type {
         at_ms: u64,
         over_ms: u64,
         text: String,
+        key: Option<String>,
     },
     Tag {
         at_ms: u64,
         tag: String,
+        key: Option<String>,
     },
     State {
         at_ms: u64,
         state: RunState,
+        key: Option<String>,
+    },
+    DraftType {
+        at_ms: u64,
+        over_ms: u64,
+        text: String,
+        zone: DraftZone,
+    },
+    DraftCommit {
+        at_ms: u64,
+        suffix: String,
+        key: Option<String>,
+    },
+    DraftAccept {
+        at_ms: u64,
+        key: Option<String>,
     },
     Level {
         at_ms: u64,
@@ -49,7 +92,21 @@ impl Event {
             Event::Type { at_ms, .. }
             | Event::Tag { at_ms, .. }
             | Event::State { at_ms, .. }
+            | Event::DraftType { at_ms, .. }
+            | Event::DraftCommit { at_ms, .. }
+            | Event::DraftAccept { at_ms, .. }
             | Event::Level { at_ms, .. } => *at_ms,
+        }
+    }
+
+    fn key(&self) -> Option<&str> {
+        match self {
+            Event::Type { key, .. }
+            | Event::Tag { key, .. }
+            | Event::State { key, .. }
+            | Event::DraftCommit { key, .. }
+            | Event::DraftAccept { key, .. } => key.as_deref(),
+            Event::DraftType { .. } | Event::Level { .. } => None,
         }
     }
 }
@@ -81,6 +138,13 @@ enum RawRunState {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawDraftZone {
+    Preview,
+    Tentative,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEvent {
     kind: String,
@@ -90,6 +154,9 @@ struct RawEvent {
     tag: Option<String>,
     state: Option<RawRunState>,
     level: Option<f32>,
+    key: Option<String>,
+    suffix: Option<String>,
+    zone: Option<RawDraftZone>,
 }
 
 /// The editor and overlay inputs at one point in a demo timeline.
@@ -99,12 +166,15 @@ pub struct DemoState {
     pub tag: Option<String>,
     pub recording: bool,
     pub level: f32,
+    pub draft: DraftState,
+    pub pressed_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Timeline {
     scenario: Scenario,
     levels: Vec<(u64, f32)>,
+    uses_draft: bool,
 }
 
 impl Timeline {
@@ -139,7 +209,17 @@ impl Timeline {
                 _ => None,
             })
             .collect();
-        Ok(Self { scenario, levels })
+        let uses_draft = scenario.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::DraftType { .. } | Event::DraftCommit { .. } | Event::DraftAccept { .. }
+            )
+        });
+        Ok(Self {
+            scenario,
+            levels,
+            uses_draft,
+        })
     }
 
     pub fn with_dimensions(
@@ -161,6 +241,10 @@ impl Timeline {
         &self.scenario
     }
 
+    pub fn uses_draft(&self) -> bool {
+        self.uses_draft
+    }
+
     pub fn frame_count(&self) -> usize {
         let total = self.scenario.duration_ms as u128 * self.scenario.fps as u128;
         total.div_ceil(1000) as usize
@@ -174,31 +258,60 @@ impl Timeline {
         let mut text = self.scenario.editor.text.clone();
         let mut recording = false;
         let mut tag = None;
+        let mut draft = DraftState::default();
+        let mut pressed_key = None;
 
         for event in &self.scenario.events {
+            let at_ms = event.at_ms();
+            if let Some(key) = event.key() {
+                if time_ms >= at_ms && time_ms < at_ms.saturating_add(KEY_HIGHLIGHT_MS) {
+                    pressed_key = Some(key.to_string());
+                }
+            }
+            if time_ms < at_ms {
+                continue;
+            }
             match event {
                 Event::Type {
                     at_ms,
                     over_ms,
                     text: typed,
-                } if time_ms >= *at_ms => {
-                    let chars = typed.chars();
-                    let count = chars.clone().count();
-                    let shown = if time_ms >= at_ms + over_ms {
-                        count
-                    } else {
-                        let elapsed = time_ms - at_ms;
-                        (elapsed as u128 * count as u128 / *over_ms as u128) as usize
-                    };
-                    text.extend(chars.take(shown));
+                    ..
+                } => {
+                    text.push_str(&typed_prefix(typed, *at_ms, *over_ms, time_ms));
                 }
-                Event::Tag { at_ms, tag: value } if time_ms >= *at_ms => {
+                Event::Tag { tag: value, .. } => {
                     tag = Some(value.clone());
                 }
-                Event::State { at_ms, state } if time_ms >= *at_ms => {
+                Event::State { state, .. } => {
                     recording = *state == RunState::Recording;
                 }
-                _ => {}
+                Event::DraftType {
+                    at_ms,
+                    over_ms,
+                    text: typed,
+                    zone,
+                } => {
+                    let prefix = typed_prefix(typed, *at_ms, *over_ms, time_ms);
+                    match zone {
+                        DraftZone::Preview => draft.preview.push_str(&prefix),
+                        DraftZone::Tentative => draft.tentative.push_str(&prefix),
+                    }
+                }
+                Event::DraftCommit { suffix, .. } => {
+                    draft.text.push_str(&draft.preview);
+                    draft.preview.clear();
+                    draft.text.push_str(&draft.tentative);
+                    draft.tentative.clear();
+                    draft.text.push_str(suffix);
+                }
+                Event::DraftAccept { .. } => {
+                    text.push_str(&draft.text);
+                    text.push_str(&draft.preview);
+                    text.push_str(&draft.tentative);
+                    draft = DraftState::default();
+                }
+                Event::Level { .. } => {}
             }
         }
 
@@ -207,6 +320,8 @@ impl Timeline {
             tag,
             recording,
             level: self.level_at(time_ms),
+            draft,
+            pressed_key,
         }
     }
 
@@ -232,6 +347,28 @@ impl Timeline {
     }
 }
 
+fn typed_prefix(text: &str, at_ms: u64, over_ms: u64, time_ms: u64) -> String {
+    let chars = text.chars();
+    let count = chars.clone().count();
+    let shown = if time_ms >= at_ms + over_ms {
+        count
+    } else {
+        let elapsed = time_ms.saturating_sub(at_ms);
+        (elapsed as u128 * count as u128 / over_ms as u128) as usize
+    };
+    chars.take(shown).collect()
+}
+
+fn unexpected(at_ms: u64, kind: &str, fields: &[(&str, bool)]) -> Result<(), String> {
+    if let Some((name, _)) = fields.iter().find(|(_, present)| *present) {
+        Err(format!(
+            "invalid scenario: {kind} event at {at_ms} ms has an unexpected field `{name}`"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 impl RawEvent {
     fn into_event(self) -> Result<Event, String> {
         let RawEvent {
@@ -242,14 +379,23 @@ impl RawEvent {
             tag,
             state,
             level,
+            key,
+            suffix,
+            zone,
         } = self;
         match kind.as_str() {
             "type" => {
-                if tag.is_some() || state.is_some() || level.is_some() {
-                    return Err(format!(
-                        "invalid scenario: type event at {at_ms} ms has an unexpected field"
-                    ));
-                }
+                unexpected(
+                    at_ms,
+                    "type",
+                    &[
+                        ("tag", tag.is_some()),
+                        ("state", state.is_some()),
+                        ("level", level.is_some()),
+                        ("suffix", suffix.is_some()),
+                        ("zone", zone.is_some()),
+                    ],
+                )?;
                 let over_ms = over_ms.ok_or_else(|| {
                     format!("invalid scenario: type event at {at_ms} ms is missing over_ms")
                 })?;
@@ -260,25 +406,40 @@ impl RawEvent {
                     at_ms,
                     over_ms,
                     text,
+                    key,
                 })
             }
             "tag" => {
-                if over_ms.is_some() || text.is_some() || state.is_some() || level.is_some() {
-                    return Err(format!(
-                        "invalid scenario: tag event at {at_ms} ms has an unexpected field"
-                    ));
-                }
+                unexpected(
+                    at_ms,
+                    "tag",
+                    &[
+                        ("over_ms", over_ms.is_some()),
+                        ("text", text.is_some()),
+                        ("state", state.is_some()),
+                        ("level", level.is_some()),
+                        ("suffix", suffix.is_some()),
+                        ("zone", zone.is_some()),
+                    ],
+                )?;
                 let tag = tag.ok_or_else(|| {
                     format!("invalid scenario: tag event at {at_ms} ms is missing tag")
                 })?;
-                Ok(Event::Tag { at_ms, tag })
+                Ok(Event::Tag { at_ms, tag, key })
             }
             "state" => {
-                if over_ms.is_some() || text.is_some() || tag.is_some() || level.is_some() {
-                    return Err(format!(
-                        "invalid scenario: state event at {at_ms} ms has an unexpected field"
-                    ));
-                }
+                unexpected(
+                    at_ms,
+                    "state",
+                    &[
+                        ("over_ms", over_ms.is_some()),
+                        ("text", text.is_some()),
+                        ("tag", tag.is_some()),
+                        ("level", level.is_some()),
+                        ("suffix", suffix.is_some()),
+                        ("zone", zone.is_some()),
+                    ],
+                )?;
                 let state = state.ok_or_else(|| {
                     format!("invalid scenario: state event at {at_ms} ms is missing state")
                 })?;
@@ -288,18 +449,93 @@ impl RawEvent {
                         RawRunState::Idle => RunState::Idle,
                         RawRunState::Recording => RunState::Recording,
                     },
+                    key,
                 })
             }
             "level" => {
-                if over_ms.is_some() || text.is_some() || tag.is_some() || state.is_some() {
-                    return Err(format!(
-                        "invalid scenario: level event at {at_ms} ms has an unexpected field"
-                    ));
-                }
+                unexpected(
+                    at_ms,
+                    "level",
+                    &[
+                        ("over_ms", over_ms.is_some()),
+                        ("text", text.is_some()),
+                        ("tag", tag.is_some()),
+                        ("state", state.is_some()),
+                        ("key", key.is_some()),
+                        ("suffix", suffix.is_some()),
+                        ("zone", zone.is_some()),
+                    ],
+                )?;
                 let level = level.ok_or_else(|| {
                     format!("invalid scenario: level event at {at_ms} ms is missing level")
                 })?;
                 Ok(Event::Level { at_ms, level })
+            }
+            "draft_type" => {
+                unexpected(
+                    at_ms,
+                    "draft_type",
+                    &[
+                        ("tag", tag.is_some()),
+                        ("state", state.is_some()),
+                        ("level", level.is_some()),
+                        ("key", key.is_some()),
+                        ("suffix", suffix.is_some()),
+                    ],
+                )?;
+                let over_ms = over_ms.ok_or_else(|| {
+                    format!("invalid scenario: draft_type event at {at_ms} ms is missing over_ms")
+                })?;
+                let text = text.ok_or_else(|| {
+                    format!("invalid scenario: draft_type event at {at_ms} ms is missing text")
+                })?;
+                let zone = zone.ok_or_else(|| {
+                    format!("invalid scenario: draft_type event at {at_ms} ms is missing zone")
+                })?;
+                Ok(Event::DraftType {
+                    at_ms,
+                    over_ms,
+                    text,
+                    zone: match zone {
+                        RawDraftZone::Preview => DraftZone::Preview,
+                        RawDraftZone::Tentative => DraftZone::Tentative,
+                    },
+                })
+            }
+            "draft_commit" => {
+                unexpected(
+                    at_ms,
+                    "draft_commit",
+                    &[
+                        ("over_ms", over_ms.is_some()),
+                        ("text", text.is_some()),
+                        ("tag", tag.is_some()),
+                        ("state", state.is_some()),
+                        ("level", level.is_some()),
+                        ("zone", zone.is_some()),
+                    ],
+                )?;
+                Ok(Event::DraftCommit {
+                    at_ms,
+                    suffix: suffix.unwrap_or_default(),
+                    key,
+                })
+            }
+            "draft_accept" => {
+                unexpected(
+                    at_ms,
+                    "draft_accept",
+                    &[
+                        ("over_ms", over_ms.is_some()),
+                        ("text", text.is_some()),
+                        ("tag", tag.is_some()),
+                        ("state", state.is_some()),
+                        ("level", level.is_some()),
+                        ("suffix", suffix.is_some()),
+                        ("zone", zone.is_some()),
+                    ],
+                )?;
+                Ok(Event::DraftAccept { at_ms, key })
             }
             other => Err(format!(
                 "invalid scenario: unknown event kind `{other}` at {at_ms} ms"
@@ -342,37 +578,49 @@ fn validate(scenario: &Scenario) -> Result<(), String> {
         }
         previous_at = Some(at);
 
+        if let Some(key) = event.key() {
+            if !is_standard_keybind(key) {
+                return Err(format!(
+                    "unknown keybind `{key}` at {at} ms; expected one of Mod+1, Mod+2, Mod+3, Mod+A, Mod+Return or Mod+M"
+                ));
+            }
+        }
+
         match event {
             Event::Type {
                 over_ms,
                 text,
                 at_ms,
+                ..
+            }
+            | Event::DraftType {
+                over_ms,
+                text,
+                at_ms,
+                ..
             } => {
-                if text.is_empty() {
-                    return Err(format!("type event at {at_ms} ms has no text"));
-                }
-                if *over_ms == 0 {
-                    return Err(format!(
-                        "type event at {at_ms} ms must have a positive over_ms"
-                    ));
-                }
-                let end = at_ms
-                    .checked_add(*over_ms)
-                    .ok_or_else(|| format!("type event at {at_ms} ms is too long"))?;
-                if end > scenario.duration_ms {
-                    return Err(format!(
-                        "type event at {at_ms} ms ends after the {} ms duration",
-                        scenario.duration_ms
-                    ));
-                }
+                let kind = if matches!(event, Event::Type { .. }) {
+                    "type"
+                } else {
+                    "draft_type"
+                };
+                validate_typing(
+                    kind,
+                    *at_ms,
+                    *over_ms,
+                    text,
+                    &mut typing_until,
+                    scenario.duration_ms,
+                )?;
+            }
+            Event::DraftCommit { at_ms, .. } | Event::DraftAccept { at_ms, .. } => {
                 if *at_ms < typing_until {
                     return Err(format!(
-                        "type event at {at_ms} ms overlaps the previous type event ending at {typing_until} ms"
+                        "draft event at {at_ms} ms overlaps typing that ends at {typing_until} ms"
                     ));
                 }
-                typing_until = end;
             }
-            Event::Tag { at_ms, tag } => {
+            Event::Tag { at_ms, tag, .. } => {
                 if tag.is_empty() {
                     return Err(format!("tag event at {at_ms} ms has an empty tag"));
                 }
@@ -385,5 +633,39 @@ fn validate(scenario: &Scenario) -> Result<(), String> {
             Event::State { .. } => {}
         }
     }
+    Ok(())
+}
+
+fn validate_typing(
+    kind: &str,
+    at_ms: u64,
+    over_ms: u64,
+    text: &str,
+    typing_until: &mut u64,
+    duration_ms: u64,
+) -> Result<(), String> {
+    if text.is_empty() {
+        return Err(format!("{kind} event at {at_ms} ms has no text"));
+    }
+    if over_ms == 0 {
+        return Err(format!(
+            "{kind} event at {at_ms} ms must have a positive over_ms"
+        ));
+    }
+    let end = at_ms
+        .checked_add(over_ms)
+        .ok_or_else(|| format!("{kind} event at {at_ms} ms is too long"))?;
+    if end > duration_ms {
+        return Err(format!(
+            "{kind} event at {at_ms} ms ends after the {duration_ms} ms duration"
+        ));
+    }
+    if at_ms < *typing_until {
+        return Err(format!(
+            "{kind} event at {at_ms} ms overlaps typing that ends at {} ms",
+            *typing_until
+        ));
+    }
+    *typing_until = end;
     Ok(())
 }

@@ -97,6 +97,35 @@ fn the_overlay_expands_gradually_after_recording_starts() {
 }
 
 #[test]
+fn draft_text_is_visible_in_the_overlay_before_it_is_accepted() {
+    let plain = renderer(
+        r##"[
+            {"at_ms": 0, "kind": "tag", "tag": "prose"},
+            {"at_ms": 0, "kind": "state", "state": "recording"}
+        ]"##,
+    );
+    let drafting = renderer(
+        r##"[
+            {"at_ms": 0, "kind": "tag", "tag": "prose"},
+            {"at_ms": 0, "kind": "state", "state": "recording"},
+            {"at_ms": 100, "kind": "draft_type", "over_ms": 400, "zone": "preview", "text": "hello"}
+        ]"##,
+    );
+
+    let without_draft = plain.render(450).unwrap();
+    let with_draft = drafting.render(450).unwrap();
+    assert!(
+        changed_pixels(&without_draft, &with_draft, 0, 250) > 500,
+        "the draft card and its text should be drawn in the overlay"
+    );
+    assert_eq!(
+        changed_pixels(&without_draft, &with_draft, 250, HEIGHT),
+        0,
+        "draft text must not be typed into the editor"
+    );
+}
+
+#[test]
 fn frames_are_deterministic_and_a_tag_change_repaints_the_panel() {
     let renderer = renderer(
         r##"[
