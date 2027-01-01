@@ -525,6 +525,63 @@ impl DragState {
     }
 }
 
+fn apply_absolute_drag_motion(
+    drag: &mut DragState,
+    pointer: (f64, f64),
+    committed_surface_pos: (i32, i32),
+    handle_size: (i32, i32),
+    output_size: (i32, i32),
+) -> Option<(i32, i32)> {
+    if drag.mode != DragMode::Absolute {
+        return None;
+    }
+    Some(drag.motion(pointer, committed_surface_pos, handle_size, output_size))
+}
+
+fn apply_relative_drag_motion(
+    drag: &mut DragState,
+    dx: f64,
+    dy: f64,
+    handle_size: (i32, i32),
+    output_size: (i32, i32),
+) -> Option<(i32, i32)> {
+    if drag.mode != DragMode::Relative {
+        return None;
+    }
+    Some(drag.relative_motion(dx, dy, handle_size, output_size))
+}
+
+/// Ends the active drag, saving the current anchor only when it moved. Taking
+/// `drag` guarantees a later release or focus loss cannot save a second time.
+fn finish_active_drag(
+    drag: &mut Option<DragState>,
+    anchor: &mut (i32, i32),
+    preferred_anchor: &mut (i32, i32),
+    anchor_explicit: &mut bool,
+) -> Option<(i32, i32)> {
+    let drag = drag.take()?;
+    let saved = drag.finish(*anchor)?;
+    *anchor = saved;
+    *preferred_anchor = saved;
+    *anchor_explicit = true;
+    Some(saved)
+}
+
+/// Finishes any active drag and clears pointer focus state when the pointer
+/// leaves or its capability disappears.
+fn clear_pointer_interaction(
+    drag: &mut Option<DragState>,
+    pointer_focused: &mut bool,
+    pointer_pos: &mut (f64, f64),
+    anchor: &mut (i32, i32),
+    preferred_anchor: &mut (i32, i32),
+    anchor_explicit: &mut bool,
+) -> Option<(i32, i32)> {
+    *pointer_focused = false;
+    *pointer_pos = (0.0, 0.0);
+    finish_active_drag(drag, anchor, preferred_anchor, anchor_explicit)
+}
+
 const POSITION_FILE_NAME: &str = "overlay-position.json";
 
 fn position_file_path_with(
@@ -863,6 +920,7 @@ struct App {
     pointer: Option<wl_pointer::WlPointer>,
     relative_pointer_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
+    pointer_focused: bool,
     pointer_pos: (f64, f64),
     drag: Option<DragState>,
     preferred_anchor: (i32, i32),
@@ -958,9 +1016,7 @@ impl Dispatch<wl_seat::WlSeat, GlobalData> for App {
                     state.ensure_relative_pointer(qh);
                 }
             } else if let Some(pointer) = state.pointer.take() {
-                if let Some(relative) = state.relative_pointer.take() {
-                    relative.destroy();
-                }
+                state.pointer_capability_lost();
                 if pointer.version() >= 3 {
                     pointer.release();
                 }
@@ -1012,7 +1068,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 surface_y,
                 ..
             } => {
+                state.pointer_focused = true;
                 state.pointer_pos = (surface_x, surface_y);
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_left();
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -1372,6 +1432,7 @@ fn palette(style: &str) -> Palette {
         "idle" => Palette {
             dot: (107, 114, 128),
         },
+        // Offline and error states share the amber fallback colour.
         _ => Palette {
             dot: (251, 191, 36),
         },
@@ -1861,9 +1922,7 @@ impl App {
     }
 
     fn ensure_relative_pointer(&mut self, qh: &QueueHandle<Self>) {
-        if self.relative_pointer.is_some() {
-            return;
-        }
+        self.teardown_relative_pointer();
         let relative = match (&self.relative_pointer_manager, &self.pointer) {
             (Some(manager), Some(pointer)) => {
                 Some(manager.get_relative_pointer(pointer, qh, ()))
@@ -1871,6 +1930,57 @@ impl App {
             _ => None,
         };
         self.relative_pointer = relative;
+    }
+
+    fn teardown_relative_pointer(&mut self) {
+        if let Some(relative) = self.relative_pointer.take() {
+            relative.destroy();
+        }
+    }
+
+    fn finish_drag(&mut self) -> bool {
+        finish_active_drag(
+            &mut self.drag,
+            &mut self.anchor,
+            &mut self.preferred_anchor,
+            &mut self.anchor_explicit,
+        )
+        .is_some()
+    }
+
+    fn pointer_left(&mut self) {
+        if self.drag.is_some() {
+            self.debug_drag("focus-lost", Instant::now());
+        }
+        let saved = clear_pointer_interaction(
+            &mut self.drag,
+            &mut self.pointer_focused,
+            &mut self.pointer_pos,
+            &mut self.anchor,
+            &mut self.preferred_anchor,
+            &mut self.anchor_explicit,
+        );
+        if saved.is_some() {
+            self.save_anchor();
+        }
+    }
+
+    fn pointer_capability_lost(&mut self) {
+        if self.drag.is_some() {
+            self.debug_drag("capability-lost", Instant::now());
+        }
+        let saved = clear_pointer_interaction(
+            &mut self.drag,
+            &mut self.pointer_focused,
+            &mut self.pointer_pos,
+            &mut self.anchor,
+            &mut self.preferred_anchor,
+            &mut self.anchor_explicit,
+        );
+        if saved.is_some() {
+            self.save_anchor();
+        }
+        self.teardown_relative_pointer();
     }
 
     fn pointer_pressed(&mut self, button: u32) {
@@ -1890,27 +2000,23 @@ impl App {
     }
 
     fn pointer_moved(&mut self, qh: &QueueHandle<Self>) {
-        let Some(drag) = self.drag.as_ref() else {
+        let Some(drag) = self.drag.as_mut() else {
             return;
         };
-        // Relative-pointer drags ignore absolute surface motion for the anchor
-        // so moving the surface cannot feed back into the input coordinate.
-        if drag.mode != DragMode::Absolute {
-            return;
-        }
         let now = Instant::now();
         let handle_size = (self.layout.handle_rect.width, self.layout.handle_rect.height);
-        let new_anchor = self
-            .drag
-            .as_mut()
-            .expect("checked drag above")
-            .motion(
-                self.pointer_pos,
-                self.committed_surface_pos,
-                handle_size,
-                self.output_size,
-            );
-        let moved = self.drag.as_ref().expect("checked drag above").moved;
+        let Some(new_anchor) = apply_absolute_drag_motion(
+            drag,
+            self.pointer_pos,
+            self.committed_surface_pos,
+            handle_size,
+            self.output_size,
+        ) else {
+            // Relative-pointer drags ignore absolute surface motion for the
+            // anchor so moving the surface cannot feed back into input.
+            return;
+        };
+        let moved = drag.moved;
         self.debug_drag("motion", now);
         if moved && new_anchor != self.anchor {
             self.anchor = new_anchor;
@@ -1925,12 +2031,13 @@ impl App {
         let Some(drag) = self.drag.as_mut() else {
             return;
         };
-        if drag.mode != DragMode::Relative {
-            return;
-        }
         let now = Instant::now();
         let handle_size = (self.layout.handle_rect.width, self.layout.handle_rect.height);
-        let new_anchor = drag.relative_motion(dx, dy, handle_size, self.output_size);
+        let Some(new_anchor) =
+            apply_relative_drag_motion(drag, dx, dy, handle_size, self.output_size)
+        else {
+            return;
+        };
         let moved = drag.moved;
         if moved && new_anchor != self.anchor {
             self.anchor = new_anchor;
@@ -1943,20 +2050,11 @@ impl App {
     }
 
     fn pointer_released(&mut self, button: u32) {
-        if button != BTN_LEFT {
-            return;
-        }
-        if self.drag.is_none() {
+        if button != BTN_LEFT || self.drag.is_none() {
             return;
         }
         self.debug_drag("release", Instant::now());
-        let Some(drag) = self.drag.take() else {
-            return;
-        };
-        if let Some(anchor) = drag.finish(self.anchor) {
-            self.anchor = anchor;
-            self.preferred_anchor = anchor;
-            self.anchor_explicit = true;
+        if self.finish_drag() {
             self.save_anchor();
         }
     }
@@ -2200,6 +2298,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         pointer: None,
         relative_pointer_manager,
         relative_pointer: None,
+        pointer_focused: false,
         pointer_pos: (0.0, 0.0),
         drag: None,
         preferred_anchor,
@@ -2479,6 +2578,88 @@ mod tests {
             ring[0] < 60 && ring[1] < 60 && ring[2] < 60 && ring[3] > 200,
             "dot background should be opaque dark pill colour: {ring:?}"
         );
+    }
+
+    #[test]
+    fn collapsed_dot_colours_and_scales_around_anchor() {
+        let fonts = OverlayFonts::load().unwrap();
+        let cases: [(&str, [u8; 3]); 3] = [
+            ("recording", [248, 113, 113]),
+            ("error", [251, 191, 36]),
+            ("offline", [251, 191, 36]),
+        ];
+        let anchor = (300, 180);
+        let scale = 2.0_f32;
+        for (style, expected) in cases {
+            let panel = PanelModel {
+                style: style.to_string(),
+                items: vec![InlineItem::State {
+                    text: String::new(),
+                    style: style.to_string(),
+                }],
+                draft: None,
+            };
+            let row_width = inline_row_width(&fonts.ui, &panel.items);
+            let layout = layout_overlay(
+                anchor,
+                (1280, 800),
+                OverlayForm::Dot,
+                row_width,
+                false,
+            );
+            let (width, height) = layout.surface_size;
+            let mut pixmap = Pixmap::new(width * 2, height * 2).unwrap();
+            render_overlay(
+                &mut pixmap,
+                &fonts,
+                &panel,
+                None,
+                OverlayForm::Dot,
+                &layout,
+                scale,
+                0.0,
+            );
+            let cx = ((layout.handle_rect.x as f32
+                + layout.handle_rect.width as f32 / 2.0)
+                * scale)
+                .round() as u32;
+            let cy = ((layout.handle_rect.y as f32
+                + layout.handle_rect.height as f32 / 2.0)
+                * scale)
+                .round() as u32;
+            let center = pixel(&pixmap, cx, cy);
+            for channel in 0..3 {
+                assert!(
+                    (center[channel] as i32 - expected[channel] as i32).abs() <= 3,
+                    "style {style} inner colour mismatch: {center:?}"
+                );
+            }
+            assert!(center[3] > 240, "style {style} inner dot not opaque");
+            let ring_offset = (7.0 * scale).round() as i32;
+            for (dx, dy) in [
+                (-ring_offset, 0),
+                (ring_offset, 0),
+                (0, -ring_offset),
+                (0, ring_offset),
+            ] {
+                let ring = pixel(
+                    &pixmap,
+                    (cx as i32 + dx) as u32,
+                    (cy as i32 + dy) as u32,
+                );
+                assert!(
+                    ring[0] < 60 && ring[1] < 60 && ring[2] < 60 && ring[3] > 200,
+                    "style {style} dark ring missing at ({dx},{dy}): {ring:?}"
+                );
+            }
+            let screen_cx = layout.surface_pos.0 as f32 + cx as f32 / scale;
+            let screen_cy = layout.surface_pos.1 as f32 + cy as f32 / scale;
+            assert!(
+                (screen_cx - anchor.0 as f32).abs() <= 0.75
+                    && (screen_cy - anchor.1 as f32).abs() <= 0.75,
+                "style {style} dot not centred on anchor: ({screen_cx},{screen_cy})"
+            );
+        }
     }
 
     #[test]
@@ -3301,6 +3482,168 @@ mod tests {
         let anchor = drag.relative_motion(20.0, 0.0, handle, output);
         assert_eq!(anchor, (120, 100));
         assert_eq!(drag.finish(anchor), Some((120, 100)));
+    }
+
+    #[test]
+    fn pointer_leave_finishes_moved_drag_once_and_clears_focus() {
+        let handle = (40, 28);
+        let output = (800, 600);
+        let mut drag = Some(DragState::begin(
+            (10.0, 10.0),
+            (100, 100),
+            (100, 100),
+            DragMode::Relative,
+        ));
+        let moved_anchor = drag
+            .as_mut()
+            .unwrap()
+            .relative_motion(10.0, 5.0, handle, output);
+        let mut anchor = moved_anchor;
+        let mut preferred = moved_anchor;
+        let mut explicit = false;
+        let mut focused = true;
+        let mut pointer_pos = (10.0, 10.0);
+        let saved = clear_pointer_interaction(
+            &mut drag,
+            &mut focused,
+            &mut pointer_pos,
+            &mut anchor,
+            &mut preferred,
+            &mut explicit,
+        );
+        assert_eq!(saved, Some(moved_anchor));
+        assert!(drag.is_none(), "leave must clear the active drag");
+        assert!(!focused, "leave must clear pointer focus");
+        assert_eq!(pointer_pos, (0.0, 0.0));
+        assert_eq!(preferred, moved_anchor);
+        assert!(explicit);
+        // A later release cannot save a second time.
+        assert_eq!(
+            finish_active_drag(&mut drag, &mut anchor, &mut preferred, &mut explicit),
+            None
+        );
+
+        // An unmoved click still clears without saving.
+        let mut drag = Some(DragState::begin(
+            (10.0, 10.0),
+            (100, 100),
+            (100, 100),
+            DragMode::Relative,
+        ));
+        let mut anchor = (100, 100);
+        let mut preferred = (100, 100);
+        let mut explicit = false;
+        let mut focused = true;
+        let mut pointer_pos = (12.0, 11.0);
+        assert_eq!(
+            clear_pointer_interaction(
+                &mut drag,
+                &mut focused,
+                &mut pointer_pos,
+                &mut anchor,
+                &mut preferred,
+                &mut explicit,
+            ),
+            None
+        );
+        assert!(drag.is_none() && !focused && !explicit);
+    }
+
+    #[test]
+    fn pointer_capability_loss_finishes_drag_and_release_is_idempotent() {
+        let handle = (40, 28);
+        let output = (800, 600);
+        let mut drag = Some(DragState::begin(
+            (10.0, 10.0),
+            (100, 100),
+            (100, 100),
+            DragMode::Relative,
+        ));
+        let moved_anchor = drag
+            .as_mut()
+            .unwrap()
+            .relative_motion(20.0, -10.0, handle, output);
+        let mut anchor = moved_anchor;
+        let mut preferred = moved_anchor;
+        let mut explicit = false;
+        let mut focused = true;
+        let mut pointer_pos = (20.0, 5.0);
+        let first = clear_pointer_interaction(
+            &mut drag,
+            &mut focused,
+            &mut pointer_pos,
+            &mut anchor,
+            &mut preferred,
+            &mut explicit,
+        );
+        assert_eq!(first, Some(moved_anchor));
+        assert!(drag.is_none() && !focused);
+        assert_eq!(
+            finish_active_drag(&mut drag, &mut anchor, &mut preferred, &mut explicit),
+            None
+        );
+        assert_eq!(anchor, moved_anchor);
+        assert_eq!(preferred, moved_anchor);
+        assert!(explicit);
+    }
+
+    #[test]
+    fn drag_event_wiring_prevents_double_movement() {
+        let handle = (40, 28);
+        let output = (800, 600);
+
+        // Fallback absolute drag applies absolute motion only.
+        let mut drag = DragState::begin(
+            (10.0, 10.0),
+            (100, 100),
+            (100, 100),
+            DragMode::Absolute,
+        );
+        let anchor = apply_absolute_drag_motion(
+            &mut drag,
+            (30.0, 25.0),
+            (100, 100),
+            handle,
+            output,
+        )
+        .unwrap();
+        assert_eq!(anchor, (120, 115));
+        assert_eq!(
+            apply_relative_drag_motion(&mut drag, 20.0, 15.0, handle, output),
+            None
+        );
+        assert_eq!(drag.finish(anchor), Some((120, 115)));
+
+        // Relative drag applies relative motion only, even with surface moves.
+        let mut drag = DragState::begin(
+            (10.0, 10.0),
+            (90, 90),
+            (100, 100),
+            DragMode::Relative,
+        );
+        assert_eq!(
+            apply_absolute_drag_motion(
+                &mut drag,
+                (30.0, 25.0),
+                (120, 110),
+                handle,
+                output,
+            ),
+            None
+        );
+        let anchor = apply_relative_drag_motion(&mut drag, 20.0, 15.0, handle, output).unwrap();
+        assert_eq!(anchor, (120, 115));
+        assert_eq!(
+            apply_absolute_drag_motion(
+                &mut drag,
+                (50.0, 50.0),
+                (140, 130),
+                handle,
+                output,
+            ),
+            None
+        );
+        assert_eq!(drag.finish(anchor), Some((120, 115)));
     }
 
     #[test]
