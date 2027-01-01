@@ -295,6 +295,16 @@ fn draft_layout(font: &Font, draft: &DraftView, max_width: f32) -> DraftLayout {
                     line_width += word_width;
                     pending_space = false;
                 } else {
+                    if pending_space && !line.spans.is_empty() {
+                        if line_width + space_width <= max_width {
+                            push_span(&mut line, " ", color);
+                            line_width += space_width;
+                        } else {
+                            lines.push(std::mem::take(&mut line));
+                            line_width = 0.0;
+                        }
+                        pending_space = false;
+                    }
                     for ch in text.chars() {
                         let mut glyph = [0_u8; 4];
                         let glyph = ch.encode_utf8(&mut glyph);
@@ -1513,6 +1523,19 @@ mod tests {
         assert!(layout.clipped);
         let unclipped = draft_layout(&font, &draft_view("one\ntwo", "", ""), 2000.0);
         assert!(!unclipped.clipped);
+    }
+
+    #[test]
+    fn draft_layout_keeps_space_before_a_split_long_word() {
+        let font = Font::from_bytes(FONT_REGULAR_BYTES, FontSettings::default()).unwrap();
+        let layout = draft_layout(
+            &font,
+            &draft_view("hi ", "supercalifragilistic", ""),
+            80.0,
+        );
+        assert!(layout.lines.len() > 1);
+        let combined: String = layout.lines.iter().map(line_text).collect();
+        assert_eq!(combined, "hi supercalifragilistic");
     }
 
     #[test]
