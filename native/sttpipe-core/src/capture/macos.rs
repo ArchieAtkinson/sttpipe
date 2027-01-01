@@ -1,6 +1,6 @@
 use super::{AudioFrame, Capture, BYTES_PER_SAMPLE, SAMPLE_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, I24, SampleFormat, SizedSample, StreamConfig, U24};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, I24, U24};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -344,10 +344,7 @@ fn run_capture(
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        let (guard, _) = match shared
-            .ready
-            .wait_timeout(guard, Duration::from_millis(10))
-        {
+        let (guard, _) = match shared.ready.wait_timeout(guard, Duration::from_millis(10)) {
             Ok(result) => result,
             Err(poisoned) => poisoned.into_inner(),
         };

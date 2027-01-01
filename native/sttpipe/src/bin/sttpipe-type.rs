@@ -262,8 +262,8 @@ application running sttpipe-type (for example Terminal or sttpipe), then try aga
                     mods_down,
                     mods_up,
                 } => {
-                    let (code, shifted) = super::key_spec(key)
-                        .ok_or_else(|| format!("unsupported key: {key}"))?;
+                    let (code, shifted) =
+                        super::key_spec(key).ok_or_else(|| format!("unsupported key: {key}"))?;
                     let down_flags = flags_for(mods_down, shifted)?;
                     let up_flags = flags_for(mods_up, shifted)?;
                     post_key(source_ref, code, true, down_flags)?;
