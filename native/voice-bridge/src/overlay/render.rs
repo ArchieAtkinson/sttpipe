@@ -156,11 +156,23 @@ struct OverlayLayout {
     hit_rect: Rect,
 }
 
+const FALLBACK_OUTPUT_SIZE: (i32, i32) = (1920, 1080);
+
 fn handle_size_for(form: OverlayForm, row_width: f32) -> (i32, i32) {
     match form {
         OverlayForm::Dot => (HANDLE_HIT_SIZE, HANDLE_HIT_SIZE),
         OverlayForm::Pill => ((row_width.ceil() as i32).max(1), ROW_HEIGHT as i32),
     }
+}
+
+fn resolve_output_size(
+    entered_output: Option<(i32, i32)>,
+    fallback_output: Option<(i32, i32)>,
+) -> (i32, i32) {
+    let valid = |size: Option<(i32, i32)>| size.filter(|(width, height)| *width > 0 && *height > 0);
+    valid(entered_output)
+        .or_else(|| valid(fallback_output))
+        .unwrap_or(FALLBACK_OUTPUT_SIZE)
 }
 
 fn clamp_anchor(
@@ -198,13 +210,6 @@ fn draft_placement(
     }
 }
 
-fn card_size() -> (i32, i32) {
-    (
-        DRAFT_MAX_WIDTH as i32,
-        draft_box_height(DRAFT_MAX_LINES).ceil() as i32,
-    )
-}
-
 fn layout_overlay(
     anchor: (i32, i32),
     output_size: (i32, i32),
@@ -214,49 +219,71 @@ fn layout_overlay(
 ) -> OverlayLayout {
     let handle_size = handle_size_for(form, row_width);
     let anchor = clamp_anchor(anchor, handle_size, output_size);
-    let card = (reserve_card && form == OverlayForm::Pill).then(card_size);
-    let placement = match card {
+    let pad = ENVELOPE_PAD as i32;
+    let gap = DRAFT_GAP.ceil() as i32;
+    let card_requested = (reserve_card && form == OverlayForm::Pill).then(|| {
+        let requested_width = (DRAFT_MAX_WIDTH as i32).max(handle_size.0);
+        let requested_height = draft_box_height(DRAFT_MAX_LINES).ceil() as i32;
+        (
+            requested_width.min(output_size.0.max(1)),
+            requested_height.min(output_size.1.max(1)),
+        )
+    });
+    let placement = match card_requested {
         Some((_, card_height)) => {
             draft_placement(anchor, handle_size, card_height, output_size)
         }
         None => DraftPlacement::Below,
     };
-    let pad = ENVELOPE_PAD as i32;
-    let gap = DRAFT_GAP.ceil() as i32;
-    let card_width = card.map_or(0, |size| size.0);
-    let card_height = card.map_or(0, |size| size.1);
-    let content_width = handle_size.0.max(card_width);
-    let content_height = if card.is_some() {
-        handle_size.1 + gap + card_height
-    } else {
-        handle_size.1
-    };
-    let surface_width = content_width + pad * 2;
-    let surface_height = content_height + pad * 2;
-    let handle_x = pad + (content_width - handle_size.0) / 2;
-    let handle_y_in_content = if card.is_some() && placement == DraftPlacement::Above {
-        card_height + gap
-    } else {
-        0
-    };
-    let handle_y = pad + handle_y_in_content;
-    let handle_rect = Rect {
-        x: handle_x,
-        y: handle_y,
+    let handle_screen = Rect {
+        x: anchor.0,
+        y: anchor.1,
         width: handle_size.0,
         height: handle_size.1,
     };
-    let card_rect = card.map(|(width, height)| Rect {
-        x: pad + (content_width - width) / 2,
-        y: if placement == DraftPlacement::Above {
-            pad
-        } else {
-            pad + handle_size.1 + gap
-        },
-        width,
-        height,
+    let card_screen = card_requested.map(|(width, height)| {
+        let max_x = (output_size.0 - width).max(0);
+        let centered_x = handle_screen.x + (handle_screen.width - width) / 2;
+        let x = centered_x.clamp(0, max_x);
+        let desired_y = match placement {
+            DraftPlacement::Below => handle_screen.y + handle_screen.height + gap,
+            DraftPlacement::Above => handle_screen.y - gap - height,
+        };
+        let max_y = (output_size.1 - height).max(0);
+        Rect {
+            x,
+            y: desired_y.clamp(0, max_y),
+            width,
+            height,
+        }
     });
-    let surface_pos = (anchor.0 - handle_rect.x, anchor.1 - handle_rect.y);
+
+    let mut left = handle_screen.x;
+    let mut top = handle_screen.y;
+    let mut right = handle_screen.x + handle_screen.width;
+    let mut bottom = handle_screen.y + handle_screen.height;
+    if let Some(card) = card_screen {
+        left = left.min(card.x);
+        top = top.min(card.y);
+        right = right.max(card.x + card.width);
+        bottom = bottom.max(card.y + card.height);
+    }
+    let desired_surface_x = left - pad;
+    let desired_surface_y = top - pad;
+    let desired_surface_width = (right - left) + pad * 2;
+    let desired_surface_height = (bottom - top) + pad * 2;
+    let surface_width = desired_surface_width.min(output_size.0).max(1);
+    let surface_height = desired_surface_height.min(output_size.1).max(1);
+    let surface_x = desired_surface_x.clamp(0, (output_size.0 - surface_width).max(0));
+    let surface_y = desired_surface_y.clamp(0, (output_size.1 - surface_height).max(0));
+    let to_local = |rect: Rect| Rect {
+        x: rect.x - surface_x,
+        y: rect.y - surface_y,
+        width: rect.width,
+        height: rect.height,
+    };
+    let handle_rect = to_local(handle_screen);
+    let card_rect = card_screen.map(to_local);
     let hit_rect = handle_rect;
     OverlayLayout {
         anchor,
@@ -264,7 +291,7 @@ fn layout_overlay(
         form,
         placement,
         surface_size: (surface_width as u32, surface_height as u32),
-        surface_pos,
+        surface_pos: (surface_x, surface_y),
         handle_rect,
         card_rect,
         hit_rect,
@@ -323,16 +350,25 @@ impl DragState {
 
 const POSITION_FILE_NAME: &str = "overlay-position.json";
 
-fn position_file_path() -> Option<std::path::PathBuf> {
-    let state_home = std::env::var_os("XDG_STATE_HOME")
+fn position_file_path_with(
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let state_home = xdg_state_home
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
+            home.filter(|value| !value.is_empty())
                 .map(|home| std::path::PathBuf::from(home).join(".local/state"))
         })?;
     Some(state_home.join("voice-bridge").join(POSITION_FILE_NAME))
+}
+
+fn position_file_path() -> Option<std::path::PathBuf> {
+    position_file_path_with(
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
 fn load_position(path: &std::path::Path) -> Option<(i32, i32)> {
@@ -610,6 +646,7 @@ struct App {
     _layer_shell: LayerShell,
     compositor: wl_compositor::WlCompositor,
     output_state: OutputState,
+    surface_output: Option<wl_output::WlOutput>,
     pool: SlotPool,
     surface: wl_surface::WlSurface,
     _layer: LayerSurface,
@@ -668,13 +705,28 @@ impl Dispatch<wl_compositor::WlCompositor, GlobalData> for App {
 
 impl Dispatch<wl_surface::WlSurface, ()> for App {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &wl_surface::WlSurface,
-        _event: wl_surface::Event,
+        event: wl_surface::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_surface::Event::Enter { output } => {
+                if state.surface_output.as_ref() != Some(&output) {
+                    state.surface_output = Some(output);
+                    state.needs_redraw = true;
+                }
+            }
+            wl_surface::Event::Leave { output } => {
+                if state.surface_output.as_ref() == Some(&output) {
+                    state.surface_output = None;
+                    state.needs_redraw = true;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1323,7 +1375,6 @@ fn render_overlay(
     layout: &OverlayLayout,
     scale: f32,
 ) {
-    let logical_width = pixmap.width() as f32 / scale;
     let row_width = inline_row_width(&fonts.ui, &panel.items);
     let handle_center_x = layout.handle_rect.x as f32 + layout.handle_rect.width as f32 / 2.0;
     let handle_center_y = layout.handle_rect.y as f32 + layout.handle_rect.height as f32 / 2.0;
@@ -1351,18 +1402,25 @@ fn render_overlay(
     }
     let pill_x = layout.handle_rect.x as f32;
     let pill_y = layout.handle_rect.y as f32;
-    let content_center_x = logical_width / 2.0;
 
-    if let Some(draft) = draft {
+    if let (Some(draft), Some(card_rect)) = (draft, layout.card_rect) {
         let open = draft.open.clamp(0.0, 1.0);
-        let target_width = (DRAFT_MAX_WIDTH as f32).max(row_width);
-        let card_width = row_width + (target_width - row_width) * open;
-        let card_height = draft.height.max(0.0);
+        let max_card_width = card_rect.width as f32;
+        let max_card_height = card_rect.height as f32;
+        let target_width = (DRAFT_MAX_WIDTH as f32)
+            .max(row_width)
+            .min(max_card_width);
+        let start_width = row_width.min(target_width);
+        let card_width = start_width + (target_width - start_width) * open;
+        let card_height = draft.height.max(0.0).min(max_card_height);
         if open > 0.0 && card_height > 0.0 {
-            let card_x = (content_center_x - card_width / 2.0).max(0.0);
+            let card_center_x = card_rect.x as f32 + max_card_width / 2.0;
+            let card_x = card_center_x - card_width / 2.0;
             let card_y = match layout.placement {
-                DraftPlacement::Above => pill_y - DRAFT_GAP - card_height,
-                DraftPlacement::Below => pill_y + ROW_HEIGHT as f32 + DRAFT_GAP,
+                DraftPlacement::Above => {
+                    card_rect.y as f32 + max_card_height - card_height
+                }
+                DraftPlacement::Below => card_rect.y as f32,
             };
             let radius = PILL_RADIUS + (CARD_RADIUS - PILL_RADIUS) * open;
             draw_shadow(
@@ -1440,11 +1498,18 @@ impl App {
     }
 
     fn current_output_size(&self) -> Option<(i32, i32)> {
-        self.output_state
+        let entered = self
+            .surface_output
+            .as_ref()
+            .and_then(|output| self.output_state.info(output))
+            .and_then(|info| info.logical_size);
+        let fallback = self
+            .output_state
             .outputs()
             .filter_map(|output| self.output_state.info(&output))
             .filter_map(|info| info.logical_size)
-            .find(|(width, height)| *width > 0 && *height > 0)
+            .find(|(width, height)| *width > 0 && *height > 0);
+        Some(resolve_output_size(entered, fallback))
     }
 
     fn apply_layer_layout(&self, qh: &QueueHandle<Self>) {
@@ -1664,12 +1729,14 @@ pub fn run(config: &Config) -> Result<(), String> {
     let panel = build_panel(&snapshot, &items);
     let form = overlay_form(&snapshot, &panel);
     let row_width = inline_row_width(&fonts.ui, &panel.items);
-    let initial_output = output_state
-        .outputs()
-        .filter_map(|output| output_state.info(&output))
-        .filter_map(|info| info.logical_size)
-        .find(|(width, height)| *width > 0 && *height > 0)
-        .unwrap_or((1920, 1080));
+    let initial_output = resolve_output_size(
+        None,
+        output_state
+            .outputs()
+            .filter_map(|output| output_state.info(&output))
+            .filter_map(|info| info.logical_size)
+            .find(|(width, height)| *width > 0 && *height > 0),
+    );
     let position_path = position_file_path();
     let saved = position_path.as_deref().and_then(load_position);
     let anchor_explicit = saved.is_some();
@@ -1715,6 +1782,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         _layer_shell: layer_shell,
         compositor,
         output_state,
+        surface_output: None,
         pool,
         surface,
         _layer: layer,
@@ -1866,6 +1934,36 @@ mod tests {
             row_width,
             reserve_card,
         )
+    }
+
+    fn assert_layout_within_output(layout: &OverlayLayout) {
+        let (output_width, output_height) = layout.output_size;
+        assert!(layout.surface_pos.0 >= 0);
+        assert!(layout.surface_pos.1 >= 0);
+        assert!(
+            layout.surface_pos.0 + layout.surface_size.0 as i32 <= output_width,
+            "surface overflows output horizontally: {layout:?}"
+        );
+        assert!(
+            layout.surface_pos.1 + layout.surface_size.1 as i32 <= output_height,
+            "surface overflows output vertically: {layout:?}"
+        );
+        assert_eq!(
+            (
+                layout.surface_pos.0 + layout.handle_rect.x,
+                layout.surface_pos.1 + layout.handle_rect.y,
+            ),
+            layout.anchor
+        );
+        assert_eq!(layout.hit_rect, layout.handle_rect);
+        for rect in [Some(layout.handle_rect), layout.card_rect]
+            .into_iter()
+            .flatten()
+        {
+            assert!(rect.x >= 0 && rect.y >= 0);
+            assert!(rect.x + rect.width <= layout.surface_size.0 as i32);
+            assert!(rect.y + rect.height <= layout.surface_size.1 as i32);
+        }
     }
 
     #[test]
@@ -2226,6 +2324,115 @@ mod tests {
         assert_eq!(above.placement, DraftPlacement::Above);
         assert!(above.card_rect.unwrap().y < above.handle_rect.y);
         assert!(below.card_rect.unwrap().y > below.handle_rect.y);
+    }
+
+    #[test]
+    fn draft_card_clamps_horizontally_near_output_edges() {
+        let output = (1280, 800);
+        let row_width = 180.0;
+        let left_anchor = (0, 200);
+        let left = layout_overlay(left_anchor, output, OverlayForm::Pill, row_width, true);
+        assert_eq!(left.anchor, left_anchor);
+        assert_layout_within_output(&left);
+        let left_card = left.card_rect.unwrap();
+        assert_eq!(left.surface_pos.0 + left_card.x, 0);
+        assert_eq!(left.hit_rect, left.handle_rect);
+
+        let right_anchor = (1280 - 180, 200);
+        let right = layout_overlay(right_anchor, output, OverlayForm::Pill, row_width, true);
+        assert_eq!(right.anchor, right_anchor);
+        assert_layout_within_output(&right);
+        let right_card = right.card_rect.unwrap();
+        assert_eq!(
+            right.surface_pos.0 + right_card.x + right_card.width,
+            1280
+        );
+        assert_eq!(right.hit_rect, right.handle_rect);
+
+        // With room on both sides the card stays centred on the handle.
+        let center = layout_overlay((550, 200), output, OverlayForm::Pill, row_width, true);
+        assert_layout_within_output(&center);
+        let center_card = center.card_rect.unwrap();
+        let card_center = center.surface_pos.0 + center_card.x + center_card.width / 2;
+        let handle_center = center.anchor.0 + center.handle_rect.width / 2;
+        assert!((card_center - handle_center).abs() <= 1);
+    }
+
+    #[test]
+    fn draft_card_clamps_vertically_when_neither_side_fits() {
+        let output = (800, 130);
+        let row_width = 180.0;
+
+        // Near the top: more space below, but still not enough for the full card.
+        let below_anchor = (200, 1);
+        let below = layout_overlay(below_anchor, output, OverlayForm::Pill, row_width, true);
+        assert_eq!(below.placement, DraftPlacement::Below);
+        assert_eq!(below.anchor, below_anchor);
+        assert_layout_within_output(&below);
+        let card = below.card_rect.unwrap();
+        assert_eq!(below.surface_pos.1 + card.y, 1);
+        assert_eq!(below.surface_pos.1 + card.y + card.height, 130);
+
+        // Near the bottom: more space above, clamped to the top edge.
+        let above_anchor = (200, 102);
+        let above = layout_overlay(above_anchor, output, OverlayForm::Pill, row_width, true);
+        assert_eq!(above.placement, DraftPlacement::Above);
+        assert_eq!(above.anchor, above_anchor);
+        assert_layout_within_output(&above);
+        let card = above.card_rect.unwrap();
+        assert_eq!(above.surface_pos.1 + card.y, 0);
+        assert_eq!(above.hit_rect, above.handle_rect);
+    }
+
+    #[test]
+    fn selected_entered_output_drives_geometry() {
+        let entered = Some((1280, 800));
+        let first_output = Some((2560, 1440));
+        assert_eq!(resolve_output_size(entered, first_output), (1280, 800));
+        assert_eq!(
+            resolve_output_size(Some((0, 0)), first_output),
+            (2560, 1440)
+        );
+        assert_eq!(resolve_output_size(None, None), FALLBACK_OUTPUT_SIZE);
+
+        let output_size = resolve_output_size(entered, first_output);
+        let layout = layout_overlay(
+            (1200, 300),
+            output_size,
+            OverlayForm::Pill,
+            180.0,
+            true,
+        );
+        assert_eq!(layout.output_size, (1280, 800));
+        assert_eq!(layout.anchor, (1280 - 180, 300));
+        assert_layout_within_output(&layout);
+    }
+
+    #[test]
+    fn position_file_path_honours_xdg_state_home_and_home_fallback() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+        let xdg = OsString::from("/tmp/fake-xdg-state");
+        let home = OsString::from("/tmp/fake-home");
+        assert_eq!(
+            position_file_path_with(Some(xdg.clone()), Some(home.clone())),
+            Some(PathBuf::from(
+                "/tmp/fake-xdg-state/voice-bridge/overlay-position.json"
+            ))
+        );
+        assert_eq!(
+            position_file_path_with(None, Some(home.clone())),
+            Some(PathBuf::from(
+                "/tmp/fake-home/.local/state/voice-bridge/overlay-position.json"
+            ))
+        );
+        assert_eq!(
+            position_file_path_with(Some(OsString::new()), Some(home)),
+            Some(PathBuf::from(
+                "/tmp/fake-home/.local/state/voice-bridge/overlay-position.json"
+            ))
+        );
+        assert_eq!(position_file_path_with(None, None), None);
     }
 
     #[test]
