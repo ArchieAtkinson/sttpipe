@@ -10,11 +10,13 @@ use crate::host::{Job, JobResult};
 use queue::BarrierSignal;
 use serde_json::Value as JsonValue;
 use sttpipe_dictation::stream::{Action, Event, OutputOp};
+use sttpipe_dictation::tokens::Token;
 
 pub enum Message {
     Ops { ops: Vec<OutputOp>, session: u64 },
     Event(Event),
-    Level { level: f32, at_sample: i64, session: u64 },
+    Tick { at_sample: i64, session: u64 },
+    Token { token: Token, at_sample: i64, session: u64 },
     Command { name: String, args: JsonValue, session: u64 },
     JobDone { job: Job, result: JobResult },
     PluginMessage { from: String, message: JsonValue, session: u64 },

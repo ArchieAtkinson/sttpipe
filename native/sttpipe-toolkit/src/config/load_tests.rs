@@ -462,13 +462,13 @@
         let env = fixture(&root);
         let path = write_config(
             &root,
-            "[plugin_config.silence]\nthreshold = 0.2\ntick_ms = 500\n",
+            "[plugin_config.silence]\ntimeout_ms = 2000\ntick_ms = 500\n",
         );
         let config = load_config(Some(&path), &env).unwrap();
         let view = config.config_view(&env);
         assert_eq!(
             view["plugin_config"]["silence"],
-            json!({"threshold": 0.2, "tick_ms": 500})
+            json!({"timeout_ms": 2000, "tick_ms": 500})
         );
         assert!(view.get("silence").is_none());
     }

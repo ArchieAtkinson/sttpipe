@@ -24,6 +24,8 @@ mod session;
 struct RecordingSink {
     ops: Mutex<Vec<OutputOp>>,
     events: Mutex<Vec<Event>>,
+    ticks: Mutex<Vec<i64>>,
+    tokens: Mutex<Vec<(Token, i64)>>,
 }
 
 impl RecordingSink {
@@ -31,6 +33,8 @@ impl RecordingSink {
         Arc::new(Self {
             ops: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
+            ticks: Mutex::new(Vec::new()),
+            tokens: Mutex::new(Vec::new()),
         })
     }
     fn ops(&self) -> Vec<OutputOp> {
@@ -38,6 +42,12 @@ impl RecordingSink {
     }
     fn events(&self) -> Vec<Event> {
         self.events.lock().unwrap().clone()
+    }
+    fn ticks(&self) -> Vec<i64> {
+        self.ticks.lock().unwrap().clone()
+    }
+    fn tokens(&self) -> Vec<(Token, i64)> {
+        self.tokens.lock().unwrap().clone()
     }
     fn rendered(&self) -> String {
         render_ops(&self.ops())
@@ -50,6 +60,12 @@ impl CoreSink for RecordingSink {
     }
     fn event(&self, event: Event) {
         self.events.lock().unwrap().push(event);
+    }
+    fn tick(&self, at_sample: i64) {
+        self.ticks.lock().unwrap().push(at_sample);
+    }
+    fn token(&self, token: &Token, at_sample: i64) {
+        self.tokens.lock().unwrap().push((token.clone(), at_sample));
     }
 }
 
@@ -388,6 +404,12 @@ impl Harness {
     }
     fn timeline_payload(&self) -> Value {
         self.daemon.plugin_timeline()
+    }
+    fn ticks(&self) -> Vec<i64> {
+        self.sink.ticks()
+    }
+    fn tokens(&self) -> Vec<(Token, i64)> {
+        self.sink.tokens()
     }
     fn finish_open_segment_output(&self) {
         let mut inner = self.daemon.inner.lock().unwrap();

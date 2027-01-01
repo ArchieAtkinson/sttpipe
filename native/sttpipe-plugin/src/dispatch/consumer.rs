@@ -6,7 +6,7 @@ use crate::host::{
     ROLE_CONSUMER,
 };
 use crate::loader::LoadedPlugin;
-use crate::transform::parse_actions;
+use crate::transform::{parse_actions, token_to_lua};
 use mlua::{Function, Lua, Table, Value};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -18,21 +18,27 @@ pub struct LuaConsumer {
     pub name: String,
     pub table: Table,
     pub commands: Option<Vec<String>>,
-    pub on_level: bool,
+    pub on_tick: bool,
+    pub on_token: bool,
     pub host: LuaHost,
 }
 
 impl LuaConsumer {
     pub fn from_plugin(plugin: LoadedPlugin) -> Self {
-        let on_level = matches!(
-            plugin.table.get::<Value>("on_level"),
+        let on_tick = matches!(
+            plugin.table.get::<Value>("on_tick"),
+            Ok(Value::Function(_))
+        );
+        let on_token = matches!(
+            plugin.table.get::<Value>("on_token"),
             Ok(Value::Function(_))
         );
         Self {
             name: plugin.name,
             table: plugin.table,
             commands: plugin.commands,
-            on_level,
+            on_tick,
+            on_token,
             host: plugin.host,
         }
     }
@@ -44,7 +50,8 @@ pub(super) struct ConsumerWorker {
     pub(super) queue: Arc<WorkerQueue>,
     pub(super) shared: Arc<HostShared>,
     pub(super) commands: Option<Vec<String>>,
-    pub(super) on_level: bool,
+    pub(super) on_tick: bool,
+    pub(super) on_token: bool,
     pub(super) handle: std::sync::Mutex<Option<JoinHandle<()>>>,
     pub(super) finished: Arc<FinishSignal>,
 }
@@ -59,7 +66,8 @@ impl ConsumerWorker {
         let queue = Arc::new(WorkerQueue::new());
         let shared = consumer.host.shared();
         let commands = consumer.commands.clone();
-        let on_level = consumer.on_level;
+        let on_tick = consumer.on_tick;
+        let on_token = consumer.on_token;
         if let Some(bus) = shared.message_bus() {
             let deliver_queue = queue.clone();
             bus.set_deliverer(
@@ -97,7 +105,8 @@ impl ConsumerWorker {
                 let display = host.display_store();
                 let on_ops = table.get::<Option<Function>>("on_ops").ok().flatten();
                 let on_event = table.get::<Option<Function>>("on_event").ok().flatten();
-                let on_level = table.get::<Option<Function>>("on_level").ok().flatten();
+                let on_tick = table.get::<Option<Function>>("on_tick").ok().flatten();
+                let on_token = table.get::<Option<Function>>("on_token").ok().flatten();
                 let on_command = table.get::<Option<Function>>("on_command").ok().flatten();
                 let on_job = table.get::<Option<Function>>("on_job").ok().flatten();
                 let on_message = table
@@ -109,7 +118,8 @@ impl ConsumerWorker {
                     lua,
                     on_ops,
                     on_event,
-                    on_level,
+                    on_tick,
+                    on_token,
                     on_command,
                     on_job,
                     on_message,
@@ -156,14 +166,19 @@ impl ConsumerWorker {
             queue,
             shared,
             commands,
-            on_level,
+            on_tick,
+            on_token,
             handle: std::sync::Mutex::new(Some(handle)),
             finished,
         }
     }
 
-    pub(super) fn accepts_level(&self) -> bool {
-        self.on_level
+    pub(super) fn accepts_tick(&self) -> bool {
+        self.on_tick
+    }
+
+    pub(super) fn accepts_token(&self) -> bool {
+        self.on_token
     }
 
     pub(super) fn accepts_command(&self, name: &str) -> bool {
@@ -179,7 +194,8 @@ struct WorkerCtx {
     lua: Lua,
     on_ops: Option<Function>,
     on_event: Option<Function>,
-    on_level: Option<Function>,
+    on_tick: Option<Function>,
+    on_token: Option<Function>,
     on_command: Option<Function>,
     on_job: Option<Function>,
     on_message: Option<Function>,
@@ -220,18 +236,34 @@ impl WorkerCtx {
                 self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())
             }
-            Message::Level {
-                level,
+            Message::Tick {
                 at_sample,
                 session,
             } => {
-                let Some(callback) = self.on_level.clone() else {
+                let Some(callback) = self.on_tick.clone() else {
                     return Ok(());
                 };
                 self._host.shared().set_callback_session(session);
                 self.budget.reset();
                 let value = callback
-                    .call::<Value>((level as f64, at_sample))
+                    .call::<Value>(at_sample)
+                    .map_err(|e| e.to_string())?;
+                self.apply_returned_actions_for_session(value, Some(session))?;
+                Ok(())
+            }
+            Message::Token {
+                token,
+                at_sample,
+                session,
+            } => {
+                let Some(callback) = self.on_token.clone() else {
+                    return Ok(());
+                };
+                self._host.shared().set_callback_session(session);
+                let lua_token = token_to_lua(&self.lua, &token).map_err(|e| e.to_string())?;
+                self.budget.reset();
+                let value = callback
+                    .call::<Value>((lua_token, at_sample))
                     .map_err(|e| e.to_string())?;
                 self.apply_returned_actions_for_session(value, Some(session))?;
                 Ok(())

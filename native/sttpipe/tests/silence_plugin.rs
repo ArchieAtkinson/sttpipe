@@ -10,6 +10,7 @@ use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use sttpipe_toolkit::plugin::host::LogFn;
 use sttpipe_toolkit::plugin::loader::load_plugin;
 use sttpipe_toolkit::stream::{Action, CoreSink, Event};
+use sttpipe_toolkit::tokens::Token;
 
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -88,8 +89,8 @@ impl Harness {
         plugin.host.set_display_store(Arc::clone(&display));
         let consumer = LuaConsumer::from_plugin(plugin);
         assert!(
-            consumer.on_level,
-            "silence plugin must declare the on_level callback"
+            consumer.on_tick && consumer.on_token,
+            "silence plugin must declare the on_tick and on_token callbacks"
         );
         let sink = Arc::new(RecordingSink::new());
         let dispatcher = Dispatcher::new(vec![consumer], sink.clone(), log.clone());
@@ -106,8 +107,20 @@ impl Harness {
         assert!(self.dispatcher.drain(Duration::from_secs(5)));
     }
 
-    fn level(&self, level: f32, at_sample: i64) {
-        CoreSink::level(&self.dispatcher, level, at_sample);
+    fn tick(&self, at_sample: i64) {
+        CoreSink::tick(&self.dispatcher, at_sample);
+        assert!(self.dispatcher.drain(Duration::from_secs(5)));
+    }
+
+    fn token(&self, text: &str, at_sample: i64) {
+        let token = Token {
+            text: text.to_string(),
+            segment: 0,
+            tag: Some(Tag::prose()),
+            t0_sample: Some(at_sample - 160),
+            t1_sample: Some(at_sample),
+        };
+        CoreSink::token(&self.dispatcher, &token, at_sample);
         assert!(self.dispatcher.drain(Duration::from_secs(5)));
     }
 }
@@ -134,48 +147,83 @@ fn event_action(name: &str, data: JsonMap<String, JsonValue>, at_sample: i64) ->
     }
 }
 
+fn data(pairs: &[(&str, JsonValue)]) -> JsonMap<String, JsonValue> {
+    pairs
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect()
+}
+
 #[test]
-fn silence_start_tick_and_end_follow_level_samples() {
+fn silence_start_tick_and_end_follow_tick_and_token_samples() {
     let harness = Harness::new(None);
     harness.send(session_start());
-    harness.level(0.0, 1280);
+    for at in (1280..=15360).step_by(1280) {
+        harness.tick(at);
+    }
+    assert!(harness.sink.actions().is_empty());
+
+    harness.tick(16000);
     assert_eq!(
         harness.sink.actions(),
-        vec![event_action("silence_start", JsonMap::new(), 0)]
+        vec![event_action("silence_start", JsonMap::new(), 16000)]
     );
     harness.sink.actions.lock().unwrap().clear();
 
-    harness.level(0.0, 2560);
+    harness.tick(19200);
     assert!(harness.sink.actions().is_empty());
 
-    harness.level(0.0, 5120);
+    harness.tick(20000);
     assert_eq!(
         harness.sink.actions(),
         vec![event_action(
             "silence_tick",
-            [("silent_ms".to_string(), json!(250.0))]
-                .into_iter()
-                .collect(),
-            4000
+            data(&[("silent_ms", json!(1250.0))]),
+            20000
         )]
     );
     harness.sink.actions.lock().unwrap().clear();
 
-    harness.level(0.5, 6400);
+    harness.token("hello", 24000);
     assert_eq!(
         harness.sink.actions(),
         vec![event_action(
             "silence_end",
-            [
-                ("silent_ms".to_string(), json!(320.0)),
-                ("reason".to_string(), json!("speech")),
-            ]
-            .into_iter()
-            .collect(),
-            5120
+            data(&[
+                ("silent_ms", json!(1500.0)),
+                ("reason", json!("speech")),
+            ]),
+            24000
         )]
     );
     assert!(harness.sink.fatals().is_empty());
+}
+
+#[test]
+fn no_silence_before_timeout() {
+    let harness = Harness::new(None);
+    harness.send(session_start());
+    harness.tick(15980);
+    assert!(harness.sink.actions().is_empty());
+    harness.tick(16000);
+    assert_eq!(
+        harness.sink.actions(),
+        vec![event_action("silence_start", JsonMap::new(), 16000)]
+    );
+}
+
+#[test]
+fn token_resets_silence_timeout() {
+    let harness = Harness::new(None);
+    harness.send(session_start());
+    harness.token("hello", 10000);
+    harness.tick(25980);
+    assert!(harness.sink.actions().is_empty());
+    harness.tick(26000);
+    assert_eq!(
+        harness.sink.actions(),
+        vec![event_action("silence_start", JsonMap::new(), 26000)]
+    );
 }
 
 fn speaking_on(harness: &Harness) -> Option<bool> {
@@ -185,37 +233,29 @@ fn speaking_on(harness: &Harness) -> Option<bool> {
     }
 }
 
-fn feed(harness: &Harness, level: f32, at: &mut i64, frames: usize) {
-    for _ in 0..frames {
-        *at += 1280;
-        harness.level(level, *at);
-    }
-}
-
 #[test]
-fn speaking_light_tracks_voice_activity() {
+fn speaking_light_tracks_token_activity() {
     let harness = Harness::new(None);
     harness.send(session_start());
     assert_eq!(speaking_on(&harness), Some(false));
-    let mut at = 0;
-    // Quiet baseline calibrates the noise floor.
-    feed(&harness, 0.02, &mut at, 3);
-    assert_eq!(speaking_on(&harness), Some(false));
-    // The debounce needs sustained speech before turning on.
-    feed(&harness, 0.5, &mut at, 4);
+
+    harness.token("hello", 1280);
     assert_eq!(speaking_on(&harness), Some(true));
 
+    let mut at = 1280;
     let mut turned_off = false;
-    for _ in 0..30 {
-        feed(&harness, 0.02, &mut at, 1);
+    for _ in 0..20 {
+        at += 1280;
+        harness.tick(at);
         if speaking_on(&harness) == Some(false) {
             turned_off = true;
             break;
         }
     }
-    assert!(turned_off, "speaking light should turn off after a pause");
+    assert!(turned_off, "speaking light should turn off after a token timeout");
 
-    feed(&harness, 0.5, &mut at, 4);
+    at += 1280;
+    harness.token("again", at);
     assert_eq!(speaking_on(&harness), Some(true));
 
     harness.send(event("session_stop", at, "idle", JsonMap::new()));
@@ -224,143 +264,151 @@ fn speaking_light_tracks_voice_activity() {
 }
 
 #[test]
-fn speaking_light_ignores_steady_ambient_noise() {
+fn speaking_light_stays_off_without_tokens() {
     let harness = Harness::new(None);
     harness.send(session_start());
     let mut at = 0;
     for _ in 0..30 {
-        feed(&harness, 0.2, &mut at, 1);
+        at += 1280;
+        harness.tick(at);
         assert_eq!(speaking_on(&harness), Some(false), "at sample {at}");
     }
     assert!(harness.sink.fatals().is_empty());
 }
 
 #[test]
-fn speaking_light_handles_immediate_speech_at_session_start() {
+fn speaking_light_stays_on_with_steady_tokens() {
     let harness = Harness::new(None);
     harness.send(session_start());
     let mut at = 0;
-    let mut turned_on = false;
-    for level in [0.6, 0.35, 0.6, 0.35, 0.6, 0.3, 0.6, 0.6, 0.6] {
-        feed(&harness, level, &mut at, 1);
-        if speaking_on(&harness) == Some(true) {
-            turned_on = true;
-            break;
-        }
+    for _ in 0..25 {
+        at += 1280;
+        harness.token("word", at);
+        assert_eq!(speaking_on(&harness), Some(true), "at sample {at}");
     }
-    assert!(turned_on, "speech right at session start should light up");
+    assert!(harness.sink.fatals().is_empty());
+}
+
+#[test]
+fn speaking_light_tracks_multiple_token_and_silence_cycles() {
+    let harness = Harness::new(None);
+    harness.send(session_start());
+    let mut at = 0;
+
+    at += 1280;
+    harness.token("first", at);
+    assert_eq!(speaking_on(&harness), Some(true));
+
     let mut turned_off = false;
-    for _ in 0..30 {
-        feed(&harness, 0.02, &mut at, 1);
+    for _ in 0..15 {
+        at += 1280;
+        harness.tick(at);
         if speaking_on(&harness) == Some(false) {
             turned_off = true;
             break;
         }
     }
-    assert!(turned_off, "light should turn off after speech ends");
-    assert!(harness.sink.fatals().is_empty());
-}
+    assert!(turned_off, "first silence cycle should dim the light");
 
-#[test]
-fn speaking_light_triggers_over_moderate_ambient_noise() {
-    for (ambient, speech) in [(0.3, 0.55), (0.2, 0.4), (0.45, 0.7)] {
-        let harness = Harness::new(None);
-        harness.send(session_start());
-        let mut at = 0;
-        feed(&harness, ambient, &mut at, 8);
-        assert_eq!(
-            speaking_on(&harness),
-            Some(false),
-            "ambient {ambient} should stay quiet"
-        );
-        feed(&harness, speech, &mut at, 6);
-        assert_eq!(
-            speaking_on(&harness),
-            Some(true),
-            "speech {speech} over ambient {ambient} should light up"
-        );
-        feed(&harness, ambient, &mut at, 15);
-        assert_eq!(
-            speaking_on(&harness),
-            Some(false),
-            "light should turn off back at ambient {ambient}"
-        );
-        assert!(harness.sink.fatals().is_empty());
+    at += 1280;
+    harness.token("resume", at);
+    assert_eq!(speaking_on(&harness), Some(true));
+
+    let mut turned_off_again = false;
+    for _ in 0..15 {
+        at += 1280;
+        harness.tick(at);
+        if speaking_on(&harness) == Some(false) {
+            turned_off_again = true;
+            break;
+        }
     }
+    assert!(turned_off_again, "second silence cycle should dim the light");
+
+    harness.send(event("session_stop", at, "idle", JsonMap::new()));
+    assert!(harness.display.payload().is_empty());
+    assert!(harness.sink.fatals().is_empty());
 }
 
 #[test]
 fn stopping_session_closes_active_silence() {
     let harness = Harness::new(None);
     harness.send(session_start());
-    harness.level(0.0, 1280);
+    harness.tick(16000);
+    assert!(!harness.sink.actions().is_empty());
     harness.sink.actions.lock().unwrap().clear();
 
-    let mut data = JsonMap::new();
-    data.insert("action".to_string(), json!("stop"));
-    harness.send(event("session_toggle", 1280, "recording", data));
+    let mut stop_data = JsonMap::new();
+    stop_data.insert("action".to_string(), json!("stop"));
+    harness.send(event("session_toggle", 20000, "recording", stop_data));
     assert_eq!(
         harness.sink.actions(),
         vec![event_action(
             "silence_end",
-            [
-                ("silent_ms".to_string(), json!(80.0)),
-                ("reason".to_string(), json!("session_stop")),
-            ]
-            .into_iter()
-            .collect(),
-            1280
+            data(&[
+                ("silent_ms", json!(1250.0)),
+                ("reason", json!("session_stop")),
+            ]),
+            20000
         )]
     );
 
     harness.sink.actions.lock().unwrap().clear();
-    harness.send(event("session_stop", 1280, "idle", JsonMap::new()));
+    harness.send(event("session_stop", 20000, "idle", JsonMap::new()));
     assert!(harness.sink.actions().is_empty());
 
-    // Levels after stop do not emit silence events.
-    harness.level(0.0, 2560);
+    // Ticks after stop do not emit silence events.
+    harness.tick(32000);
     assert!(harness.sink.actions().is_empty());
 }
 
 #[test]
-fn silence_ignores_levels_without_a_session() {
+fn silence_ignores_ticks_without_a_session() {
     let harness = Harness::new(None);
-    harness.level(0.0, 1280);
-    harness.level(0.5, 2560);
+    harness.tick(16000);
+    harness.tick(32000);
+    harness.token("ignored", 32000);
     assert!(harness.sink.actions().is_empty());
 }
 
 #[test]
-fn silence_config_threshold_and_tick_override_defaults() {
-    let harness = Harness::new(Some(json!({"threshold": 0.2, "tick_ms": 500})));
+fn silence_config_timeout_and_tick_override_defaults() {
+    let harness = Harness::new(Some(json!({"timeout_ms": 2000, "tick_ms": 500})));
     harness.send(session_start());
-    harness.level(0.15, 8000);
+    harness.tick(8000);
+    assert!(harness.sink.actions().is_empty());
+    harness.tick(16000);
+    assert!(harness.sink.actions().is_empty());
+    harness.tick(24000);
+    assert!(harness.sink.actions().is_empty());
+    harness.tick(32000);
     assert_eq!(
         harness.sink.actions(),
-        vec![
-            event_action("silence_start", JsonMap::new(), 0),
-            event_action(
-                "silence_tick",
-                [("silent_ms".to_string(), json!(500.0))]
-                    .into_iter()
-                    .collect(),
-                8000
-            ),
-        ]
+        vec![event_action("silence_start", JsonMap::new(), 32000)]
     );
     harness.sink.actions.lock().unwrap().clear();
-    harness.level(0.3, 9600);
+
+    harness.tick(40000);
+    assert_eq!(
+        harness.sink.actions(),
+        vec![event_action(
+            "silence_tick",
+            data(&[("silent_ms", json!(2500.0))]),
+            40000
+        )]
+    );
+    harness.sink.actions.lock().unwrap().clear();
+
+    harness.token("hello", 48000);
     assert_eq!(
         harness.sink.actions(),
         vec![event_action(
             "silence_end",
-            [
-                ("silent_ms".to_string(), json!(500.0)),
-                ("reason".to_string(), json!("speech")),
-            ]
-            .into_iter()
-            .collect(),
-            8000
+            data(&[
+                ("silent_ms", json!(3000.0)),
+                ("reason", json!("speech")),
+            ]),
+            48000
         )]
     );
 }
@@ -372,12 +420,16 @@ fn silence_invalid_config_aborts_startup() {
         (json!("nope"), "plugin_config.silence must be a table"),
         (json!({"wat": 1}), "unknown plugin_config.silence key: wat"),
         (
-            json!({"threshold": 0}),
-            "threshold must be a number between 0 and 1",
+            json!({"timeout_ms": 0}),
+            "timeout_ms must be a positive integer",
         ),
         (
-            json!({"threshold": 1.5}),
-            "threshold must be a number between 0 and 1",
+            json!({"timeout_ms": 1.5}),
+            "timeout_ms must be a positive integer",
+        ),
+        (
+            json!({"timeout_ms": "100"}),
+            "timeout_ms must be a positive integer",
         ),
         (
             json!({"tick_ms": 0}),
@@ -408,75 +460,81 @@ fn silence_invalid_config_aborts_startup() {
 fn silence_resets_across_multiple_sessions_and_ignores_recording_errors() {
     let harness = Harness::new(None);
     harness.send(session_start());
-    harness.level(0.0, 1280);
+    harness.tick(16000);
+    assert!(!harness.sink.actions().is_empty());
     harness.sink.actions.lock().unwrap().clear();
 
     let mut stop_data = JsonMap::new();
     stop_data.insert("action".to_string(), json!("stop"));
-    harness.send(event("session_toggle", 1280, "recording", stop_data));
+    harness.send(event("session_toggle", 16000, "recording", stop_data));
     assert_eq!(
         harness.sink.actions(),
         vec![event_action(
             "silence_end",
-            [
-                ("silent_ms".to_string(), json!(80.0)),
-                ("reason".to_string(), json!("session_stop")),
-            ]
-            .into_iter()
-            .collect(),
-            1280
+            data(&[
+                ("silent_ms", json!(1000.0)),
+                ("reason", json!("session_stop")),
+            ]),
+            16000
         )]
     );
     harness.sink.actions.lock().unwrap().clear();
-    harness.send(event("session_stop", 1280, "idle", JsonMap::new()));
+    harness.send(event("session_stop", 16000, "idle", JsonMap::new()));
 
     // New session starts fresh at sample 0.
     harness.send(session_start());
-    harness.level(0.0, 1280);
+    harness.tick(16000);
     assert_eq!(
         harness.sink.actions(),
-        vec![event_action("silence_start", JsonMap::new(), 0)]
+        vec![event_action("silence_start", JsonMap::new(), 16000)]
     );
     harness.sink.actions.lock().unwrap().clear();
 
     // A stt-final error while recording does not end silence detection.
     harness.send(event(
         "error",
-        1280,
+        16000,
         "recording",
-        [("source".to_string(), json!("stt-final"))]
-            .into_iter()
-            .collect(),
+        data(&[("source", json!("stt-final"))]),
     ));
-    harness.level(0.0, 5120);
+    harness.tick(20000);
     assert_eq!(
         harness.sink.actions(),
         vec![event_action(
             "silence_tick",
-            [("silent_ms".to_string(), json!(250.0))]
-                .into_iter()
-                .collect(),
-            4000
+            data(&[("silent_ms", json!(1250.0))]),
+            20000
         )]
     );
     harness.sink.actions.lock().unwrap().clear();
 
-    // A fatal idle error clears the active stretch without emitting end.
-    harness.send(event("error", 5120, "idle", JsonMap::new()));
-    assert!(harness.sink.actions().is_empty());
-    harness.level(0.0, 6400);
+    // A fatal idle error closes the active stretch and resets.
+    harness.send(event("error", 20000, "idle", JsonMap::new()));
+    assert_eq!(
+        harness.sink.actions(),
+        vec![event_action(
+            "silence_end",
+            data(&[
+                ("silent_ms", json!(1250.0)),
+                ("reason", json!("session_stop")),
+            ]),
+            20000
+        )]
+    );
+    harness.sink.actions.lock().unwrap().clear();
+    harness.tick(40000);
     assert!(harness.sink.actions().is_empty());
 }
 
 #[test]
-fn silence_ignores_levels_before_session_start_event_on_restart() {
+fn silence_ignores_ticks_before_session_start_event_on_restart() {
     let harness = Harness::new(None);
-    harness.level(0.0, 1280);
+    harness.tick(16000);
     assert!(harness.sink.actions().is_empty());
     harness.send(session_start());
-    harness.level(0.0, 1280);
+    harness.tick(16000);
     assert_eq!(
         harness.sink.actions(),
-        vec![event_action("silence_start", JsonMap::new(), 0)]
+        vec![event_action("silence_start", JsonMap::new(), 16000)]
     );
 }

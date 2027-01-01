@@ -9,6 +9,7 @@
     use sttpipe_dictation::display::DisplayStore;
     use sttpipe_dictation::formatting::Tag;
     use sttpipe_dictation::stream::{Action, CoreSink, Event, OutputOp};
+    use sttpipe_dictation::tokens::Token;
 
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1023,17 +1024,17 @@
     }
 
     #[test]
-    fn on_level_delivers_raw_levels_and_applies_actions() {
-        let dir = temp_dir("on-level");
+    fn on_tick_and_token_deliver_clock_and_tokens_and_apply_actions() {
+        let dir = temp_dir("on-tick-token");
         let (log, logs) = capture_logs();
         let consumer = load_consumer(
             &dir,
-            "leveler",
+            "clocker",
             r#"
             local vb = require("sttpipe")
             return {
-              on_level = function(level, at_sample)
-                vb.log(string.format("level:%.2f:%d", level, at_sample))
+              on_tick = function(at_sample)
+                vb.log("tick:" .. at_sample)
                 if at_sample == 1280 then
                   return {
                     {
@@ -1044,6 +1045,22 @@
                     },
                   }
                 end
+              end,
+              on_token = function(token, at_sample)
+                vb.log(
+                  "token:" .. token.text .. ":" .. token.segment
+                    .. ":" .. tostring(token.tag) .. ":" .. at_sample
+                    .. ":" .. tostring(token.t0_sample)
+                    .. ":" .. tostring(token.t1_sample)
+                )
+                return {
+                  {
+                    op = "event",
+                    name = "speech",
+                    data = {},
+                    at_sample = at_sample,
+                  },
+                }
               end,
             }
             "#,
@@ -1064,24 +1081,54 @@
         );
         let sink = Arc::new(RecordingSink::new());
         let dispatcher = Dispatcher::new(vec![consumer, ignored], sink.clone(), log.clone());
-        dispatcher.level(0.25, 1280);
-        dispatcher.level(0.5, 2560);
-        assert!(wait_log(&logs, "level:0.50:2560", Duration::from_secs(2)));
+        dispatcher.tick(1280);
+        dispatcher.tick(2560);
+        dispatcher.token(
+            &Token {
+                text: "hi".to_string(),
+                segment: 2,
+                tag: Some(Tag::prose()),
+                t0_sample: Some(100),
+                t1_sample: Some(200),
+            },
+            2560,
+        );
+        assert!(wait_log(
+            &logs,
+            "token:hi:2:prose:2560:100:200",
+            Duration::from_secs(2)
+        ));
         assert!(dispatcher.drain(Duration::from_secs(2)));
         assert_eq!(
             sink.actions(),
-            vec![Action::Event {
-                name: "silence_start".to_string(),
-                data: JsonMap::new(),
-                at_sample: Some(0),
-            }]
+            vec![
+                Action::Event {
+                    name: "silence_start".to_string(),
+                    data: JsonMap::new(),
+                    at_sample: Some(0),
+                },
+                Action::Event {
+                    name: "speech".to_string(),
+                    data: JsonMap::new(),
+                    at_sample: Some(2560),
+                },
+            ]
         );
         let captured = logs.lock().unwrap();
-        assert!(captured.iter().any(|line| line == "level:0.25:1280"));
+        assert!(captured.iter().any(|line| line == "tick:1280"));
+        assert!(captured.iter().any(|line| line == "tick:2560"));
         assert_eq!(
-            captured.iter().filter(|line| line.contains("level:")).count(),
+            captured.iter().filter(|line| line.starts_with("tick:")).count(),
             2,
-            "only on_level consumers receive levels: {captured:?}"
+            "only on_tick consumers receive ticks: {captured:?}"
+        );
+        assert_eq!(
+            captured
+                .iter()
+                .filter(|line| line.starts_with("token:"))
+                .count(),
+            1,
+            "only on_token consumers receive tokens: {captured:?}"
         );
         drop(captured);
         dispatcher.close();
@@ -1379,20 +1426,20 @@
     }
 
     #[test]
-    fn stale_level_action_is_dropped_via_apply_for_session() {
-        let dir = temp_dir("stale-level-session");
+    fn stale_tick_action_is_dropped_via_apply_for_session() {
+        let dir = temp_dir("stale-tick-session");
         let (log, logs) = capture_logs();
         let consumer = load_consumer(
             &dir,
-            "leveler",
+            "clocker",
             r#"
             local vb = require("sttpipe")
             return {
-              on_level = function(level, at_sample)
+              on_tick = function(at_sample)
                 if at_sample ~= 1280 then
                   return nil
                 end
-                vb.log("level-start")
+                vb.log("tick-start")
                 vb.sleep(0.1)
                 return {
                   {
@@ -1419,9 +1466,9 @@
         );
         event.session = 1;
         dispatcher.event(event);
-        dispatcher.level(0.0, 1280);
-        assert!(wait_log(&logs, "level-start", Duration::from_secs(2)));
-        // Simulate the session generation advancing while the level callback
+        dispatcher.tick(1280);
+        assert!(wait_log(&logs, "tick-start", Duration::from_secs(2)));
+        // Simulate the session generation advancing while the tick callback
         // is still running; its returned action must be dropped.
         sink.current
             .store(2, std::sync::atomic::Ordering::SeqCst);

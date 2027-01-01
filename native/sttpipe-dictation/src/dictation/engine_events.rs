@@ -109,7 +109,7 @@ impl Inner {
         let frame_end = at_sample.max(frame_start);
         self.last_level_sample = frame_end;
         self.sample = frame_end;
-        self.sink.level(target, at_sample);
+        self.sink.tick(at_sample);
     }
 
     pub(crate) fn on_tokens(
@@ -187,6 +187,7 @@ impl Inner {
             t0_sample: Some(t0),
             t1_sample: Some(t1),
         };
+        self.sink.token(&token, self.sample);
         if self.config.output_mode == OutputMode::Segment {
             self.segment.as_mut().unwrap().buffered.push(token);
             return Ok(());

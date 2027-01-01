@@ -28,8 +28,12 @@ impl CoreSink for BroadcastSink {
         self.inner.event(event);
     }
 
-    fn level(&self, level: f32, at_sample: i64) {
-        self.inner.level(level, at_sample);
+    fn tick(&self, at_sample: i64) {
+        self.inner.tick(at_sample);
+    }
+
+    fn token(&self, token: &Token, at_sample: i64) {
+        self.inner.token(token, at_sample);
     }
 
     fn flush_plugin_events(&self) -> bool {

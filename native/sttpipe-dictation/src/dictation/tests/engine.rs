@@ -369,6 +369,67 @@ fn generic_named_event_action_records_at_sample() {
 }
 
 #[test]
+fn tick_is_forwarded_on_audio_frames() {
+    let h = make();
+    h.start();
+    h.capture.emit(1280);
+    assert_eq!(h.ticks(), vec![1280]);
+    h.capture.emit(640);
+    assert_eq!(h.ticks(), vec![1280, 1920]);
+}
+
+fn one_stt_token(text: &str) -> SttToken {
+    SttToken {
+        text: text.to_string(),
+        t0_ms: Some(0),
+        t1_ms: Some(500),
+    }
+}
+
+#[test]
+fn token_is_delivered_in_stream_mode() {
+    let h = make();
+    h.start();
+    h.capture.emit(8000);
+    h.stt.update_tokens("hello", vec![one_stt_token("Hello")]);
+    let tokens = h.tokens();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].0.text.trim(), "hello");
+    assert_eq!(tokens[0].0.t0_sample, Some(0));
+    assert_eq!(tokens[0].0.t1_sample, Some(8000));
+    assert_eq!(tokens[0].1, 8000);
+}
+
+#[test]
+fn token_is_delivered_before_segment_buffering() {
+    let h = make_with(OutputMode::Segment, Vec::new(), |_| {});
+    h.start();
+    h.capture.emit(8000);
+    h.stt.update_tokens("hello", vec![one_stt_token("Hello")]);
+    let tokens = h.tokens();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].0.text.trim(), "hello");
+    assert_eq!(tokens[0].1, 8000);
+    assert_eq!(h.rendered(), "");
+    h.daemon.session_toggle();
+    h.stt.final_text("Hello");
+    assert_eq!(h.tokens().len(), 1);
+}
+
+#[test]
+fn token_is_delivered_in_draft_mode() {
+    let h = make_with(OutputMode::Draft, Vec::new(), |_| {});
+    h.start();
+    h.capture.emit(8000);
+    h.stt.update_tokens("hello", vec![one_stt_token("Hello")]);
+    let tokens = h.tokens();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].0.text.trim(), "hello");
+    assert_eq!(tokens[0].1, 8000);
+    assert_eq!(h.rendered(), "");
+}
+
+#[test]
 fn edit_barrier_stays_within_the_open_segment() {
     let h = make();
     h.start();

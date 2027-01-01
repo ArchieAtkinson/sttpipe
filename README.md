@@ -138,11 +138,11 @@ silence_end = ["~/bin/after-silence"]
 
 ### Silence events
 
-The default `silence` plugin emits generic `silence_start` / `silence_tick` / `silence_end` events while recording and publishes the `silence.speaking` display light; see [docs/api.md](docs/api.md#silence) for event payloads and [docs/api.md](docs/api.md#plugin-settings) for settings and defaults. A plugin or hook can react to these events; the `pause` plugin is the bundled consumer. Configure the threshold and tick interval under `[plugin_config.silence]`:
+The default `silence` plugin emits generic `silence_start` / `silence_tick` / `silence_end` events while recording and publishes the `silence.speaking` display light; see [docs/api.md](docs/api.md#silence) for event payloads and [docs/api.md](docs/api.md#plugin-settings) for settings and defaults. A plugin or hook can react to these events; the `pause` plugin is the bundled consumer. Configure the token-gap timeout and tick interval under `[plugin_config.silence]`:
 
 ```toml
 [plugin_config.silence]
-threshold = 0.05
+timeout_ms = 1000
 tick_ms = 250
 ```
 
@@ -225,7 +225,7 @@ The panel renders a fixed set of items chosen by `overlay_items` in order. Defau
 - `state`: a recording dot plus `REC` (recording), `IDLE`, or `OFF` (offline/unreachable).
 - `tag`: the active tag (omitted when none is active).
 - `draft`: the draft notepad card (finalized draft text, corrected in-progress text, and the tentative tail in three shades). It expands from under the pill when recording starts, even before text arrives, and collapses when the draft is cleared or the session goes idle empty. Only useful with `output_mode = "draft"`.
-- `<plugin>.<item>`: a display item published by a plugin. The default `silence.speaking` is a light that is lit while you are talking and dim while silent; it is omitted outside recording. Missing or unpublished items are skipped.
+- `<plugin>.<item>`: a display item published by a plugin. The default `silence.speaking` is a light that is lit after committed tokens arrive and dim when tokens time out; it is omitted outside recording. Missing or unpublished items are skipped.
 
 Unknown item names are skipped and logged once at startup. There is no stylesheet, script module, click handling or free-form bar configuration in this pass.
 
@@ -298,7 +298,7 @@ status                            # print "<state> <tag>", e.g. "recording thoug
 
 `live_typing` and `stream_output` were replaced by `output_mode`; a config that still sets either is rejected at startup with a migration error.
 
-Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by each loaded plugin. The bundled settings are `plugin_config.cues` (`tag_cues`), `plugin_config.silence` (`threshold`, `tick_ms`) and `plugin_config.pause` (`pause_ms`, `action`, `tag`, `emit_marker`). Unknown keys in a loaded plugin's section abort startup. `hooks` and `commands` are top-level tables for their plugins, not `plugin_config` sections.
+Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by each loaded plugin. The bundled settings are `plugin_config.cues` (`tag_cues`), `plugin_config.silence` (`timeout_ms`, `tick_ms`) and `plugin_config.pause` (`pause_ms`, `action`, `tag`, `emit_marker`). Unknown keys in a loaded plugin's section abort startup. `hooks` and `commands` are top-level tables for their plugins, not `plugin_config` sections.
 
 ## Troubleshooting and caveats
 

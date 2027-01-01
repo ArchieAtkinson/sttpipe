@@ -2,7 +2,7 @@ use mlua::{Lua, Table, Value};
 use sttpipe_dictation::formatting::Tag;
 use sttpipe_dictation::tokens::Token;
 
-pub(super) fn token_to_lua(lua: &Lua, token: &Token) -> mlua::Result<Value> {
+pub(crate) fn token_to_lua(lua: &Lua, token: &Token) -> mlua::Result<Value> {
     let table = lua.create_table()?;
     table.set("text", token.text.as_str())?;
     table.set("segment", token.segment)?;

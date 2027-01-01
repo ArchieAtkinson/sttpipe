@@ -58,7 +58,8 @@ pub(super) fn detect_roles(table: &Table) -> mlua::Result<PluginRoles> {
     let has_formatter = table_has_function(table, "format")?;
     let has_consumer = table_has_function(table, "on_ops")?
         || table_has_function(table, "on_event")?
-        || table_has_function(table, "on_level")?
+        || table_has_function(table, "on_tick")?
+        || table_has_function(table, "on_token")?
         || table_has_function(table, "on_command")?
         || table_has_function(table, "on_job")?
         || table_has_function(table, "on_message")?;

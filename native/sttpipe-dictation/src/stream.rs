@@ -111,9 +111,13 @@ pub trait Transformer: Send {
 pub trait CoreSink: Send + Sync {
     fn output(&self, op: OutputOp);
     fn event(&self, event: Event);
-    /// Raw audio level updates while recording, delivered to consumer plugins
-    /// that opt in with `on_level(level, at_sample)`.
-    fn level(&self, _level: f32, _at_sample: i64) {}
+    /// Sample-clock tick delivered to consumer plugins that opt in with
+    /// `on_tick(at_sample)`, once per audio frame while recording.
+    fn tick(&self, _at_sample: i64) {}
+    /// Committed token delivered to consumer plugins that opt in with
+    /// `on_token(token, at_sample)`; `at_sample` is the capture sample when
+    /// the token was processed.
+    fn token(&self, _token: &Token, _at_sample: i64) {}
     /// Waits for plugins to apply session-start event actions. Default sinks
     /// (tests and synchronous embedders) complete immediately.
     fn flush_plugin_events(&self) -> bool {

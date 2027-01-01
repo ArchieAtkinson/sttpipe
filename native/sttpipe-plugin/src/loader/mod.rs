@@ -491,19 +491,20 @@ mod tests {
     }
 
     #[test]
-    fn on_level_only_plugin_is_detected_as_consumer() {
-        let dir = temp_dir("on-level-role");
+    fn on_tick_and_token_only_plugin_is_detected_as_consumer() {
+        let dir = temp_dir("on-tick-role");
         let (log, _) = capture_logs();
         write_plugin(
             &dir,
-            "level_only",
+            "clock_only",
             r#"
             return {
-              on_level = function(level, at_sample) end,
+              on_tick = function(at_sample) end,
+              on_token = function(token, at_sample) end,
             }
             "#,
         );
-        let loaded = load_plugins(&config_for(&dir, &["level_only"]), log).unwrap();
+        let loaded = load_plugins(&config_for(&dir, &["clock_only"]), log).unwrap();
         assert_eq!(loaded.len(), 1);
         assert!(loaded[0].roles.consumer);
         assert!(!loaded[0].roles.transformer);

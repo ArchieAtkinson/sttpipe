@@ -24,7 +24,8 @@ pub(super) fn build_module(
     features.set("send", true)?;
     features.set("role", true)?;
     features.set("display", true)?;
-    features.set("level", true)?;
+    features.set("tick", true)?;
+    features.set("token", true)?;
     module.set("features", features)?;
     module.set("config", Value::Table(config_table.clone()))?;
 

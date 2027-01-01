@@ -124,18 +124,28 @@ impl CoreSink for Dispatcher {
         }
     }
 
-    fn level(&self, level: f32, at_sample: i64) {
+    fn tick(&self, at_sample: i64) {
         use std::sync::atomic::Ordering;
         let session = self.session.load(Ordering::SeqCst);
         for worker in &self.workers {
-            if worker.accepts_level() {
+            if worker.accepts_tick() {
                 worker
                     .queue
-                    .enqueue(Message::Level {
-                        level,
-                        at_sample,
-                        session,
-                    });
+                    .enqueue(Message::Tick { at_sample, session });
+            }
+        }
+    }
+
+    fn token(&self, token: &sttpipe_dictation::tokens::Token, at_sample: i64) {
+        use std::sync::atomic::Ordering;
+        let session = self.session.load(Ordering::SeqCst);
+        for worker in &self.workers {
+            if worker.accepts_token() {
+                worker.queue.enqueue(Message::Token {
+                    token: token.clone(),
+                    at_sample,
+                    session,
+                });
             }
         }
     }
