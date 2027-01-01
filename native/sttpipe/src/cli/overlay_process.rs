@@ -1,6 +1,8 @@
 use std::io;
 use std::path::Path;
-use std::process::{Child, Command as ProcessCommand};
+use std::process::Child;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant};
 
 pub fn overlay_command(exe: &Path, config_path: Option<&Path>) -> Vec<String> {
@@ -71,6 +73,7 @@ pub(crate) fn stop_overlay(process: &mut dyn OverlayProcess) {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn spawn_overlay_child(argv: &[String]) -> io::Result<Child> {
     if argv.is_empty() {
         return Err(io::Error::new(
@@ -101,6 +104,7 @@ where
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn start_overlay(config_path: Option<&Path>) -> Option<Child> {
     match std::env::current_exe() {
         Ok(exe) => start_overlay_with(&exe, config_path, spawn_overlay_child, |line| {
@@ -111,4 +115,10 @@ pub(crate) fn start_overlay(config_path: Option<&Path>) -> Option<Child> {
             None
         }
     }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn start_overlay(_config_path: Option<&Path>) -> Option<Child> {
+    eprintln!("sttpipe: overlay is not supported on this platform yet");
+    None
 }

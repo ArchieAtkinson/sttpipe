@@ -4,6 +4,15 @@ use serde_json::{json, Value as JsonValue};
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_os = "macos")]
+const EXPECTED_WTYPE_BIN: &str = "sttpipe-type";
+#[cfg(not(target_os = "macos"))]
+const EXPECTED_WTYPE_BIN: &str = "wtype";
+#[cfg(target_os = "macos")]
+const EXPECTED_PLAYER_CMD: &str = "afplay";
+#[cfg(not(target_os = "macos"))]
+const EXPECTED_PLAYER_CMD: &str = "pw-play";
+
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -38,9 +47,9 @@ fn defaults_without_config_file() {
     let env = fixture(&root);
     let config = load_config(Some(&root.join("missing.toml")), &env).unwrap();
     assert_eq!(config.socket_path, root.join("run").join("sttpipe.sock"));
-    assert_eq!(config.wtype_bin, "wtype");
+    assert_eq!(config.wtype_bin, EXPECTED_WTYPE_BIN);
     assert_eq!(config.key_delay_ms, 25);
-    assert_eq!(config.player_cmd, vec!["pw-play".to_string()]);
+    assert_eq!(config.player_cmd, vec![EXPECTED_PLAYER_CMD.to_string()]);
     assert_eq!(
         config.cue_dir,
         root.join("cache").join("sttpipe").join("cues")
@@ -414,7 +423,7 @@ fn config_view_has_all_contract_fields() {
         view["plugins"],
         json!(["dictation", "markdown", "helix", "hooks", "cues", "silence"])
     );
-    assert_eq!(view["player_cmd"], json!(["pw-play"]));
+    assert_eq!(view["player_cmd"], json!([EXPECTED_PLAYER_CMD]));
     assert_eq!(view["stt_stream_mode"], json!("cache_aware"));
     assert_eq!(view["output_mode"], json!("stream"));
 }

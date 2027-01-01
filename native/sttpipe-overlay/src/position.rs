@@ -2,18 +2,31 @@ use std::fs;
 
 const POSITION_FILE_NAME: &str = "overlay-position.json";
 
+pub(crate) fn position_file_path_for_platform(
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    macos: bool,
+) -> Option<std::path::PathBuf> {
+    let home = home.filter(|value| !value.is_empty());
+    if macos {
+        return Some(
+            std::path::PathBuf::from(home?)
+                .join("Library/Application Support/sttpipe")
+                .join(POSITION_FILE_NAME),
+        );
+    }
+    let state_home = xdg_state_home
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.map(|home| std::path::PathBuf::from(home).join(".local/state")))?;
+    Some(state_home.join("sttpipe").join(POSITION_FILE_NAME))
+}
+
 pub(crate) fn position_file_path_with(
     xdg_state_home: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
 ) -> Option<std::path::PathBuf> {
-    let state_home = xdg_state_home
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            home.filter(|value| !value.is_empty())
-                .map(|home| std::path::PathBuf::from(home).join(".local/state"))
-        })?;
-    Some(state_home.join("sttpipe").join(POSITION_FILE_NAME))
+    position_file_path_for_platform(xdg_state_home, home, cfg!(target_os = "macos"))
 }
 
 pub fn position_file_path() -> Option<std::path::PathBuf> {
@@ -67,24 +80,37 @@ mod tests {
         let xdg = OsString::from("/tmp/fake-xdg-state");
         let home = OsString::from("/tmp/fake-home");
         assert_eq!(
-            position_file_path_with(Some(xdg.clone()), Some(home.clone())),
+            position_file_path_for_platform(Some(xdg.clone()), Some(home.clone()), false),
             Some(PathBuf::from(
                 "/tmp/fake-xdg-state/sttpipe/overlay-position.json"
             ))
         );
         assert_eq!(
-            position_file_path_with(None, Some(home.clone())),
+            position_file_path_for_platform(None, Some(home.clone()), false),
             Some(PathBuf::from(
                 "/tmp/fake-home/.local/state/sttpipe/overlay-position.json"
             ))
         );
         assert_eq!(
-            position_file_path_with(Some(OsString::new()), Some(home)),
+            position_file_path_for_platform(Some(OsString::new()), Some(home.clone()), false),
             Some(PathBuf::from(
                 "/tmp/fake-home/.local/state/sttpipe/overlay-position.json"
             ))
         );
-        assert_eq!(position_file_path_with(None, None), None);
+        assert_eq!(
+            position_file_path_for_platform(Some(xdg), Some(home.clone()), true),
+            Some(PathBuf::from(
+                "/tmp/fake-home/Library/Application Support/sttpipe/overlay-position.json"
+            ))
+        );
+        assert_eq!(
+            position_file_path_for_platform(None, Some(home), true),
+            Some(PathBuf::from(
+                "/tmp/fake-home/Library/Application Support/sttpipe/overlay-position.json"
+            ))
+        );
+        assert_eq!(position_file_path_for_platform(None, None, false), None);
+        assert_eq!(position_file_path_for_platform(None, None, true), None);
     }
 
     #[test]

@@ -2,12 +2,15 @@ use crate::cli::daemon::{dispatch_request, DaemonActions, DaemonQueries};
 use crate::cli::overlay_process::{start_overlay, stop_overlay};
 use serde_json::{Map, Value};
 use std::fs;
+#[cfg(not(target_os = "macos"))]
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use sttpipe_core::capture::{AudioFrame, Capture, PwRecordCapture};
+use sttpipe_core::capture::Capture;
+#[cfg(not(target_os = "macos"))]
+use sttpipe_core::capture::{AudioFrame, PwRecordCapture};
 use sttpipe_core::stt::SttProcess;
 use sttpipe_toolkit::config::{resolve_worker_bin, Config, Env};
 use sttpipe_toolkit::dictation::Daemon;
@@ -80,8 +83,10 @@ pub(crate) fn build_plugins(
     (transformers, formatters, consumers)
 }
 
+#[cfg(not(target_os = "macos"))]
 struct BinaryCapture(PwRecordCapture);
 
+#[cfg(not(target_os = "macos"))]
 impl Capture for BinaryCapture {
     fn start(
         &mut self,
@@ -157,16 +162,19 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
         move || SttProcess::new(command.clone(), log.clone())
     };
     let stt = make_stt();
-    let capture = BinaryCapture(PwRecordCapture::new(
+    #[cfg(target_os = "macos")]
+    let capture: Box<dyn Capture> = Box::new(sttpipe_core::capture::MacCapture::new(80));
+    #[cfg(not(target_os = "macos"))]
+    let capture: Box<dyn Capture> = Box::new(BinaryCapture(PwRecordCapture::new(
         config.capture_bin.clone(),
         config.capture_target.clone(),
         80,
-    ));
+    )));
     let core_config = config.core_config();
     let daemon = Daemon::new(
         core_config,
         Arc::clone(&display),
-        Box::new(capture),
+        capture,
         stt,
         Box::new(make_stt),
         pipeline,

@@ -79,6 +79,39 @@ pub(super) fn string_list(
     }
 }
 
+#[cfg(target_os = "macos")]
+const DEFAULT_WTYPE_BIN: &str = "sttpipe-type";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_WTYPE_BIN: &str = "wtype";
+
+struct PlatformDirs {
+    state_home: PathBuf,
+    cache_home: PathBuf,
+    data_home: PathBuf,
+    config_home: PathBuf,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_dirs(env: &Env, home: &Path) -> PlatformDirs {
+    PlatformDirs {
+        state_home: xdg_dir(env, "XDG_STATE_HOME", home.join(".local").join("state")),
+        cache_home: xdg_dir(env, "XDG_CACHE_HOME", home.join(".cache")),
+        data_home: xdg_dir(env, "XDG_DATA_HOME", home.join(".local").join("share")),
+        config_home: xdg_dir(env, "XDG_CONFIG_HOME", home.join(".config")),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_dirs(_env: &Env, home: &Path) -> PlatformDirs {
+    let app_support = home.join("Library").join("Application Support");
+    PlatformDirs {
+        state_home: app_support.clone(),
+        cache_home: home.join("Library").join("Caches"),
+        data_home: app_support.clone(),
+        config_home: app_support,
+    }
+}
+
 pub(super) fn default_config(env: &Env) -> Config {
     let home = env.home();
     let runtime_dir = env.get("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
@@ -89,13 +122,15 @@ pub(super) fn default_config(env: &Env) -> Config {
             std::env::temp_dir().join(format!("sttpipe-{uid}.sock"))
         }
     };
-    let state_home = xdg_dir(env, "XDG_STATE_HOME", home.join(".local").join("state"));
-    let cache_home = xdg_dir(env, "XDG_CACHE_HOME", home.join(".cache"));
-    let data_home = xdg_dir(env, "XDG_DATA_HOME", home.join(".local").join("share"));
-    let config_home = xdg_dir(env, "XDG_CONFIG_HOME", home.join(".config"));
+    let PlatformDirs {
+        state_home,
+        cache_home,
+        data_home,
+        config_home,
+    } = platform_dirs(env, &home);
     Config {
         socket_path,
-        wtype_bin: "wtype".to_string(),
+        wtype_bin: DEFAULT_WTYPE_BIN.to_string(),
         key_delay_ms: 25,
         player_cmd: DEFAULT_PLAYER_CMD.iter().map(|s| s.to_string()).collect(),
         cue_dir: cache_home.join("sttpipe").join("cues"),
@@ -134,10 +169,10 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     let mut config = default_config(env);
     let path = match path {
         Some(path) => path.to_path_buf(),
-        None => {
-            let config_home = xdg_dir(env, "XDG_CONFIG_HOME", home.join(".config"));
-            config_home.join("sttpipe").join("config.toml")
-        }
+        None => platform_dirs(env, &home)
+            .config_home
+            .join("sttpipe")
+            .join("config.toml"),
     };
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,

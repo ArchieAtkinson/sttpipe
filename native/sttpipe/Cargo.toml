@@ -3,23 +3,53 @@ name = "sttpipe"
 version.workspace = true
 license.workspace = true
 edition = "2021"
+default-run = "sttpipe"
 
 [[bin]]
 name = "sttpipe"
 path = "src/main.rs"
 
+[[bin]]
+name = "sttpipe-type"
+path = "src/bin/sttpipe-type.rs"
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
-wayland-client = { version = "0.31", default-features = false }
-wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "unstable"] }
 sttpipe-core = { path = "../sttpipe-core" }
 sttpipe-overlay = { path = "../sttpipe-overlay" }
 sttpipe-protocol = { path = "../sttpipe-protocol" }
 sttpipe-toolkit = { path = "../sttpipe-toolkit" }
 tiny-skia = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
+wayland-client = { version = "0.31", default-features = false }
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "unstable"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = { version = "0.3", features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
+objc2-foundation = { version = "0.3", features = ["NSDate", "NSTimer"] }
+objc2-application-services = { version = "0.3", features = ["AXUIElement", "HIServices"] }
 
 [dev-dependencies]
 mlua = { version = "0.10", features = ["lua54", "vendored", "send", "serialize"] }

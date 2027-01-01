@@ -11,7 +11,32 @@ use args::{parse_args, Command};
 use client::send_simple;
 use serde_json::{Map, Value};
 use serve::serve;
-use sttpipe_toolkit::config::{load_config, Env};
+use sttpipe_toolkit::config::{load_config, Config, Env};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_overlay(config: &Config) -> i32 {
+    let overlay_config = sttpipe_protocol::overlay::OverlayConfig::new(
+        config.socket_path.clone(),
+        config.overlay_items.clone(),
+    );
+    #[cfg(target_os = "linux")]
+    let result = crate::overlay::wayland::run(&overlay_config);
+    #[cfg(target_os = "macos")]
+    let result = crate::overlay::macos::run(&overlay_config);
+    match result {
+        Ok(()) => 0,
+        Err(reason) => {
+            eprintln!("sttpipe: {reason}");
+            1
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn run_overlay(_config: &Config) -> i32 {
+    eprintln!("sttpipe: overlay is not supported on this platform yet");
+    1
+}
 
 const USAGE: &str =
     "usage: sttpipe [--config PATH] {serve [--overlay],overlay,session-toggle,tag,command,status} ...";
@@ -38,19 +63,7 @@ pub fn run(argv: Vec<String>, env: &Env) -> i32 {
     };
     match parsed.command {
         Command::Serve { overlay } => serve(&config, env, overlay, parsed.config.as_deref()),
-        Command::Overlay => {
-            let overlay_config = sttpipe_protocol::overlay::OverlayConfig::new(
-                config.socket_path.clone(),
-                config.overlay_items.clone(),
-            );
-            match crate::overlay::wayland::run(&overlay_config) {
-                Ok(()) => 0,
-                Err(reason) => {
-                    eprintln!("sttpipe: {reason}");
-                    1
-                }
-            }
-        }
+        Command::Overlay => run_overlay(&config),
         Command::SessionToggle => send_simple(&config, "session-toggle", Map::new()),
         Command::Status => send_simple(&config, "status", Map::new()),
         Command::Tag(name) => {

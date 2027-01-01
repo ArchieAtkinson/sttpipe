@@ -6,6 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::MacCapture;
+
 pub const SAMPLE_RATE: u32 = 16000;
 pub const BYTES_PER_SAMPLE: usize = 4;
 
