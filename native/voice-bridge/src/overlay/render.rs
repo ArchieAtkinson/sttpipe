@@ -54,7 +54,8 @@ const DRAFT_GAP: f32 = 6.0;
 const DRAFT_PADDING_TOP: f32 = 8.0;
 const DRAFT_PADDING_BOTTOM: f32 = 10.0;
 const DRAFT_MAX_LINES: usize = 5;
-const TENTATIVE_TEXT_COLOR: (u8, u8, u8) = (160, 168, 182);
+const DRAFT_PREVIEW_COLOR: (u8, u8, u8) = (196, 202, 214);
+const DRAFT_TENTATIVE_COLOR: (u8, u8, u8) = MUTED_TEXT_COLOR;
 
 fn text_width(font: &Font, text: &str, px: f32) -> f32 {
     text.chars()
@@ -115,118 +116,190 @@ fn panel_width(panel: &PanelModel, font: &Font) -> u32 {
     }
 }
 
-fn flush_styled_line(chars: &[(char, (u8, u8, u8))]) -> Vec<(String, (u8, u8, u8))> {
+#[derive(Debug, Clone, PartialEq)]
+struct DraftSpan {
+    text: String,
+    color: (u8, u8, u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct DraftLine {
+    spans: Vec<DraftSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DraftLayout {
+    lines: Vec<DraftLine>,
+    clipped: bool,
+}
+
+enum DraftAtom {
+    Space,
+    Newline,
+    Word { text: String, color: (u8, u8, u8) },
+}
+
+fn draft_runs(draft: &DraftView) -> Vec<(String, (u8, u8, u8))> {
+    let parts = [
+        (draft.text.as_str(), TEXT_COLOR),
+        (draft.preview.as_str(), DRAFT_PREVIEW_COLOR),
+        (draft.tentative.as_str(), DRAFT_TENTATIVE_COLOR),
+    ];
     let mut runs: Vec<(String, (u8, u8, u8))> = Vec::new();
-    for (ch, color) in chars {
-        if let Some(last) = runs.last_mut() {
-            if last.1 == *color {
-                last.0.push(*ch);
-                continue;
+    let mut last_char: Option<char> = None;
+    for (text, color) in parts {
+        if text.is_empty() {
+            continue;
+        }
+        if let (Some(previous), Some(next)) = (last_char, text.chars().next()) {
+            if !previous.is_whitespace() && !next.is_whitespace() {
+                runs.push((" ".to_string(), color));
             }
         }
-        runs.push((ch.to_string(), *color));
+        runs.push((text.to_string(), color));
+        last_char = text.chars().last();
     }
     runs
 }
 
-fn wrap_styled(
-    font: &Font,
-    segments: &[(&str, (u8, u8, u8))],
-    px: f32,
-    max_width: f32,
-) -> Vec<Vec<(String, (u8, u8, u8))>> {
-    let mut paragraphs: Vec<Vec<(char, (u8, u8, u8))>> = vec![Vec::new()];
-    for (text, color) in segments {
+fn draft_atoms(runs: &[(String, (u8, u8, u8))]) -> Vec<DraftAtom> {
+    let mut atoms = Vec::new();
+    let mut pending_space = false;
+    for (text, color) in runs {
+        let mut word = String::new();
         for ch in text.chars() {
             if ch == '\n' {
-                paragraphs.push(Vec::new());
-            } else {
-                paragraphs
-                    .last_mut()
-                    .unwrap()
-                    .push((ch, *color));
-            }
-        }
-    }
-    let mut lines: Vec<Vec<(String, (u8, u8, u8))>> = Vec::new();
-    for paragraph in paragraphs {
-        if paragraph.is_empty() {
-            continue;
-        }
-        let mut words: Vec<Vec<(char, (u8, u8, u8))>> = Vec::new();
-        let mut word: Vec<(char, (u8, u8, u8))> = Vec::new();
-        for item in paragraph {
-            if item.0 == ' ' {
                 if !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
+                    atoms.push(DraftAtom::Word {
+                        text: std::mem::take(&mut word),
+                        color: *color,
+                    });
+                }
+                atoms.push(DraftAtom::Newline);
+                pending_space = false;
+            } else if ch.is_whitespace() {
+                if !word.is_empty() {
+                    atoms.push(DraftAtom::Word {
+                        text: std::mem::take(&mut word),
+                        color: *color,
+                    });
+                }
+                if !matches!(atoms.last(), None | Some(DraftAtom::Newline)) {
+                    pending_space = true;
                 }
             } else {
-                word.push(item);
+                if pending_space {
+                    atoms.push(DraftAtom::Space);
+                    pending_space = false;
+                }
+                word.push(ch);
             }
         }
         if !word.is_empty() {
-            words.push(word);
-        }
-        if words.is_empty() {
-            continue;
-        }
-        let space_width = text_width(font, " ", px);
-        let mut line: Vec<(char, (u8, u8, u8))> = Vec::new();
-        let mut line_width = 0.0_f32;
-        for word in words {
-            let word_width: f32 = word
-                .iter()
-                .map(|(ch, _)| font.metrics(*ch, px).advance_width)
-                .sum();
-            if !line.is_empty() && line_width + space_width + word_width > max_width {
-                lines.push(flush_styled_line(&line));
-                line.clear();
-                line_width = 0.0;
-            }
-            if !line.is_empty() {
-                let color = line.last().map(|(_, color)| *color).unwrap_or(TEXT_COLOR);
-                line.push((' ', color));
-                line_width += space_width;
-            }
-            if word_width > max_width && line.is_empty() {
-                for (ch, color) in word {
-                    let advance = font.metrics(ch, px).advance_width;
-                    if !line.is_empty() && line_width + advance > max_width {
-                        lines.push(flush_styled_line(&line));
-                        line.clear();
-                        line_width = 0.0;
-                    }
-                    line.push((ch, color));
-                    line_width += advance;
-                }
-            } else {
-                line.extend(word);
-                line_width += word_width;
-            }
-        }
-        if !line.is_empty() {
-            lines.push(flush_styled_line(&line));
+            atoms.push(DraftAtom::Word {
+                text: word,
+                color: *color,
+            });
         }
     }
-    lines
+    while matches!(
+        atoms.first(),
+        Some(DraftAtom::Space) | Some(DraftAtom::Newline)
+    ) {
+        atoms.remove(0);
+    }
+    while matches!(
+        atoms.last(),
+        Some(DraftAtom::Space) | Some(DraftAtom::Newline)
+    ) {
+        atoms.pop();
+    }
+    atoms
 }
 
-fn draft_lines(
-    font: &Font,
-    draft: &DraftView,
-    max_width: f32,
-) -> Vec<Vec<(String, (u8, u8, u8))>> {
-    let segments = [
-        (draft.text.as_str(), TEXT_COLOR),
-        (draft.preview.as_str(), TEXT_COLOR),
-        (draft.tentative.as_str(), TENTATIVE_TEXT_COLOR),
-    ];
-    let mut lines = wrap_styled(font, &segments, DRAFT_FONT_PX, max_width);
-    lines.retain(|line| line.iter().any(|(text, _)| !text.trim().is_empty()));
-    if lines.len() > DRAFT_MAX_LINES {
+fn push_span(line: &mut DraftLine, text: &str, color: (u8, u8, u8)) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = line.spans.last_mut() {
+        if last.color == color {
+            last.text.push_str(text);
+            return;
+        }
+    }
+    line.spans.push(DraftSpan {
+        text: text.to_string(),
+        color,
+    });
+}
+
+fn draft_layout(font: &Font, draft: &DraftView, max_width: f32) -> DraftLayout {
+    let runs = draft_runs(draft);
+    let atoms = draft_atoms(&runs);
+    let space_width = text_width(font, " ", DRAFT_FONT_PX);
+    let mut lines: Vec<DraftLine> = Vec::new();
+    let mut line = DraftLine { spans: Vec::new() };
+    let mut line_width = 0.0_f32;
+    let mut pending_space = false;
+
+    for atom in atoms {
+        match atom {
+            DraftAtom::Newline => {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0.0;
+                pending_space = false;
+            }
+            DraftAtom::Space => {
+                if !line.spans.is_empty() {
+                    pending_space = true;
+                }
+            }
+            DraftAtom::Word { text, color } => {
+                let word_width = text_width(font, &text, DRAFT_FONT_PX);
+                let gap = if pending_space && !line.spans.is_empty() {
+                    space_width
+                } else {
+                    0.0
+                };
+                if word_width <= max_width {
+                    if !line.spans.is_empty() && line_width + gap + word_width > max_width {
+                        lines.push(std::mem::take(&mut line));
+                        line_width = 0.0;
+                        pending_space = false;
+                    }
+                    if pending_space && !line.spans.is_empty() {
+                        push_span(&mut line, " ", color);
+                        line_width += space_width;
+                    }
+                    push_span(&mut line, &text, color);
+                    line_width += word_width;
+                    pending_space = false;
+                } else {
+                    for ch in text.chars() {
+                        let mut glyph = [0_u8; 4];
+                        let glyph = ch.encode_utf8(&mut glyph);
+                        let advance = text_width(font, glyph, DRAFT_FONT_PX);
+                        if !line.spans.is_empty() && line_width + advance > max_width {
+                            lines.push(std::mem::take(&mut line));
+                            line_width = 0.0;
+                        }
+                        push_span(&mut line, glyph, color);
+                        line_width += advance;
+                    }
+                    pending_space = false;
+                }
+            }
+        }
+    }
+    if !line.spans.is_empty() {
+        lines.push(line);
+    }
+
+    let clipped = lines.len() > DRAFT_MAX_LINES;
+    if clipped {
         lines = lines.split_off(lines.len() - DRAFT_MAX_LINES);
     }
-    lines
+    DraftLayout { lines, clipped }
 }
 
 fn draft_box_height(line_count: usize) -> f32 {
@@ -238,11 +311,12 @@ fn panel_height(panel: &PanelModel, font: &Font) -> u32 {
         return ROW_HEIGHT;
     };
     let max_text_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
-    let lines = draft_lines(font, draft, max_text_width);
-    (ROW_HEIGHT as f32 + DRAFT_GAP + draft_box_height(lines.len().max(1))).ceil() as u32
+    let layout = draft_layout(font, draft, max_text_width);
+    (ROW_HEIGHT as f32 + DRAFT_GAP + draft_box_height(layout.lines.len().max(1))).ceil() as u32
 }
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const FONT_BYTES: &[u8] = include_bytes!("../../assets/Inter-SemiBold.ttf");
+const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
 
 struct App {
     shm: Shm,
@@ -757,31 +831,31 @@ fn render_panel(pixmap: &mut Pixmap, font: &Font, panel: &PanelModel, scale: f32
     let pill_x = ((logical_width - row_width) / 2.0).max(0.0);
     if let Some(draft) = &panel.draft {
         let max_text_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
-        let lines = draft_lines(font, draft, max_text_width);
-        if !lines.is_empty() || panel.draft.is_some() {
+        let layout = draft_layout(font, draft, max_text_width);
+        if !layout.lines.is_empty() {
             let box_width = DRAFT_MAX_WIDTH as f32;
-            let box_height = draft_box_height(lines.len().max(1));
+            let box_height = draft_box_height(layout.lines.len().max(1));
             let box_x = ((logical_width - box_width) / 2.0).max(0.0);
             let box_y = ROW_HEIGHT as f32 + DRAFT_GAP;
             draw_panel_frame(pixmap, box_x, box_y, box_width, box_height, scale);
-            for (index, line) in lines.iter().enumerate() {
+            for (index, line) in layout.lines.iter().enumerate() {
                 let center_y =
                     box_y + DRAFT_PADDING_TOP + (index as f32 + 0.5) * DRAFT_LINE_HEIGHT;
                 let baseline = text_baseline(font, DRAFT_FONT_PX, center_y);
                 let mut x = box_x + SIDE_PADDING;
-                for (text, color) in line {
+                for span in &line.spans {
                     draw_text(
                         pixmap,
                         font,
-                        text,
+                        &span.text,
                         x,
                         baseline,
                         DRAFT_FONT_PX,
-                        *color,
+                        span.color,
                         1.0,
                         scale,
                     );
-                    x += text_width(font, text, DRAFT_FONT_PX);
+                    x += text_width(font, &span.text, DRAFT_FONT_PX);
                 }
             }
         }
@@ -1116,5 +1190,81 @@ mod tests {
         let collapsed = build_panel(&row_only, &items);
         assert_eq!(collapsed.draft, None);
         assert_eq!(panel_height(&collapsed, &font), ROW_HEIGHT);
+    }
+
+    fn draft_view(text: &str, preview: &str, tentative: &str) -> DraftView {
+        DraftView {
+            text: text.to_string(),
+            preview: preview.to_string(),
+            tentative: tentative.to_string(),
+        }
+    }
+
+    fn line_text(line: &DraftLine) -> String {
+        line.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    #[test]
+    fn draft_layout_flows_preview_and_tentative_inline() {
+        let font = Font::from_bytes(FONT_REGULAR_BYTES, FontSettings::default()).unwrap();
+        let layout = draft_layout(
+            &font,
+            &draft_view("Hello ", "world", " again"),
+            DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0,
+        );
+        assert_eq!(layout.lines.len(), 1);
+        let line = &layout.lines[0];
+        assert_eq!(line_text(line), "Hello world again");
+        let colors: Vec<_> = line.spans.iter().map(|span| span.color).collect();
+        assert!(colors.contains(&TEXT_COLOR));
+        assert!(colors.contains(&DRAFT_PREVIEW_COLOR));
+        assert!(colors.contains(&DRAFT_TENTATIVE_COLOR));
+        assert_eq!(colors, vec![TEXT_COLOR, DRAFT_PREVIEW_COLOR, DRAFT_TENTATIVE_COLOR]);
+    }
+
+    #[test]
+    fn draft_layout_inserts_one_boundary_space_only_when_missing() {
+        let font = Font::from_bytes(FONT_REGULAR_BYTES, FontSettings::default()).unwrap();
+        let joined = draft_layout(&font, &draft_view("hello", "world", ""), 2000.0);
+        assert_eq!(line_text(&joined.lines[0]), "hello world");
+        let spaced = draft_layout(&font, &draft_view("hello ", " world", ""), 2000.0);
+        assert_eq!(line_text(&spaced.lines[0]), "hello world");
+    }
+
+    #[test]
+    fn draft_layout_preserves_interior_blank_lines_and_trims_ends() {
+        let font = Font::from_bytes(FONT_REGULAR_BYTES, FontSettings::default()).unwrap();
+        let layout = draft_layout(&font, &draft_view("One\n\nTwo\n", "", ""), 2000.0);
+        let lines: Vec<_> = layout.lines.iter().map(line_text).collect();
+        assert_eq!(lines, vec!["One", "", "Two"]);
+    }
+
+    #[test]
+    fn draft_layout_keeps_last_five_lines_and_marks_clipping() {
+        let font = Font::from_bytes(FONT_REGULAR_BYTES, FontSettings::default()).unwrap();
+        let layout = draft_layout(
+            &font,
+            &draft_view("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight", "", ""),
+            2000.0,
+        );
+        let lines: Vec<_> = layout.lines.iter().map(line_text).collect();
+        assert_eq!(lines, vec!["four", "five", "six", "seven", "eight"]);
+        assert!(layout.clipped);
+        let unclipped = draft_layout(&font, &draft_view("one\ntwo", "", ""), 2000.0);
+        assert!(!unclipped.clipped);
+    }
+
+    #[test]
+    fn draft_layout_splits_long_words_without_losing_color() {
+        let font = Font::from_bytes(FONT_REGULAR_BYTES, FontSettings::default()).unwrap();
+        let layout = draft_layout(&font, &draft_view("", "", "supercalifragilistic"), 40.0);
+        assert!(layout.lines.len() > 1);
+        let combined: String = layout.lines.iter().map(line_text).collect();
+        assert_eq!(combined, "supercalifragilistic");
+        for line in &layout.lines {
+            for span in &line.spans {
+                assert_eq!(span.color, DRAFT_TENTATIVE_COLOR);
+            }
+        }
     }
 }
