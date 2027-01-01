@@ -214,6 +214,71 @@ fn overlay_items_override_in_order() {
 }
 
 #[test]
+fn draft_mode_enables_draft_overlay_item() {
+    let root = temp_dir("overlay-draft-default");
+    let env = fixture(&root);
+    let path = write_config(&root, "output_mode = \"draft\"\n");
+    let config = load_config(Some(&path), &env).unwrap();
+    assert_eq!(
+        config.overlay_items,
+        vec![
+            "state".to_string(),
+            "tag".to_string(),
+            "silence.speaking".to_string(),
+            "draft".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn draft_mode_appends_draft_to_explicit_overlay_items() {
+    let root = temp_dir("overlay-draft-explicit");
+    let env = fixture(&root);
+    let path = write_config(
+        &root,
+        "output_mode = \"draft\"\noverlay_items = [\"state\", \"tag\"]\n",
+    );
+    let config = load_config(Some(&path), &env).unwrap();
+    assert_eq!(
+        config.overlay_items,
+        vec!["state".to_string(), "tag".to_string(), "draft".to_string()]
+    );
+}
+
+#[test]
+fn draft_mode_does_not_duplicate_listed_draft_item() {
+    let root = temp_dir("overlay-draft-listed");
+    let env = fixture(&root);
+    let path = write_config(
+        &root,
+        "output_mode = \"draft\"\noverlay_items = [\"draft\", \"state\"]\n",
+    );
+    let config = load_config(Some(&path), &env).unwrap();
+    assert_eq!(
+        config.overlay_items,
+        vec!["draft".to_string(), "state".to_string()]
+    );
+}
+
+#[test]
+fn non_draft_modes_do_not_enable_draft_item() {
+    let root = temp_dir("overlay-draft-off");
+    let env = fixture(&root);
+    for output_mode in [None, Some("stream"), Some("segment")] {
+        let content = match output_mode {
+            Some(mode) => format!("output_mode = \"{mode}\"\n"),
+            None => String::new(),
+        };
+        let path = write_config(&root, &content);
+        let config = load_config(Some(&path), &env).unwrap();
+        assert!(
+            !config.overlay_items.iter().any(|item| item == "draft"),
+            "mode: {output_mode:?}"
+        );
+    }
+}
+
+#[test]
 fn invalid_overlay_items_rejected() {
     let root = temp_dir("overlay-invalid");
     let env = fixture(&root);

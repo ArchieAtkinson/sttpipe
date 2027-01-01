@@ -374,6 +374,11 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     if let Some(value) = data.get("overlay_items") {
         config.overlay_items = parse_overlay_items(value)?;
     }
+    if config.output_mode == OutputMode::Draft
+        && !config.overlay_items.iter().any(|item| item == "draft")
+    {
+        config.overlay_items.push("draft".to_string());
+    }
     Ok(config)
 }
 
