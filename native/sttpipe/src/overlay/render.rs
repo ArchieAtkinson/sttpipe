@@ -299,7 +299,7 @@ fn layout_overlay_animated(
     let anchor = clamp_anchor(anchor, handle_size, output_size);
     let pad = ENVELOPE_PAD as i32;
     let gap = DRAFT_GAP.ceil() as i32;
-    let full_card = (reserve_card && form == OverlayForm::Pill).then(|| {
+    let full_card = reserve_card.then(|| {
         let requested_width = (DRAFT_MAX_WIDTH as i32).max(handle_size.0);
         (
             requested_width.min(output_size.0.max(1)),
@@ -387,6 +387,10 @@ fn layout_overlay_animated(
     }
 }
 
+fn draft_card_reserved(configured: bool, form: OverlayForm, draft_visible: bool) -> bool {
+    configured && (form == OverlayForm::Pill || draft_visible)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DragState {
     start_pointer: (f64, f64),
@@ -460,7 +464,34 @@ fn position_file_path() -> Option<std::path::PathBuf> {
     )
 }
 
-fn load_position(path: &std::path::Path) -> Option<(i32, i32)> {
+const POSITION_VERSION: u64 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredAnchorKind {
+    /// Main stored the handle's top-left in an unversioned `{x,y}` file.
+    LegacyTopLeft,
+    /// Version 2 stores the handle centre explicitly.
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoredPosition {
+    anchor: (i32, i32),
+    kind: StoredAnchorKind,
+}
+
+/// Legacy main saved the top-left of whatever handle form was active, without
+/// recording the form. Convert it to the centre of the minimum 24x24 dot
+/// handle: this keeps the old dot placement exact, shifts the taller pill top
+/// edge by only 2px, and avoids guessing a width from unrelated current config.
+fn legacy_top_left_to_center(top_left: (i32, i32)) -> (i32, i32) {
+    (
+        top_left.0 + HANDLE_HIT_SIZE / 2,
+        top_left.1 + HANDLE_HIT_SIZE / 2,
+    )
+}
+
+fn load_stored_position(path: &std::path::Path) -> Option<StoredPosition> {
     let text = fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let object = value.as_object()?;
@@ -468,14 +499,41 @@ fn load_position(path: &std::path::Path) -> Option<(i32, i32)> {
     let y = object.get("y")?.as_i64()?;
     let x = i32::try_from(x).ok()?;
     let y = i32::try_from(y).ok()?;
-    Some((x, y))
+    let kind = match (object.get("version"), object.get("anchor")) {
+        // Only absent version+anchor is the old format; a partial or unknown
+        // version marker must not be silently reinterpreted.
+        (None, None) => StoredAnchorKind::LegacyTopLeft,
+        (Some(version), Some(serde_json::Value::String(anchor)))
+            if version.as_u64() == Some(POSITION_VERSION) && anchor == "center" =>
+        {
+            StoredAnchorKind::Center
+        }
+        _ => return None,
+    };
+    Some(StoredPosition {
+        anchor: (x, y),
+        kind,
+    })
+}
+
+fn load_position(path: &std::path::Path) -> Option<(i32, i32)> {
+    let stored = load_stored_position(path)?;
+    Some(match stored.kind {
+        StoredAnchorKind::LegacyTopLeft => legacy_top_left_to_center(stored.anchor),
+        StoredAnchorKind::Center => stored.anchor,
+    })
 }
 
 fn save_position(path: &std::path::Path, anchor: (i32, i32)) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let data = serde_json::json!({"x": anchor.0, "y": anchor.1});
+    let data = serde_json::json!({
+        "version": POSITION_VERSION,
+        "anchor": "center",
+        "x": anchor.0,
+        "y": anchor.1,
+    });
     fs::write(path, format!("{data}\n"))
 }
 
@@ -1336,6 +1394,17 @@ fn draw_meter(
     }
 }
 
+fn animated_row_offset(
+    expansion: f32,
+    handle_center_x: f32,
+    state_slot: Option<f32>,
+) -> f32 {
+    match state_slot {
+        Some(slot) => form_dot_center_x(expansion, handle_center_x, slot) - slot,
+        None => form_content_offset(expansion),
+    }
+}
+
 fn draw_inline_row(
     pixmap: &mut Pixmap,
     font: &Font,
@@ -1344,14 +1413,13 @@ fn draw_inline_row(
     offset_x: f32,
     scale: f32,
     alpha: f32,
-    content_offset: f32,
-    state_dot_center_x: Option<f32>,
+    row_offset: f32,
 ) {
     let alpha = alpha.clamp(0.0, 1.0);
     let center_y = top + ROW_HEIGHT as f32 / 2.0;
     let headline_baseline = text_baseline(font, HEADLINE_FONT_PX, center_y);
     let label_baseline = text_baseline(font, LABEL_FONT_PX, center_y);
-    let mut x = offset_x + SIDE_PADDING + content_offset;
+    let mut x = offset_x + SIDE_PADDING + row_offset;
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
             if alpha > 0.0 {
@@ -1363,11 +1431,9 @@ fn draw_inline_row(
         match item {
             InlineItem::State { text, style } => {
                 let dot = palette(style).dot;
-                let dot_center = state_dot_center_x
-                    .unwrap_or(x + DOT_DIAMETER / 2.0);
                 draw_dot(
                     pixmap,
-                    dot_center,
+                    x + DOT_DIAMETER / 2.0,
                     center_y,
                     DOT_DIAMETER,
                     (dot.0, dot.1, dot.2, 255),
@@ -1378,7 +1444,7 @@ fn draw_inline_row(
                         pixmap,
                         font,
                         text,
-                        dot_center + DOT_DIAMETER / 2.0 + DOT_TEXT_GAP,
+                        x + DOT_DIAMETER + DOT_TEXT_GAP,
                         headline_baseline,
                         HEADLINE_FONT_PX,
                         TEXT_COLOR,
@@ -1611,14 +1677,13 @@ fn render_overlay(
     } else {
         form_content_alpha(expansion)
     };
-    let content_offset = if expansion >= 1.0 {
+    let handle_center_x = pill_x + pill_width / 2.0;
+    let state_slot = inline_state_slot_center(&fonts.ui, &panel.items, pill_x);
+    let row_offset = if expansion >= 1.0 {
         0.0
     } else {
-        form_content_offset(expansion)
+        animated_row_offset(expansion, handle_center_x, state_slot)
     };
-    let handle_center_x = pill_x + pill_width / 2.0;
-    let state_dot_center_x = inline_state_slot_center(&fonts.ui, &panel.items, pill_x)
-        .map(|slot| form_dot_center_x(expansion, handle_center_x, slot));
     draw_inline_row(
         pixmap,
         &fonts.ui,
@@ -1627,8 +1692,7 @@ fn render_overlay(
         pill_x,
         scale,
         content_alpha,
-        content_offset,
-        state_dot_center_x,
+        row_offset,
     );
 }
 
@@ -1688,12 +1752,14 @@ impl App {
         self.anchor = anchor;
         self.output_size = output_size;
         let expansion = self.form_anim.expansion(now);
+        let draft_visible = self.anim.is_visible(now);
+        let reserve_card = draft_card_reserved(self.reserve_draft, self.form, draft_visible);
         let layout = layout_overlay_animated(
             anchor,
             output_size,
             self.form,
             row_width,
-            self.reserve_draft,
+            reserve_card,
             expansion,
         );
         if layout == self.layout {
@@ -1939,7 +2005,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         initial_output,
         form,
         row_width,
-        reserve_draft,
+        draft_card_reserved(reserve_draft, form, false),
     );
     let width = layout.surface_size.0;
     let height = layout.surface_size.1;
@@ -2446,7 +2512,7 @@ mod tests {
     fn layout_keeps_handle_anchored_when_form_or_draft_changes() {
         let output = (1280, 800);
         let anchor = (300, 400);
-        let dot = layout_overlay(anchor, output, OverlayForm::Dot, 80.0, true);
+        let dot = layout_overlay(anchor, output, OverlayForm::Dot, 80.0, false);
         assert_eq!(dot.form, OverlayForm::Dot);
         assert_eq!(dot.card_rect, None);
         assert_eq!(dot.anchor, anchor);
@@ -2525,6 +2591,101 @@ mod tests {
                 .hit_rect
                 .contains(((layout.handle_rect.x + 1) as f64, (layout.handle_rect.y + 1) as f64)));
         }
+    }
+
+    #[test]
+    fn closing_draft_keeps_card_geometry_after_form_collapses_to_dot() {
+        let output = (1280, 800);
+        let anchor = (400, 300);
+        let row_width = 180.0;
+        assert!(draft_card_reserved(true, OverlayForm::Pill, false));
+        assert!(draft_card_reserved(true, OverlayForm::Dot, true));
+        assert!(!draft_card_reserved(true, OverlayForm::Dot, false));
+        assert!(!draft_card_reserved(false, OverlayForm::Pill, true));
+
+        let closing = layout_overlay_animated(
+            anchor,
+            output,
+            OverlayForm::Dot,
+            row_width,
+            true,
+            0.0,
+        );
+        assert_eq!(closing.form, OverlayForm::Dot);
+        assert_eq!(closing.handle_rect.width, HANDLE_HIT_SIZE);
+        assert_eq!(closing.hit_rect, closing.handle_rect);
+        assert_layout_within_output(&closing);
+        assert!(closing.card_rect.is_some());
+
+        let closed = layout_overlay_animated(
+            anchor,
+            output,
+            OverlayForm::Dot,
+            row_width,
+            false,
+            0.0,
+        );
+        assert_eq!(closed.card_rect, None);
+    }
+
+    #[test]
+    fn state_dot_and_label_share_row_offset_without_overlap_at_midpoint() {
+        let fonts = OverlayFonts::load().unwrap();
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "a".repeat(40),
+            "input_level": 0.5,
+            "display": {}
+        }));
+        let items = parse_overlay_items(&["state".to_string(), "tag".to_string()]).items;
+        let panel = build_panel(&snapshot, &items);
+        let row_width = inline_row_width(&fonts.ui, &panel.items);
+        let output = (1280, 800);
+        let anchor = (640, 300);
+        let expansion = 0.5;
+        let layout = layout_overlay_animated(
+            anchor,
+            output,
+            OverlayForm::Pill,
+            row_width,
+            false,
+            expansion,
+        );
+        let pill_x = layout.handle_rect.x as f32;
+        let handle_center_x = pill_x + layout.handle_rect.width as f32 / 2.0;
+        let slot = inline_state_slot_center(&fonts.ui, &panel.items, pill_x).unwrap();
+        let offset = animated_row_offset(expansion, handle_center_x, Some(slot));
+        let state_start = pill_x + SIDE_PADDING + offset;
+        let state_text = match &panel.items[0] {
+            InlineItem::State { text, .. } => text.as_str(),
+            other => panic!("expected state item, got {other:?}"),
+        };
+        let state_text_end = state_start
+            + DOT_DIAMETER
+            + DOT_TEXT_GAP
+            + text_width(&fonts.ui, state_text, HEADLINE_FONT_PX);
+        let state_width = inline_item_width(&fonts.ui, &panel.items[0]);
+        let next_start = state_start + state_width + INLINE_GAP;
+        assert!(state_text_end < next_start, "state text overlaps next item");
+        assert!(
+            (next_start - state_text_end - INLINE_GAP).abs() < 0.01,
+            "row slot gap changed: {next_start} - {state_text_end}"
+        );
+
+        let centers: Vec<f32> = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .into_iter()
+            .map(|t| {
+                let offset = animated_row_offset(t, handle_center_x, Some(slot));
+                slot + offset
+            })
+            .collect();
+        assert_eq!(centers[0], handle_center_x);
+        assert_eq!(*centers.last().unwrap(), slot);
+        assert!(
+            centers.windows(2).all(|pair| pair[1] < pair[0]),
+            "dot centres should move monotonically left: {centers:?}"
+        );
     }
 
     #[test]
@@ -2792,8 +2953,36 @@ mod tests {
         ));
         let path = dir.join("nested/overlay-position.json");
         assert_eq!(load_position(&path), None);
+
+        // Unversioned old format stores the handle top-left; convert to centre.
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{\"x\": 100, \"y\": 50}\n").unwrap();
+        assert_eq!(
+            load_stored_position(&path),
+            Some(StoredPosition {
+                anchor: (100, 50),
+                kind: StoredAnchorKind::LegacyTopLeft,
+            })
+        );
+        assert_eq!(load_position(&path), Some((112, 62)));
+
+        // New saves explicitly record version 2 centre semantics and round-trip.
         save_position(&path, (321, 123)).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], POSITION_VERSION);
+        assert_eq!(raw["anchor"], "center");
+        assert_eq!(raw["x"], 321);
+        assert_eq!(raw["y"], 123);
+        assert_eq!(
+            load_stored_position(&path),
+            Some(StoredPosition {
+                anchor: (321, 123),
+                kind: StoredAnchorKind::Center,
+            })
+        );
         assert_eq!(load_position(&path), Some((321, 123)));
+
         fs::write(&path, "not json").unwrap();
         assert_eq!(load_position(&path), None);
         fs::write(&path, "{\"x\": 1.5, \"y\": 2}").unwrap();
@@ -2801,6 +2990,21 @@ mod tests {
         fs::write(&path, "{\"x\": 99999999999999, \"y\": 2}").unwrap();
         assert_eq!(load_position(&path), None);
         fs::write(&path, "{\"x\": 5}").unwrap();
+        assert_eq!(load_position(&path), None);
+        // Partial or unknown version markers are rejected, never read as legacy.
+        fs::write(&path, "{\"version\": 2, \"x\": 5, \"y\": 6}").unwrap();
+        assert_eq!(load_position(&path), None);
+        fs::write(
+            &path,
+            "{\"version\": 3, \"anchor\": \"center\", \"x\": 5, \"y\": 6}",
+        )
+        .unwrap();
+        assert_eq!(load_position(&path), None);
+        fs::write(
+            &path,
+            "{\"version\": 2, \"anchor\": \"top-left\", \"x\": 5, \"y\": 6}",
+        )
+        .unwrap();
         assert_eq!(load_position(&path), None);
         fs::remove_dir_all(dir).unwrap();
     }
