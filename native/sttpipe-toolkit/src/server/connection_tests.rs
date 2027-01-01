@@ -460,7 +460,7 @@ fn subscribe_defaults_to_all_topics_and_streams_output() {
     let mut reader = BufReader::new(client);
     assert_eq!(
         read_line(&mut reader),
-        json!({"ok": true, "topics": ["events", "tokens", "output"]})
+        json!({"ok": true, "topics": ["events", "tokens", "output", "display"]})
     );
     broadcaster.publish_output(&OutputOp::Append {
         segment: Some(2),

@@ -122,8 +122,14 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
     };
     let actions = Arc::new(DaemonActions::new());
     let queries = Arc::new(DaemonQueries::new());
-    let display = Arc::new(DisplayStore::new());
     let hub = Arc::new(Broadcaster::new());
+    let display = Arc::new(DisplayStore::new());
+    let display_hub = Arc::clone(&hub);
+    display.set_listener(Arc::new(move |changes| {
+        for change in changes {
+            display_hub.publish_display(&change.key, change.item.as_ref());
+        }
+    }));
     let (transformers, formatters, consumers) =
         build_plugins(loaded, actions.clone(), &display, &queries, log.clone());
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));

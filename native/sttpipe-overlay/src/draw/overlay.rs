@@ -21,6 +21,7 @@ pub fn render_overlay(
     layout: &OverlayLayout,
     scale: f32,
     expansion: f32,
+    closing: bool,
 ) {
     let row_width = inline_row_width(&fonts.ui, &panel.items);
     let expansion = expansion.clamp(0.0, 1.0);
@@ -141,6 +142,7 @@ pub fn render_overlay(
         pill_x,
         scale,
         expansion,
+        closing,
         dot_center_x,
         state_slot,
     );

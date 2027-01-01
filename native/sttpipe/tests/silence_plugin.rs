@@ -259,7 +259,9 @@ fn speaking_light_tracks_token_activity() {
     assert_eq!(speaking_on(&harness), Some(true));
 
     harness.send(event("session_stop", at, "idle", JsonMap::new()));
-    assert!(harness.display.payload().is_empty());
+    // The plugin only updates values; the overlay owns the light's lifetime and
+    // animates it out, so the last value stays in the store.
+    assert_eq!(speaking_on(&harness), Some(true));
     assert!(harness.sink.fatals().is_empty());
 }
 
@@ -329,7 +331,7 @@ fn speaking_light_tracks_multiple_token_and_silence_cycles() {
     );
 
     harness.send(event("session_stop", at, "idle", JsonMap::new()));
-    assert!(harness.display.payload().is_empty());
+    assert_eq!(speaking_on(&harness), Some(false));
     assert!(harness.sink.fatals().is_empty());
 }
 

@@ -1,4 +1,7 @@
-use crate::anim::{form_content_offset, form_dot_center_x, item_reveal_progress};
+use crate::anim::{
+    form_content_offset, form_dot_center_x, item_reveal_progress, light_merge_alpha,
+    light_merge_progress,
+};
 use crate::draw::shapes::{draw_divider, fill_rounded};
 use crate::draw::text::draw_text;
 use crate::metrics::{
@@ -129,6 +132,7 @@ pub(crate) fn draw_inline_row(
     offset_x: f32,
     scale: f32,
     expansion: f32,
+    closing: bool,
     dot_center_x: f32,
     state_slot: Option<f32>,
 ) {
@@ -267,19 +271,29 @@ pub(crate) fn draw_inline_row(
                     );
                 }
                 DisplayPrimitive::Light(on) => {
-                    let color = if *on {
-                        (74, 222, 128, (255.0 * progress).round() as u8)
+                    let (rgb, base_alpha) = if *on {
+                        ((74, 222, 128), 255.0)
                     } else {
-                        (75, 85, 99, (100.0 * progress).round() as u8)
+                        ((75, 85, 99), 100.0)
                     };
-                    draw_dot(
-                        pixmap,
-                        reveal_x + DOT_DIAMETER / 2.0,
-                        center_y,
-                        DOT_DIAMETER,
-                        color,
-                        scale,
-                    );
+                    let expanded_x = reveal_x + DOT_DIAMETER / 2.0;
+                    let (center_x, alpha) = if closing {
+                        let close = light_merge_progress(expansion);
+                        let x = dot_center_x + (expanded_x - dot_center_x) * close;
+                        (x, base_alpha * light_merge_alpha(expansion))
+                    } else {
+                        (expanded_x, base_alpha * progress)
+                    };
+                    if alpha > 0.0 {
+                        draw_dot(
+                            pixmap,
+                            center_x,
+                            center_y,
+                            DOT_DIAMETER,
+                            (rgb.0, rgb.1, rgb.2, alpha.round() as u8),
+                            scale,
+                        );
+                    }
                 }
             },
         }

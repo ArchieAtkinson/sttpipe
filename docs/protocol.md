@@ -20,7 +20,7 @@ There are two error reply shapes. Protocol-level failures (malformed JSON, unkno
 | `session-toggle` | `{"cmd":"session-toggle"}` | Status reply. |
 | `tag` | `{"cmd":"tag","tag":"<name>"}` | Status reply. An empty tag is rejected with `ok:false` and `tag must not be empty`; it leaves any active session and the current tag unchanged. |
 | `command` | `{"cmd":"command","name":"<name>","args":{...}}` | Status reply. `name` is required and non-empty; `args` is optional, `null` is accepted as `{}`, and any other non-object value is rejected. Toolkit commands include `session-toggle`, `tag` (`args.name`), and the `draft.*` commands (`draft.accept`, `draft.discard`, `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all`, `draft.undo`; the delete commands take an optional positive `count`); all other names are forwarded to plugins. Direct socket/CLI `session-toggle` is synchronous and waits for session-start event actions before replying; plugin-triggered `session-toggle` actions use the daemon control queue (start asynchronous, stop synchronous) as described in `docs/api.md`. |
-| `subscribe` | `{"cmd":"subscribe","topics":["events","tokens","output"]}` | `{"ok":true,"topics":[...]}` acknowledgement, then stream messages. |
+| `subscribe` | `{"cmd":"subscribe","topics":["events","tokens","output","display"]}` | `{"ok":true,"topics":[...]}` acknowledgement, then stream messages. |
 
 A status reply has:
 
@@ -67,10 +67,10 @@ Lifecycle rules: plugin items are cleared for the owning plugin when that plugin
 
 ## Subscriptions
 
-Request `{"cmd":"subscribe"}` for all streams, or pass `"topics"` containing any subset of `"events"`, `"tokens"` and `"output"`. Unknown topics are rejected with `{"ok":false,"error":"unknown subscribe topic: <topic>"}`. The acknowledgement lists the selected topics in canonical order:
+Request `{"cmd":"subscribe"}` for all streams, or pass `"topics"` containing any subset of `"events"`, `"tokens"`, `"output"` and `"display"`. Unknown topics are rejected with `{"ok":false,"error":"unknown subscribe topic: <topic>"}`. The acknowledgement lists the selected topics in canonical order:
 
 ```json
-{"ok":true,"topics":["events","tokens","output"]}
+{"ok":true,"topics":["events","tokens","output","display"]}
 ```
 
 After the acknowledgement the server sends selected messages as they occur until the client disconnects. Further request lines sent on that connection are read and ignored; there is no replay and no resubscribe on the same connection. Reconnect and re-query `status`/`timeline`/`display` for current state. A subscribe connection must stay open in both directions: the server detects disconnect by reading from its end, so a client that half-closes its write side (for example `shutdown(SHUT_WR)`) after sending `subscribe` is treated as disconnected and the subscription ends.

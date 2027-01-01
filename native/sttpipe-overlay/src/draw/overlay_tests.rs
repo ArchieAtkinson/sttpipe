@@ -47,7 +47,16 @@ fn indicator_dots_scale_with_output_scale() {
     let (width, height) = layout.surface_size;
     let scale = 2.0_f32;
     let mut pixmap = Pixmap::new(width * 2, height * 2).unwrap();
-    render_overlay(&mut pixmap, &fonts, &panel, None, &layout, scale, 1.0);
+    render_overlay(
+        &mut pixmap,
+        &fonts,
+        &panel,
+        None,
+        &layout,
+        scale,
+        1.0,
+        false,
+    );
 
     let pill_x = layout.handle_rect.x as f32;
     let dot_y =
@@ -94,7 +103,7 @@ fn collapsed_dot_has_dark_background_and_gray_inner_dot() {
     assert_eq!(layout.handle_rect.width, HANDLE_HIT_SIZE);
     let (width, height) = layout.surface_size;
     let mut pixmap = Pixmap::new(width, height).unwrap();
-    render_overlay(&mut pixmap, &fonts, &panel, None, &layout, 1.0, 0.0);
+    render_overlay(&mut pixmap, &fonts, &panel, None, &layout, 1.0, 0.0, false);
     let cx = (layout.handle_rect.x + layout.handle_rect.width / 2) as u32;
     let cy = (layout.handle_rect.y + layout.handle_rect.height / 2) as u32;
     let center = pixel(&pixmap, cx, cy);
@@ -149,7 +158,16 @@ fn collapsed_dot_inner_dot_stays_concentric_with_background() {
             (height as f32 * scale) as u32,
         )
         .unwrap();
-        render_overlay(&mut pixmap, &fonts, &panel, None, &layout, scale, expansion);
+        render_overlay(
+            &mut pixmap,
+            &fonts,
+            &panel,
+            None,
+            &layout,
+            scale,
+            expansion,
+            false,
+        );
         let handle_x = layout.handle_rect.x as f32;
         let handle_y = layout.handle_rect.y as f32;
         let handle_w = layout.handle_rect.width as f32;
@@ -230,7 +248,16 @@ fn collapsed_dot_colours_and_scales_around_anchor() {
         let layout = layout_overlay(anchor, (1280, 800), OverlayForm::Dot, row_width, false);
         let (width, height) = layout.surface_size;
         let mut pixmap = Pixmap::new(width * 2, height * 2).unwrap();
-        render_overlay(&mut pixmap, &fonts, &panel, None, &layout, scale, 0.0);
+        render_overlay(
+            &mut pixmap,
+            &fonts,
+            &panel,
+            None,
+            &layout,
+            scale,
+            0.0,
+            false,
+        );
         let cx = ((layout.handle_rect.x as f32 + layout.handle_rect.width as f32 / 2.0) * scale)
             .round() as u32;
         let cy = ((layout.handle_rect.y as f32 + layout.handle_rect.height as f32 / 2.0) * scale)
@@ -710,6 +737,7 @@ fn draft_block_grows_panel_and_render_preview_png() {
         &overlay_layout,
         1.0,
         1.0,
+        false,
     );
     if let Ok(path) = std::env::var("STTPIPE_PREVIEW_PNG") {
         pixmap.save_png(path).unwrap();
@@ -783,6 +811,7 @@ fn clipped_draft_fade_stays_inside_rounded_card() {
         &overlay_layout,
         1.0,
         1.0,
+        false,
     );
     let card = overlay_layout.card_rect.unwrap();
     let card_x = card.x as u32;
@@ -830,6 +859,7 @@ fn empty_recording_card_draws_a_blank_box() {
         &overlay_layout,
         1.0,
         1.0,
+        false,
     );
     let card = overlay_layout.card_rect.unwrap();
     let card_x = card.x as u32;

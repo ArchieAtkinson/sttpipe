@@ -13,7 +13,9 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::Shm;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::AsRawFd;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use sttpipe_overlay::anim::{DraftAnimation, FormAnimation, FRAME_INTERVAL};
 use sttpipe_overlay::draft::{draft_box_height, draft_layout, DraftGate, DraftRender};
@@ -32,8 +34,11 @@ use sttpipe_overlay::model::{
     OverlaySnapshot, PanelModel,
 };
 use sttpipe_overlay::position::{load_position, position_file_path, save_position};
-use sttpipe_overlay::snapshot::{fetch_snapshot, POLL_TIMEOUT};
+use sttpipe_overlay::snapshot::{
+    fetch_snapshot, fetch_status, spawn_display_updates, DisplayUpdate, POLL_TIMEOUT,
+};
 use sttpipe_overlay::MAX_BUFFER_SCALE;
+use sttpipe_protocol::display::DisplayPrimitive;
 use sttpipe_protocol::overlay::OverlayConfig;
 use tiny_skia::Pixmap;
 use wayland_protocols::wp::relative_pointer::zv1::client::{
@@ -57,6 +62,9 @@ struct App {
     reserve_draft: bool,
     items: Vec<OverlayItem>,
     snapshot: OverlaySnapshot,
+    display_values: BTreeMap<String, DisplayPrimitive>,
+    removed_display: BTreeSet<String>,
+    display_updates: Receiver<DisplayUpdate>,
     panel: PanelModel,
     form: OverlayForm,
     form_anim: FormAnimation,
@@ -354,6 +362,35 @@ impl App {
         );
     }
 
+    /// Applies one pushed display value update to the UI-owned display state.
+    /// The UI keeps the last light value for the closing animation; the
+    /// pending removal is swept once the panel has collapsed.
+    fn apply_display_update(&mut self, update: DisplayUpdate) -> bool {
+        match update.item {
+            Some(item) => {
+                self.removed_display.remove(&update.key);
+                if self.display_values.get(&update.key) == Some(&item) {
+                    false
+                } else {
+                    self.display_values.insert(update.key, item);
+                    true
+                }
+            }
+            None => {
+                if matches!(
+                    self.display_values.get(&update.key),
+                    Some(DisplayPrimitive::Light(_))
+                ) {
+                    self.removed_display.insert(update.key);
+                    false
+                } else {
+                    self.removed_display.remove(&update.key);
+                    self.display_values.remove(&update.key).is_some()
+                }
+            }
+        }
+    }
+
     fn draw(&mut self, _qh: &QueueHandle<Self>, now: Instant) -> Result<(), String> {
         let scale = self.output_scale();
         if self.surface.version() >= 3 {
@@ -380,6 +417,7 @@ impl App {
             text_alpha: self.anim.text_alpha(now),
         });
         let expansion = self.form_anim.expansion(now);
+        let closing = self.form_anim.is_closing(now);
         render_overlay(
             &mut pixmap,
             &self.fonts,
@@ -388,6 +426,7 @@ impl App {
             &self.layout,
             scale_f,
             expansion,
+            closing,
         );
         let stride = (width * 4) as i32;
         let (buffer, canvas) = self
@@ -401,10 +440,9 @@ impl App {
             .map_err(|error| format!("failed to allocate overlay buffer: {error}"))?;
         let source = pixmap.data();
         let length = source.len().min(canvas.len());
-        for (src, dst) in source[..length]
-            .chunks_exact(4)
-            .zip(canvas[..length].chunks_exact_mut(4))
-        {
+        let (source_chunks, _) = source[..length].as_chunks::<4>();
+        let (canvas_chunks, _) = canvas[..length].as_chunks_mut::<4>();
+        for (src, dst) in source_chunks.iter().zip(canvas_chunks.iter_mut()) {
             if cfg!(target_endian = "little") {
                 dst[0] = src[2];
                 dst[1] = src[1];
@@ -475,7 +513,10 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
     );
     let fonts = OverlayFonts::load()?;
     let reserve_draft = items.iter().any(|item| matches!(item, OverlayItem::Draft));
-    let snapshot = OverlaySnapshot::offline();
+    let (display_tx, display_rx) = std::sync::mpsc::channel();
+    spawn_display_updates(config.socket_path.clone(), display_tx);
+    let snapshot = fetch_snapshot(&config.socket_path, POLL_TIMEOUT);
+    let display_values = snapshot.display.clone();
     let panel = build_panel(&snapshot, &items);
     let form = overlay_form(&snapshot, &panel);
     let row_width = inline_row_width(&fonts.ui, &panel.items);
@@ -538,6 +579,9 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
         reserve_draft,
         items,
         snapshot,
+        display_values,
+        removed_display: BTreeSet::new(),
+        display_updates: display_rx,
         panel,
         form,
         form_anim: FormAnimation::new(form == OverlayForm::Pill),
@@ -582,8 +626,17 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
         }
 
         let now = Instant::now();
-        if now >= next_poll {
-            let fetched = fetch_snapshot(&config.socket_path, POLL_TIMEOUT);
+        let mut display_dirty = false;
+        while let Ok(update) = app.display_updates.try_recv() {
+            display_dirty |= app.apply_display_update(update);
+        }
+        if now >= next_poll || display_dirty {
+            let mut fetched = fetch_status(&config.socket_path, POLL_TIMEOUT);
+            if !fetched.connected {
+                app.display_values.clear();
+                app.removed_display.clear();
+            }
+            fetched.display = app.display_values.clone();
             if fetched != app.snapshot {
                 debug_log(
                     debug,
@@ -625,6 +678,29 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
                 app.needs_redraw = true;
                 app.next_frame = (app.anim.is_animating(now) || app.form_anim.is_animating(now))
                     .then_some(now + FRAME_INTERVAL);
+            }
+        }
+        if !app.removed_display.is_empty()
+            && app.form == OverlayForm::Dot
+            && !app.form_anim.is_animating(now)
+        {
+            let keys: Vec<String> = std::mem::take(&mut app.removed_display)
+                .into_iter()
+                .collect();
+            let mut changed = false;
+            for key in keys {
+                changed |= app.display_values.remove(&key).is_some();
+            }
+            if changed {
+                let mut snapshot = app.snapshot.clone();
+                snapshot.display = app.display_values.clone();
+                let panel = build_panel(&snapshot, &app.items);
+                app.snapshot = snapshot;
+                if panel != app.panel {
+                    app.panel = panel;
+                    app.sync_layout(&qh, now);
+                    app.needs_redraw = true;
+                }
             }
         }
 

@@ -1,4 +1,5 @@
 use super::SUBSCRIBER_QUEUE_CAPACITY;
+use crate::display::DisplayPrimitive;
 use crate::stream::{Event, OutputOp};
 use crate::tokens::Token;
 use serde_json::{Map, Value};
@@ -11,6 +12,7 @@ enum Topic {
     Events,
     Tokens,
     Output,
+    Display,
 }
 
 impl Topic {
@@ -19,6 +21,7 @@ impl Topic {
             Topic::Events => "events",
             Topic::Tokens => "tokens",
             Topic::Output => "output",
+            Topic::Display => "display",
         }
     }
 }
@@ -28,6 +31,7 @@ pub(super) struct SubscriptionFilter {
     events: bool,
     tokens: bool,
     output: bool,
+    display: bool,
 }
 
 impl SubscriptionFilter {
@@ -36,6 +40,7 @@ impl SubscriptionFilter {
             Topic::Events => self.events,
             Topic::Tokens => self.tokens,
             Topic::Output => self.output,
+            Topic::Display => self.display,
         }
     }
 }
@@ -50,11 +55,13 @@ pub(super) fn parse_topics(
                     events: true,
                     tokens: true,
                     output: true,
+                    display: true,
                 },
                 vec![
                     "events".to_string(),
                     "tokens".to_string(),
                     "output".to_string(),
+                    "display".to_string(),
                 ],
             ))
         }
@@ -70,11 +77,12 @@ pub(super) fn parse_topics(
             "events" => filter.events = true,
             "tokens" => filter.tokens = true,
             "output" => filter.output = true,
+            "display" => filter.display = true,
             other => return Err(format!("unknown subscribe topic: {other}")),
         }
     }
     let mut selected = Vec::new();
-    for topic in [Topic::Events, Topic::Tokens, Topic::Output] {
+    for topic in [Topic::Events, Topic::Tokens, Topic::Output, Topic::Display] {
         if filter.accepts(topic) {
             selected.push(topic.name().to_string());
         }
@@ -259,6 +267,17 @@ impl Broadcaster {
         self.publish(Topic::Output, Value::Object(map));
     }
 
+    pub fn publish_display(&self, key: &str, item: Option<&DisplayPrimitive>) {
+        let mut map = Map::new();
+        map.insert("type".to_string(), Value::String("display".to_string()));
+        map.insert("key".to_string(), Value::String(key.to_string()));
+        map.insert(
+            "item".to_string(),
+            item.map(|item| item.to_value()).unwrap_or(Value::Null),
+        );
+        self.publish(Topic::Display, Value::Object(map));
+    }
+
     pub fn close(&self) {
         let subscribers: Vec<Arc<Subscriber>> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -307,12 +326,43 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn display_updates_stream_on_the_display_topic() {
+        let hub = Broadcaster::new();
+        let (id, subscriber) = hub.register(SubscriptionFilter {
+            events: false,
+            tokens: false,
+            output: false,
+            display: true,
+        });
+        hub.publish_display("silence.speaking", Some(&DisplayPrimitive::Light(true)));
+        hub.publish_display("silence.speaking", None);
+        assert_eq!(
+            subscriber.next_message().as_deref(),
+            Some(&json!({
+                "type": "display",
+                "key": "silence.speaking",
+                "item": {"type": "light", "on": true}
+            }))
+        );
+        assert_eq!(
+            subscriber.next_message().as_deref(),
+            Some(&json!({
+                "type": "display",
+                "key": "silence.speaking",
+                "item": null
+            }))
+        );
+        hub.unregister(id);
+    }
+
+    #[test]
     fn stalled_subscriber_is_dropped_without_blocking_publish() {
         let hub = Broadcaster::with_capacity(2);
         let (id, subscriber) = hub.register(SubscriptionFilter {
             events: true,
             tokens: false,
             output: false,
+            display: false,
         });
         let event = Event::lifecycle("tag", 0, "recording", None, Map::new(), json!({}));
         let started = Instant::now();

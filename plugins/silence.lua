@@ -80,19 +80,15 @@ local function set_speaking(on)
   end
 end
 
-local function clear_speaking()
-  if speaking ~= nil then
-    vb.display("speaking", nil)
-    speaking = nil
-  end
-end
-
 local function reset()
   active = false
   last_activity_sample = 0
   in_silence = false
   next_tick_sample = 0
-  clear_speaking()
+  -- Keep the published value in the display store: the overlay owns the
+  -- indicator's lifetime and animates it out. Forget the local cache so the
+  -- next session publishes a fresh value.
+  speaking = nil
 end
 
 local function silent_ms(at, from)

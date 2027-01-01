@@ -229,6 +229,24 @@ impl FormAnimation {
     pub fn is_animating(&self, now: Instant) -> bool {
         self.expansion.is_running(now)
     }
+
+    /// True while the panel is collapsing from the pill back to the dot.
+    pub fn is_closing(&self, now: Instant) -> bool {
+        self.expansion.target() < 0.5 && self.expansion.is_running(now)
+    }
+}
+
+/// Progress of the silence light travelling back into the handle dot during
+/// the close animation: 1 at the expanded endpoint, 0 at the collapsed dot.
+pub fn light_merge_progress(expansion: f32) -> f32 {
+    expansion.clamp(0.0, 1.0)
+}
+
+/// Opacity of the silence light while merging into the dot. It stays solid
+/// through the early collapse, then fades as it settles onto the dot.
+pub fn light_merge_alpha(expansion: f32) -> f32 {
+    let t = (expansion.clamp(0.0, 1.0) / 0.5).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[cfg(test)]
@@ -430,5 +448,36 @@ mod tests {
         anim.update(false, 0.0, now);
         assert!(!anim.is_animating(now));
         assert!(!anim.is_visible(now));
+    }
+
+    #[test]
+    fn form_animation_reports_closing_only_while_collapsing() {
+        let now = Instant::now();
+        let mut form = FormAnimation::new(false);
+        assert!(!form.is_closing(now));
+        form.update(true, now);
+        assert!(!form.is_closing(now));
+        let expanded = now + FORM_DURATION;
+        form.update(false, expanded);
+        assert!(form.is_closing(expanded));
+        assert!(form.is_closing(expanded + FORM_DURATION / 2));
+        assert!(!form.is_closing(expanded + FORM_DURATION));
+    }
+
+    #[test]
+    fn light_merge_progress_and_alpha_span_the_collapse() {
+        assert_eq!(light_merge_progress(1.0), 1.0);
+        assert_eq!(light_merge_progress(0.0), 0.0);
+        let mut previous = 0.0;
+        for step in 0..=20 {
+            let expansion = step as f32 / 20.0;
+            let progress = light_merge_progress(expansion);
+            assert!(progress >= previous);
+            previous = progress;
+        }
+        assert_eq!(light_merge_alpha(1.0), 1.0);
+        assert_eq!(light_merge_alpha(0.5), 1.0);
+        assert_eq!(light_merge_alpha(0.0), 0.0);
+        assert!(light_merge_alpha(0.25) > 0.0 && light_merge_alpha(0.25) < 1.0);
     }
 }

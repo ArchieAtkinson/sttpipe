@@ -1,18 +1,60 @@
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 pub use sttpipe_protocol::display::DisplayPrimitive;
 
+/// One change to the display store: a new value or a removal (`item == None`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayChange {
+    pub key: String,
+    pub item: Option<DisplayPrimitive>,
+}
+
+pub type DisplayListener = Arc<dyn Fn(&[DisplayChange]) + Send + Sync>;
+
 /// Stores plugin-published display items, namespaced as `<plugin>.<name>`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct DisplayStore {
     items: Mutex<BTreeMap<String, DisplayPrimitive>>,
+    listener: Mutex<Option<DisplayListener>>,
+}
+
+impl fmt::Debug for DisplayStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        formatter
+            .debug_struct("DisplayStore")
+            .field("items", &*items)
+            .finish()
+    }
 }
 
 impl DisplayStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Registers a callback invoked after display values change. The callback
+    /// runs without the store lock held and receives every change from one
+    /// operation in order.
+    pub fn set_listener(&self, listener: DisplayListener) {
+        *self.listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+    }
+
+    fn notify(&self, changes: &[DisplayChange]) {
+        if changes.is_empty() {
+            return;
+        }
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(listener) = listener {
+            listener(changes);
+        }
     }
 
     /// Publishes (or replaces) one item, or removes it when `item` is `None`.
@@ -24,29 +66,57 @@ impl DisplayStore {
             Some(value) => Some(DisplayPrimitive::parse(value)?),
             None => None,
         };
-        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        match parsed {
-            Some(primitive) => {
-                items.insert(key, primitive);
+        let change = {
+            let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            match parsed {
+                Some(primitive) => {
+                    items.insert(key.clone(), primitive.clone());
+                    DisplayChange {
+                        key,
+                        item: Some(primitive),
+                    }
+                }
+                None => {
+                    items.remove(&key);
+                    DisplayChange { key, item: None }
+                }
             }
-            None => {
-                items.remove(&key);
-            }
-        }
+        };
+        self.notify(std::slice::from_ref(&change));
         Ok(())
     }
 
     /// Removes every item owned by `plugin`, e.g. when the plugin disables.
     pub fn clear_plugin(&self, plugin: &str) {
         let prefix = format!("{plugin}.");
-        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        items.retain(|key, _| !key.starts_with(&prefix));
+        let changes = {
+            let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = items
+                .keys()
+                .filter(|key| key.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for key in &keys {
+                items.remove(key);
+            }
+            keys.into_iter()
+                .map(|key| DisplayChange { key, item: None })
+                .collect::<Vec<_>>()
+        };
+        self.notify(&changes);
     }
 
     /// Removes all plugin-published items, e.g. on session transition.
     pub fn clear_all(&self) {
-        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        items.clear();
+        let changes = {
+            let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = items.keys().cloned().collect();
+            items.clear();
+            keys.into_iter()
+                .map(|key| DisplayChange { key, item: None })
+                .collect::<Vec<_>>()
+        };
+        self.notify(&changes);
     }
 
     pub fn payload(&self) -> Map<String, Value> {
@@ -185,6 +255,51 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.contains("plugin name"), "{error}");
+    }
+
+    #[test]
+    fn listener_reports_publish_replace_remove_and_clear() {
+        let store = DisplayStore::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        store.set_listener(Arc::new(move |changes| {
+            captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(changes);
+        }));
+        store
+            .publish(
+                "silence",
+                "speaking",
+                Some(&json!({"type": "light", "on": true})),
+            )
+            .unwrap();
+        store
+            .publish(
+                "silence",
+                "speaking",
+                Some(&json!({"type": "light", "on": false})),
+            )
+            .unwrap();
+        store.publish("silence", "speaking", None).unwrap();
+        store
+            .publish(
+                "cues",
+                "active",
+                Some(&json!({"type": "badge", "text": "prose"})),
+            )
+            .unwrap();
+        store.clear_all();
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[0].key, "silence.speaking");
+        assert_eq!(seen[0].item, Some(DisplayPrimitive::Light(true)));
+        assert_eq!(seen[1].item, Some(DisplayPrimitive::Light(false)));
+        assert_eq!(seen[2].item, None);
+        assert_eq!(seen[3].key, "cues.active");
+        assert_eq!(seen[4].key, "cues.active");
+        assert_eq!(seen[4].item, None);
     }
 
     #[test]
