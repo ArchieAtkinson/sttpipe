@@ -83,8 +83,9 @@ fn modifier_mask(name: &str) -> Result<u64, String> {
     }
 }
 
-/// US layout virtual keycode for a wtype/xkb keysym name.
-fn key_code(name: &str) -> Option<u16> {
+/// US layout virtual keycode for a wtype/xkb keysym name, plus whether the
+/// key requires Shift to produce the requested character/keysym.
+fn key_spec(name: &str) -> Option<(u16, bool)> {
     if name.chars().count() == 1 {
         let ch = name.chars().next()?;
         let lower = ch.to_ascii_lowercase();
@@ -139,10 +140,35 @@ fn key_code(name: &str) -> Option<u16> {
             ' ' => Some(0x31),
             _ => None,
         } {
-            return Some(code);
+            return Some((code, ch.is_ascii_uppercase()));
         }
+        let (code, shifted) = match ch {
+            '!' => (0x12, true),
+            '@' => (0x13, true),
+            '#' => (0x14, true),
+            '$' => (0x15, true),
+            '%' => (0x17, true),
+            '^' => (0x16, true),
+            '&' => (0x1A, true),
+            '*' => (0x1C, true),
+            '(' => (0x19, true),
+            ')' => (0x1D, true),
+            '_' => (0x1B, true),
+            '+' => (0x18, true),
+            '{' => (0x21, true),
+            '}' => (0x1E, true),
+            '|' => (0x2A, true),
+            ':' => (0x29, true),
+            '"' => (0x27, true),
+            '<' => (0x2B, true),
+            '>' => (0x2F, true),
+            '?' => (0x2C, true),
+            '~' => (0x32, true),
+            _ => return None,
+        };
+        return Some((code, shifted));
     }
-    match name {
+    let unshifted = match name {
         "Return" | "return" | "Enter" | "enter" => Some(0x24),
         "Escape" | "escape" | "Esc" | "esc" => Some(0x35),
         "BackSpace" | "backspace" | "Backspace" => Some(0x33),
@@ -158,7 +184,41 @@ fn key_code(name: &str) -> Option<u16> {
         "PageUp" | "pageup" => Some(0x74),
         "PageDown" | "pagedown" => Some(0x79),
         _ => None,
+    };
+    if let Some(code) = unshifted {
+        return Some((code, false));
     }
+    let shifted = match name {
+        "exclam" => Some(0x12),
+        "at" => Some(0x13),
+        "numbersign" => Some(0x14),
+        "dollar" => Some(0x15),
+        "percent" => Some(0x17),
+        "asciicircum" => Some(0x16),
+        "ampersand" => Some(0x1A),
+        "asterisk" => Some(0x1C),
+        "parenleft" => Some(0x19),
+        "parenright" => Some(0x1D),
+        "underscore" => Some(0x1B),
+        "plus" => Some(0x18),
+        "braceleft" => Some(0x21),
+        "braceright" => Some(0x1E),
+        "bar" => Some(0x2A),
+        "colon" => Some(0x29),
+        "quotedbl" => Some(0x27),
+        "less" => Some(0x2B),
+        "greater" => Some(0x2F),
+        "question" => Some(0x2C),
+        "asciitilde" => Some(0x32),
+        _ => None,
+    };
+    shifted.map(|code| (code, true))
+}
+
+/// US layout virtual keycode for a wtype/xkb keysym name.
+#[cfg(test)]
+fn key_code(name: &str) -> Option<u16> {
+    key_spec(name).map(|(code, _)| code)
 }
 
 #[cfg(target_os = "macos")]
@@ -202,19 +262,27 @@ application running sttpipe-type (for example Terminal or sttpipe), then try aga
                     mods_down,
                     mods_up,
                 } => {
-                    let code =
-                        super::key_code(key).ok_or_else(|| format!("unsupported key: {key}"))?;
-                    let mut flags = 0u64;
-                    for name in mods_down.iter().chain(mods_up.iter()) {
-                        flags |= modifier_mask(name)?;
-                    }
-                    let flags = CGEventFlags::from_bits_retain(flags);
-                    post_key(source_ref, code, true, flags)?;
-                    post_key(source_ref, code, false, flags)?;
+                    let (code, shifted) = super::key_spec(key)
+                        .ok_or_else(|| format!("unsupported key: {key}"))?;
+                    let down_flags = flags_for(mods_down, shifted)?;
+                    let up_flags = flags_for(mods_up, shifted)?;
+                    post_key(source_ref, code, true, down_flags)?;
+                    post_key(source_ref, code, false, up_flags)?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn flags_for(modifiers: &[String], shifted: bool) -> Result<CGEventFlags, String> {
+        let mut bits = 0u64;
+        for name in modifiers {
+            bits |= modifier_mask(name)?;
+        }
+        if shifted {
+            bits |= modifier_mask("shift")?;
+        }
+        Ok(CGEventFlags::from_bits_retain(bits))
     }
 
     fn post_key(
@@ -262,7 +330,7 @@ fn main() -> ExitCode {
     {
         let _ = args;
         eprintln!("sttpipe-type: text injection is only supported on macOS");
-        return ExitCode::from(1);
+        ExitCode::from(1)
     }
 
     #[cfg(target_os = "macos")]
@@ -341,6 +409,18 @@ mod tests {
         assert_eq!(key_code("s"), Some(0x01));
         assert_eq!(key_code("i"), Some(0x22));
         assert_eq!(key_code("nonexistent"), None);
+    }
+
+    #[test]
+    fn maps_shifted_keysyms_and_letters() {
+        assert_eq!(key_spec("A"), Some((0x00, true)));
+        assert_eq!(key_spec("a"), Some((0x00, false)));
+        assert_eq!(key_spec("!"), Some((0x12, true)));
+        assert_eq!(key_spec("?"), Some((0x2C, true)));
+        assert_eq!(key_spec("exclam"), Some((0x12, true)));
+        assert_eq!(key_spec("colon"), Some((0x29, true)));
+        assert_eq!(key_spec("Return"), Some((0x24, false)));
+        assert_eq!(key_spec("nonexistent"), None);
     }
 
     #[test]

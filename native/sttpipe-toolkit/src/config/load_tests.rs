@@ -13,6 +13,74 @@ const EXPECTED_PLAYER_CMD: &str = "afplay";
 #[cfg(not(target_os = "macos"))]
 const EXPECTED_PLAYER_CMD: &str = "pw-play";
 
+fn expected_state_dir(root: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        root.join("home")
+            .join("Library")
+            .join("Application Support")
+            .join("sttpipe")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        root.join("state").join("sttpipe")
+    }
+}
+
+fn expected_cue_dir(root: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        root.join("home")
+            .join("Library")
+            .join("Caches")
+            .join("sttpipe")
+            .join("cues")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        root.join("cache").join("sttpipe").join("cues")
+    }
+}
+
+fn expected_plugin_dir(root: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        root.join("home")
+            .join("Library")
+            .join("Application Support")
+            .join("sttpipe")
+            .join("plugins")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        root.join("home")
+            .join(".config")
+            .join("sttpipe")
+            .join("plugins")
+    }
+}
+
+fn expected_model_path(root: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        root.join("home")
+            .join("Library")
+            .join("Application Support")
+            .join("com.pais.handy")
+            .join("models")
+            .join(DEFAULT_MODEL_NAME)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        root.join("home")
+            .join(".local")
+            .join("share")
+            .join("com.pais.handy")
+            .join("models")
+            .join(DEFAULT_MODEL_NAME)
+    }
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -50,27 +118,16 @@ fn defaults_without_config_file() {
     assert_eq!(config.wtype_bin, EXPECTED_WTYPE_BIN);
     assert_eq!(config.key_delay_ms, 25);
     assert_eq!(config.player_cmd, vec![EXPECTED_PLAYER_CMD.to_string()]);
-    assert_eq!(
-        config.cue_dir,
-        root.join("cache").join("sttpipe").join("cues")
-    );
+    assert_eq!(config.cue_dir, expected_cue_dir(&root));
     assert_eq!(
         config.markers_path,
-        root.join("state").join("sttpipe").join("markers.md")
+        expected_state_dir(&root).join("markers.md")
     );
     assert_eq!(config.capture_bin, "pw-record");
     assert_eq!(config.capture_target, None);
     assert_eq!(WORKER_RELATIVE_PATH, "native/target/release/sttpipe-worker");
     assert!(config.stt_worker_bin.ends_with("sttpipe-worker"));
-    assert_eq!(
-        config.model_path,
-        root.join("home")
-            .join(".local")
-            .join("share")
-            .join("com.pais.handy")
-            .join("models")
-            .join(DEFAULT_MODEL_NAME)
-    );
+    assert_eq!(config.model_path, expected_model_path(&root));
     assert_eq!(config.stt_stream_mode, "cache_aware");
     assert_eq!(config.stt_att_right, 6);
     assert_eq!(config.stt_feed_ms, 160);
@@ -196,13 +253,7 @@ fn plugin_defaults() {
     let root = temp_dir("plugin-defaults");
     let env = fixture(&root);
     let config = load_config(Some(&root.join("missing.toml")), &env).unwrap();
-    assert_eq!(
-        config.plugin_dir,
-        root.join("home")
-            .join(".config")
-            .join("sttpipe")
-            .join("plugins")
-    );
+    assert_eq!(config.plugin_dir, expected_plugin_dir(&root));
     assert_eq!(
         config.plugins,
         vec![
@@ -219,7 +270,7 @@ fn plugin_defaults() {
     let view = config.config_view(&env);
     assert_eq!(
         view["state_dir"],
-        json!(root.join("state").join("sttpipe").to_string_lossy())
+        json!(expected_state_dir(&root).to_string_lossy())
     );
     assert_eq!(
         view["plugins"],

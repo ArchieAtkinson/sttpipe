@@ -1,4 +1,6 @@
-use super::env::{expand_tilde, xdg_dir, Env};
+#[cfg(not(target_os = "macos"))]
+use super::env::xdg_dir;
+use super::env::{expand_tilde, Env};
 use super::paths::resolve_worker_bin;
 use super::{
     CommandsConfig, Config, ConfigError, DEFAULT_MODEL_NAME, DEFAULT_OVERLAY_ITEMS,

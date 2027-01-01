@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{class, define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent,
     NSGraphicsContext, NSPanel, NSScreen, NSStatusWindowLevel, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGContext, CGDataProvider, CGImage,
     CGImageAlphaInfo,
@@ -40,7 +40,6 @@ use sttpipe_overlay::position::{load_position, position_file_path, save_position
 use sttpipe_overlay::snapshot::{
     fetch_snapshot, fetch_status, spawn_display_updates, DisplayUpdate, POLL_TIMEOUT,
 };
-use sttpipe_overlay::MAX_BUFFER_SCALE;
 use sttpipe_protocol::display::DisplayPrimitive;
 use sttpipe_protocol::overlay::OverlayConfig;
 use tiny_skia::Pixmap;
@@ -82,6 +81,7 @@ struct App {
     screen_frame: NSRect,
     view: Retained<OverlayView>,
     window: Retained<OverlayPanel>,
+    ignores_mouse: bool,
     error: Option<String>,
 }
 
@@ -464,7 +464,27 @@ impl App {
         }
     }
 
+    fn update_click_through(&mut self) {
+        let inside = if self.drag.is_some() {
+            true
+        } else {
+            let mouse: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
+            let frame = self.window.frame();
+            let local = (
+                mouse.x - frame.origin.x,
+                frame.size.height - (mouse.y - frame.origin.y),
+            );
+            self.layout.hit_rect.contains(local)
+        };
+        let ignore = !inside;
+        if ignore != self.ignores_mouse {
+            self.window.setIgnoresMouseEvents(ignore);
+            self.ignores_mouse = ignore;
+        }
+    }
+
     fn tick(&mut self, now: Instant) -> Result<(), String> {
+        self.update_click_through();
         let mut display_dirty = false;
         while let Ok(update) = self.display_updates.try_recv() {
             display_dirty |= self.apply_display_update(update);
@@ -754,6 +774,7 @@ pub fn run(config: &OverlayConfig) -> Result<(), String> {
         screen_frame,
         view: view.clone(),
         window: window.clone(),
+        ignores_mouse: false,
         error: None,
     }));
     view.ivars().state.replace(Rc::downgrade(&state));

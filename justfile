@@ -99,6 +99,10 @@ release-check tag:
 dist version:
     scripts/build-release.sh {{version}} dist
 
+# Build and package the macOS release artifacts for one target into dist/.
+dist-macos version target:
+    scripts/build-macos-release.sh {{version}} {{target}} dist
+
 # Clean Cargo build artifacts.
 clean:
     cargo clean --manifest-path {{manifest}}

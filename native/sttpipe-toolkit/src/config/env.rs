@@ -35,6 +35,7 @@ impl Env {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn xdg_dir(env: &Env, key: &str, fallback: PathBuf) -> PathBuf {
     match env.get(key).filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
@@ -52,6 +53,15 @@ pub(super) fn expand_tilde(value: &str, home: &Path) -> PathBuf {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn state_dir(env: &Env) -> PathBuf {
+    let home = env.home();
+    home.join("Library")
+        .join("Application Support")
+        .join("sttpipe")
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn state_dir(env: &Env) -> PathBuf {
     let home = env.home();
     let state_home = xdg_dir(env, "XDG_STATE_HOME", home.join(".local").join("state"));

@@ -1,11 +1,10 @@
 use super::{AudioFrame, Capture, BYTES_PER_SAMPLE, SAMPLE_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{FromSample, I24, SampleFormat, SizedSample, StreamConfig, U24};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
-use std::thread::{self, JoinHandle, ThreadId};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 struct Resampler {
@@ -76,11 +75,7 @@ impl Processor {
         }
     }
 
-    fn process<T>(&mut self, data: &[T], channels: usize)
-    where
-        T: Copy,
-        f32: FromSample<T>,
-    {
+    fn process(&mut self, data: &[f32], channels: usize) {
         let channels = channels.max(1);
         let mut mono = Vec::with_capacity(data.len() / channels + 1);
         for frame in data.chunks(channels) {
@@ -89,7 +84,7 @@ impl Processor {
             }
             let mut sum = 0.0f32;
             for sample in frame {
-                sum += f32::from_sample(*sample);
+                sum += *sample;
             }
             mono.push(sum / frame.len() as f32);
         }
@@ -112,11 +107,77 @@ impl Processor {
     }
 }
 
+/// Fixed-capacity ring of interleaved input samples. The audio callback only
+/// copies into it; all downmixing, resampling, chunking and callbacks happen on
+/// the capture worker thread.
+struct Ring {
+    buf: Vec<f32>,
+    head: usize,
+    len: usize,
+    dropped: u64,
+}
+
+impl Ring {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: vec![0.0; capacity.max(1)],
+            head: 0,
+            len: 0,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, sample: f32) {
+        let cap = self.buf.len();
+        if self.len == cap {
+            // Drop the oldest sample to keep the queue bounded; the worker
+            // tolerates a small discontinuity better than unbounded memory.
+            self.head = (self.head + 1) % cap;
+            self.len -= 1;
+            self.dropped += 1;
+        }
+        let tail = (self.head + self.len) % cap;
+        self.buf[tail] = sample;
+        self.len += 1;
+    }
+
+    fn drain_into(&mut self, out: &mut Vec<f32>) {
+        out.clear();
+        let cap = self.buf.len();
+        let mut remaining = self.len;
+        let mut pos = self.head;
+        while remaining > 0 {
+            let chunk = remaining.min(cap - pos);
+            out.extend_from_slice(&self.buf[pos..pos + chunk]);
+            pos = (pos + chunk) % cap;
+            remaining -= chunk;
+        }
+        self.head = (self.head + self.len) % cap;
+        self.len = 0;
+    }
+}
+
+struct Shared {
+    ring: Mutex<Ring>,
+    ready: Condvar,
+    stop: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            ring: Mutex::new(Ring::new(1)),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            error: Mutex::new(None),
+        }
+    }
+}
+
 struct Running {
-    stop: Arc<AtomicBool>,
-    shutdown: Option<mpsc::Sender<()>>,
+    shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    thread_id: ThreadId,
 }
 
 pub struct MacCapture {
@@ -144,39 +205,27 @@ impl MacCapture {
             ));
         }
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
-        let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
+        let shared = Arc::new(Shared::new());
+        let thread_shared = Arc::clone(&shared);
         let chunk_ms = self.chunk_ms;
         let thread = thread::spawn(move || {
-            run_capture(
-                chunk_ms,
-                thread_stop,
-                shutdown_rx,
-                init_tx,
-                on_frame,
-                on_error,
-            );
+            run_capture(chunk_ms, thread_shared, init_tx, on_frame, on_error);
         });
-        let thread_id = thread.id();
         match init_rx.recv() {
             Ok(Ok(())) => {
                 self.running = Some(Running {
-                    stop,
-                    shutdown: Some(shutdown_tx),
+                    shared,
                     thread: Some(thread),
-                    thread_id,
                 });
                 Ok(())
             }
             Ok(Err(message)) => {
                 let _ = thread.join();
-                Err(io::Error::new(io::ErrorKind::Other, message))
+                Err(io::Error::other(message))
             }
             Err(_) => {
                 let _ = thread.join();
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
+                Err(io::Error::other(
                     "audio capture thread stopped during startup",
                 ))
             }
@@ -185,15 +234,13 @@ impl MacCapture {
 
     pub fn stop(&mut self) {
         if let Some(mut running) = self.running.take() {
-            running.stop.store(true, Ordering::SeqCst);
-            drop(running.shutdown.take());
-            if let Some(handle) = running.thread.take() {
-                if thread::current().id() == running.thread_id {
-                    drop(handle);
-                } else {
-                    let _ = handle.join();
-                }
-            }
+            running.shared.stop.store(true, Ordering::SeqCst);
+            running.shared.ready.notify_all();
+            // Never join the capture thread here: stop() can be called from
+            // inside on_error, which runs on the capture thread itself, and
+            // waiting here would self-deadlock. Detach it; the stop flag wakes
+            // the worker, which drops the cpal stream.
+            drop(running.thread.take());
         }
     }
 }
@@ -220,8 +267,7 @@ impl Drop for MacCapture {
 
 fn run_capture(
     chunk_ms: u32,
-    stop: Arc<AtomicBool>,
-    shutdown: mpsc::Receiver<()>,
+    shared: Arc<Shared>,
     init_tx: mpsc::Sender<Result<(), String>>,
     on_frame: Box<dyn Fn(AudioFrame) + Send>,
     on_error: Box<dyn Fn(String) + Send>,
@@ -244,37 +290,25 @@ fn run_capture(
     let config: StreamConfig = supported.into();
     let channels = config.channels as usize;
     let input_rate = config.sample_rate;
+    let ring_capacity = (input_rate as usize)
+        .saturating_mul(channels.max(1))
+        .max(8192);
+    if let Ok(mut ring) = shared.ring.lock() {
+        *ring = Ring::new(ring_capacity);
+    }
     let built = match sample_format {
-        SampleFormat::F32 => build_stream::<f32>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
-        SampleFormat::F64 => build_stream::<f64>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
-        SampleFormat::I8 => build_stream::<i8>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
-        SampleFormat::I16 => build_stream::<i16>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
-        SampleFormat::I32 => build_stream::<i32>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
-        SampleFormat::I64 => build_stream::<i64>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
-        SampleFormat::U8 => build_stream::<u8>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
-        SampleFormat::U16 => build_stream::<u16>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
-        SampleFormat::U32 => build_stream::<u32>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
-        SampleFormat::U64 => build_stream::<u64>(
-            &device, config, channels, input_rate, chunk_ms, on_frame, on_error,
-        ),
+        SampleFormat::F32 => build_stream::<f32>(&device, config, &shared),
+        SampleFormat::F64 => build_stream::<f64>(&device, config, &shared),
+        SampleFormat::I8 => build_stream::<i8>(&device, config, &shared),
+        SampleFormat::I16 => build_stream::<i16>(&device, config, &shared),
+        SampleFormat::I24 => build_stream::<I24>(&device, config, &shared),
+        SampleFormat::I32 => build_stream::<i32>(&device, config, &shared),
+        SampleFormat::I64 => build_stream::<i64>(&device, config, &shared),
+        SampleFormat::U8 => build_stream::<u8>(&device, config, &shared),
+        SampleFormat::U16 => build_stream::<u16>(&device, config, &shared),
+        SampleFormat::U24 => build_stream::<U24>(&device, config, &shared),
+        SampleFormat::U32 => build_stream::<u32>(&device, config, &shared),
+        SampleFormat::U64 => build_stream::<u64>(&device, config, &shared),
         other => Err(format!("unsupported audio input sample format: {other}")),
     };
     let stream = match built {
@@ -287,42 +321,83 @@ fn run_capture(
     if init_tx.send(Ok(())).is_err() {
         return;
     }
+    let mut processor = Processor::new(input_rate, chunk_ms, on_frame);
+    let mut scratch = Vec::new();
     loop {
-        match shutdown.recv_timeout(Duration::from_millis(50)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-            }
+        {
+            let mut ring = match shared.ring.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            ring.drain_into(&mut scratch);
         }
+        if !scratch.is_empty() {
+            processor.process(&scratch, channels);
+        }
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let guard = match shared.ring.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let (guard, _) = match shared
+            .ready
+            .wait_timeout(guard, Duration::from_millis(10))
+        {
+            Ok(result) => result,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        drop(guard);
     }
     drop(stream);
+    let message = match shared.error.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    if let Some(message) = message {
+        on_error(message);
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    channels: usize,
-    input_rate: u32,
-    chunk_ms: u32,
-    on_frame: Box<dyn Fn(AudioFrame) + Send>,
-    on_error: Box<dyn Fn(String) + Send>,
+    shared: &Arc<Shared>,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    let mut processor = Processor::new(input_rate, chunk_ms, on_frame);
+    let data_shared = Arc::clone(shared);
+    let error_shared = Arc::clone(shared);
     let stream = device
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _info: &cpal::InputCallbackInfo| {
-                processor.process(data, channels);
+                if let Ok(mut ring) = data_shared.ring.lock() {
+                    for sample in data {
+                        ring.push(f32::from_sample(*sample));
+                    }
+                }
+                data_shared.ready.notify_all();
             },
             move |error| {
-                on_error(format!("CoreAudio capture error: {error}"));
+                let message = format!("CoreAudio capture error: {error}");
+                let mut slot = match error_shared.error.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if error_shared.stop.load(Ordering::SeqCst) || slot.is_some() {
+                    return;
+                }
+                *slot = Some(message);
+                error_shared.stop.store(true, Ordering::SeqCst);
+                drop(slot);
+                error_shared.ready.notify_all();
             },
             Some(Duration::from_secs(5)),
         )

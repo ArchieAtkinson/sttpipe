@@ -39,8 +39,32 @@ jobs:
       - uses: cachix/install-nix-action@v32
       - run: nix build .#sttpipe --no-link -L
 
+  macos:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: scripts/build-macos-release.sh "${GITHUB_REF_NAME#v}" "${{ matrix.target }}" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets-macos-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
   publish:
-    needs: [build, nix]
+    needs: [build, nix, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -49,6 +73,17 @@ jobs:
         with:
           name: release-assets
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-assets-macos-*
+          path: macos-dist
+      - name: Merge macOS artifacts and checksums
+        run: |
+          set -euo pipefail
+          for dir in macos-dist/*; do
+            cp "$dir"/*.tar.gz dist/
+            cat "$dir"/SHA256SUMS >> dist/SHA256SUMS
+          done
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
