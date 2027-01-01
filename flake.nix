@@ -41,6 +41,11 @@
             pkgs.ninja
             pkgs.pkg-config
           ];
+          # Keep these tools on PATH for the STT worker's build script, but stop
+          # Nix's ninja setup hook from replacing the Rust build/install/check phases.
+          dontUseNinjaBuild = true;
+          dontUseNinjaInstall = true;
+          dontUseNinjaCheck = true;
           doCheck = false;
           installPhase = ''
             runHook preInstall
