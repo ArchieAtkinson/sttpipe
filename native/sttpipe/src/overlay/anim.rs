@@ -163,41 +163,43 @@ pub fn form_content_offset(expansion: f32) -> f32 {
     (1.0 - expansion.clamp(0.0, 1.0)) * CONTENT_SLIDE
 }
 
-const ITEM_REVEAL_BASE: f32 = 0.04;
+const ITEM_REVEAL_STATE_START: f32 = 0.04;
 const ITEM_REVEAL_TAG_START: f32 = 0.06;
 const ITEM_REVEAL_DISPLAY_BASE: f32 = 0.22;
 const ITEM_REVEAL_DISPLAY_STAGGER: f32 = 0.06;
+const ITEM_REVEAL_MAX_START: f32 = 0.90;
 
-fn item_reveal_start(rank: usize, count: usize) -> f32 {
-    let count = count.max(1);
-    let rank = rank.min(count - 1);
-    if count <= 1 || rank == 0 {
-        return ITEM_REVEAL_BASE;
-    }
-    if count == 2 {
-        // With two items the later rank is a display/plugin item; hold it
-        // back until after both the state text and the draft text have begun.
-        return ITEM_REVEAL_DISPLAY_BASE;
-    }
-    if rank == 1 {
-        // State is rank 0; when present the tag takes rank 1 and starts
-        // after the state text but before the draft text.
-        return ITEM_REVEAL_TAG_START;
-    }
-    // Plugin/display items start after state, tag and draft text, staggered
-    // in row order.
-    ITEM_REVEAL_DISPLAY_BASE + (rank - 2) as f32 * ITEM_REVEAL_DISPLAY_STAGGER
+/// Explicit reveal role for a row item. Display items carry their zero-based
+/// position among display/plugin items in configured row order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevealRole {
+    State,
+    Tag,
+    Display(usize),
 }
 
-/// Per-item reveal progress for an item at `rank` among `count` items.
-/// Rank 0 (state) starts first, tag next, and plugin/display items last after
-/// a generous delay so they never lead the draft text on open. Every item
-/// finishes at the fully expanded endpoint. Because the curve is monotonic in
-/// both expansion and rank, collapsing a pill naturally reverses the order:
-/// later items retract toward the dot before earlier ones.
-pub fn item_reveal_progress(expansion: f32, rank: usize, count: usize) -> f32 {
+/// Expansion value where an item with `role` begins revealing.
+pub fn item_reveal_start(role: RevealRole) -> f32 {
+    match role {
+        RevealRole::State => ITEM_REVEAL_STATE_START,
+        RevealRole::Tag => ITEM_REVEAL_TAG_START,
+        RevealRole::Display(index) => {
+            (ITEM_REVEAL_DISPLAY_BASE + index as f32 * ITEM_REVEAL_DISPLAY_STAGGER)
+                .min(ITEM_REVEAL_MAX_START)
+        }
+    }
+}
+
+/// Per-item reveal progress for an item with an explicit `role`.
+/// State starts first, tag next, and plugin/display items last after a
+/// generous delay so they never lead the draft text on open; display items
+/// are staggered only among themselves. Every item finishes at the fully
+/// expanded endpoint. Because the curve is monotonic in both expansion and
+/// start time, collapsing a pill naturally reverses the order: later items
+/// retract toward the dot before earlier ones.
+pub fn item_reveal_progress(expansion: f32, role: RevealRole) -> f32 {
     let expansion = expansion.clamp(0.0, 1.0);
-    let start = item_reveal_start(rank, count);
+    let start = item_reveal_start(role);
     let duration = (1.0 - start).max(0.05);
     let t = ((expansion - start) / duration).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -380,11 +382,17 @@ mod tests {
 
     #[test]
     fn item_reveal_is_ordered_and_reverses_on_close() {
-        let count = 4;
+        let roles = [
+            RevealRole::State,
+            RevealRole::Tag,
+            RevealRole::Display(0),
+            RevealRole::Display(1),
+        ];
         for step in 0..=100 {
             let e = step as f32 / 100.0;
-            let progresses: Vec<f32> = (0..count)
-                .map(|rank| item_reveal_progress(e, rank, count))
+            let progresses: Vec<f32> = roles
+                .iter()
+                .map(|role| item_reveal_progress(e, *role))
                 .collect();
             for pair in progresses.windows(2) {
                 assert!(
@@ -393,24 +401,26 @@ mod tests {
                 );
             }
         }
-        let mid: Vec<f32> = (0..count)
-            .map(|rank| item_reveal_progress(0.5, rank, count))
+        let mid: Vec<f32> = roles
+            .iter()
+            .map(|role| item_reveal_progress(0.5, *role))
             .collect();
         assert!(mid[0] > mid[1] && mid[1] > mid[2] && mid[2] > mid[3], "{mid:?}");
 
-        let opened: Vec<f32> = (0..count)
-            .map(|rank| item_reveal_progress(1.0, rank, count))
+        let opened: Vec<f32> = roles
+            .iter()
+            .map(|role| item_reveal_progress(1.0, *role))
             .collect();
         assert!(opened.iter().all(|p| (*p - 1.0).abs() < 1e-6));
 
-        // Descending expansion is the close animation: later ranks reach zero
+        // Descending expansion is the close animation: later roles reach zero
         // at higher expansion values, so they retract before earlier items.
-        let mut onset: Vec<Option<f32>> = vec![None; count];
+        let mut onset: Vec<Option<f32>> = vec![None; roles.len()];
         for step in (0..=100).rev() {
             let e = step as f32 / 100.0;
-            for rank in 0..count {
-                if item_reveal_progress(e, rank, count) > 1e-6 {
-                    onset[rank] = Some(e);
+            for (index, role) in roles.iter().enumerate() {
+                if item_reveal_progress(e, *role) > 1e-6 {
+                    onset[index] = Some(e);
                 }
             }
         }

@@ -2,7 +2,7 @@ use sttpipe_toolkit::config::Config;
 use sttpipe_toolkit::display::DisplayPrimitive;
 use crate::overlay::anim::{
     form_content_offset, form_dot_center_x, form_handle_height, form_handle_width,
-    item_reveal_progress, DraftAnimation, FormAnimation, FRAME_INTERVAL,
+    item_reveal_progress, DraftAnimation, FormAnimation, RevealRole, FRAME_INTERVAL,
 };
 use crate::overlay::client::{fetch_snapshot, POLL_TIMEOUT};
 use crate::overlay::model::{
@@ -141,27 +141,23 @@ fn inline_state_slot_center(font: &Font, items: &[InlineItem], offset_x: f32) ->
     None
 }
 
-/// Reveal priority per item: state first, then tag, then remaining display
-/// items in their configured row order.
-fn inline_item_ranks(items: &[InlineItem]) -> Vec<usize> {
-    let mut order: Vec<(usize, usize)> = items
+/// Explicit reveal role per item: state and tag keep their own roles, while
+/// display/plugin items are staggered only among themselves in configured row
+/// order.
+fn inline_item_reveal_roles(items: &[InlineItem]) -> Vec<RevealRole> {
+    let mut display_index = 0;
+    items
         .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let priority = match item {
-                InlineItem::State { .. } => 0,
-                InlineItem::Tag { .. } => 1,
-                InlineItem::Plugin { .. } => 2,
-            };
-            (priority, index)
+        .map(|item| match item {
+            InlineItem::State { .. } => RevealRole::State,
+            InlineItem::Tag { .. } => RevealRole::Tag,
+            InlineItem::Plugin { .. } => {
+                let role = RevealRole::Display(display_index);
+                display_index += 1;
+                role
+            }
         })
-        .collect();
-    order.sort();
-    let mut ranks = vec![0; items.len()];
-    for (rank, (_, index)) in order.into_iter().enumerate() {
-        ranks[index] = rank;
-    }
-    ranks
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1559,8 +1555,7 @@ fn draw_inline_row(
 ) {
     let headline_baseline = text_baseline(font, HEADLINE_FONT_PX, center_y);
     let label_baseline = text_baseline(font, LABEL_FONT_PX, center_y);
-    let ranks = inline_item_ranks(items);
-    let count = items.len();
+    let roles = inline_item_reveal_roles(items);
     let dot_right = dot_center_x + DOT_DIAMETER / 2.0;
     let final_dot_right = state_slot.unwrap_or(dot_center_x) + DOT_DIAMETER / 2.0;
     let final_origin = final_dot_right + DOT_TEXT_GAP;
@@ -1571,7 +1566,7 @@ fn draw_inline_row(
         }
         let final_x = cursor;
         let width = inline_item_width(font, item);
-        let progress = item_reveal_progress(expansion, ranks[index], count);
+        let progress = item_reveal_progress(expansion, roles[index]);
         if index > 0 && progress > 0.0 {
             draw_divider(
                 pixmap,
@@ -2422,6 +2417,7 @@ pub fn run(config: &Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::anim::item_reveal_start;
     use crate::overlay::model::{build_panel, parse_overlay_items, snapshot_from_reply};
     use serde_json::json;
 
@@ -2772,6 +2768,30 @@ mod tests {
         }
     }
 
+    fn reveal_onset_time(role: RevealRole, now: Instant) -> Instant {
+        let mut form = FormAnimation::new(false);
+        form.update(true, now);
+        for step in 1..=240_000u64 {
+            let t = now + Duration::from_micros(step * 10);
+            if item_reveal_progress(form.expansion(t), role) > 1e-6 {
+                return t;
+            }
+        }
+        panic!("item with role {role:?} never started revealing");
+    }
+
+    fn draft_text_onset_time(now: Instant) -> Instant {
+        let mut draft = DraftAnimation::new();
+        draft.update(true, 80.0, now);
+        for step in 1..=240_000u64 {
+            let t = now + Duration::from_micros(step * 10);
+            if draft.text_alpha(t) > 1e-6 {
+                return t;
+            }
+        }
+        panic!("draft text never started fading in");
+    }
+
     #[test]
     fn item_reveal_never_lets_later_items_lead_and_reverses_on_close() {
         let snapshot = snapshot_from_reply(&json!({
@@ -2797,14 +2817,21 @@ mod tests {
                 ..
             })
         ));
-        let ranks = inline_item_ranks(&panel.items);
-        assert_eq!(ranks, vec![0, 1, 2]);
+        let roles = inline_item_reveal_roles(&panel.items);
+        assert_eq!(
+            roles,
+            vec![
+                RevealRole::State,
+                RevealRole::Tag,
+                RevealRole::Display(0)
+            ]
+        );
         let progress = |expansion: f32| -> Vec<f32> {
             panel
                 .items
                 .iter()
                 .enumerate()
-                .map(|(index, _)| item_reveal_progress(expansion, ranks[index], panel.items.len()))
+                .map(|(index, _)| item_reveal_progress(expansion, roles[index]))
                 .collect()
         };
         let mut saw_strict_order = false;
@@ -2846,7 +2873,8 @@ mod tests {
             "close order should reverse open onset: {onset:?}"
         );
 
-        // Semantic priority wins even when tag is configured before state.
+        // Explicit roles still put state first and tag second when tag is
+        // configured before state.
         let reordered = parse_overlay_items(&[
             "tag".to_string(),
             "state".to_string(),
@@ -2854,7 +2882,14 @@ mod tests {
         ])
         .items;
         let reordered_panel = build_panel(&snapshot, &reordered);
-        assert_eq!(inline_item_ranks(&reordered_panel.items), vec![1, 0, 2]);
+        assert_eq!(
+            inline_item_reveal_roles(&reordered_panel.items),
+            vec![
+                RevealRole::Tag,
+                RevealRole::State,
+                RevealRole::Display(0)
+            ]
+        );
     }
 
     #[test]
@@ -2874,7 +2909,6 @@ mod tests {
             let configured: Vec<String> = configured.iter().map(|s| s.to_string()).collect();
             let items = parse_overlay_items(&configured).items;
             let panel = build_panel(&snapshot, &items);
-            let count = panel.items.len();
             assert!(matches!(
                 &panel.items[display_index],
                 InlineItem::Plugin {
@@ -2882,29 +2916,33 @@ mod tests {
                     ..
                 }
             ));
-            let ranks = inline_item_ranks(&panel.items);
-            let display_rank = ranks[display_index];
-            let text_rank = ranks[0];
-            assert_eq!(text_rank, 0);
+            let roles = inline_item_reveal_roles(&panel.items);
+            let display_role = roles[display_index];
+            let state_role = roles[0];
+            assert_eq!(state_role, RevealRole::State);
+            let tag_index = panel
+                .items
+                .iter()
+                .position(|item| matches!(item, InlineItem::Tag { .. }));
 
             let mut display_onset = None;
             for step in 0..=1000 {
                 let expansion = step as f32 / 1000.0;
-                if item_reveal_progress(expansion, display_rank, count) > 1e-6 {
+                if item_reveal_progress(expansion, display_role) > 1e-6 {
                     display_onset = Some(expansion);
                     break;
                 }
             }
             let display_onset = display_onset.expect("display item should eventually reveal");
             assert!(
-                item_reveal_progress(display_onset, text_rank, count) > 0.01,
+                item_reveal_progress(display_onset, state_role) > 0.01,
                 "display item led the state/tag text: onset {display_onset}"
             );
-            if count == 3 {
-                let tag_rank = ranks[1];
+            if let Some(tag_index) = tag_index {
+                let tag_role = roles[tag_index];
                 let tag_onset = (0..=1000)
                     .map(|step| step as f32 / 1000.0)
-                    .find(|e| item_reveal_progress(*e, tag_rank, count) > 1e-6)
+                    .find(|e| item_reveal_progress(*e, tag_role) > 1e-6)
                     .expect("tag should reveal");
                 assert!(
                     tag_onset < display_onset,
@@ -2912,7 +2950,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                item_reveal_progress(display_onset * 0.5, display_rank, count),
+                item_reveal_progress(display_onset * 0.5, display_role),
                 0.0,
                 "display item should have zero progress early in open"
             );
@@ -2930,16 +2968,18 @@ mod tests {
             for step in 1..=240_000u64 {
                 let t = now + Duration::from_micros(step * 10);
                 let expansion = form.expansion(t);
-                let state_progress = item_reveal_progress(expansion, text_rank, count);
-                let display_progress = item_reveal_progress(expansion, display_rank, count);
+                let state_progress = item_reveal_progress(expansion, state_role);
+                let display_progress = item_reveal_progress(expansion, display_role);
                 let draft_alpha = draft.text_alpha(t);
                 if state_on.is_none() && state_progress > 1e-6 {
                     state_on = Some(t);
                 }
-                if count == 3 && tag_on.is_none() {
-                    let tag_progress = item_reveal_progress(expansion, ranks[1], count);
-                    if tag_progress > 1e-6 {
-                        tag_on = Some(t);
+                if tag_on.is_none() {
+                    if let Some(tag_index) = tag_index {
+                        let tag_progress = item_reveal_progress(expansion, roles[tag_index]);
+                        if tag_progress > 1e-6 {
+                            tag_on = Some(t);
+                        }
                     }
                 }
                 if draft_on.is_none() && draft_alpha > 1e-6 {
@@ -2971,6 +3011,180 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reveal_roles_follow_item_kind_not_rank_count() {
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.5,
+            "display": {
+                "silence.speaking": {"type": "light", "on": true},
+                "demo.text": {"type": "text", "text": "hi"}
+            },
+            "draft": {"text": "hello", "preview": ""}
+        }));
+        assert!(snapshot.connected);
+
+        // State + tag with a draft: tag keeps its own early role rather than
+        // being mistaken for a display item because there are only two items.
+        let state_tag_items = parse_overlay_items(&[
+            "state".to_string(),
+            "tag".to_string(),
+            "draft".to_string(),
+        ])
+        .items;
+        let state_tag = build_panel(&snapshot, &state_tag_items);
+        assert_eq!(state_tag.items.len(), 2);
+        assert!(state_tag.draft.is_some());
+        let roles = inline_item_reveal_roles(&state_tag.items);
+        assert_eq!(roles, vec![RevealRole::State, RevealRole::Tag]);
+        assert_eq!(item_reveal_start(roles[0]), 0.04);
+        assert_eq!(item_reveal_start(roles[1]), 0.06);
+        let now = Instant::now();
+        let state_on = reveal_onset_time(roles[0], now);
+        let tag_on = reveal_onset_time(roles[1], now);
+        let draft_on = draft_text_onset_time(now);
+        assert!(state_on < tag_on && tag_on < draft_on);
+
+        // Two plugins without a tag both use the display threshold, staggered
+        // among themselves.
+        let no_tag_items = parse_overlay_items(&[
+            "state".to_string(),
+            "silence.speaking".to_string(),
+            "demo.text".to_string(),
+        ])
+        .items;
+        let no_tag = build_panel(&snapshot, &no_tag_items);
+        assert_eq!(no_tag.items.len(), 3);
+        let roles = inline_item_reveal_roles(&no_tag.items);
+        assert_eq!(
+            roles,
+            vec![
+                RevealRole::State,
+                RevealRole::Display(0),
+                RevealRole::Display(1)
+            ]
+        );
+        assert_eq!(item_reveal_start(roles[1]), 0.22);
+        assert_eq!(item_reveal_start(roles[2]), 0.28);
+        assert_eq!(item_reveal_progress(0.1, roles[1]), 0.0);
+        assert_eq!(item_reveal_progress(0.1, roles[2]), 0.0);
+        let now = Instant::now();
+        let state_on = reveal_onset_time(roles[0], now);
+        let first_plugin_on = reveal_onset_time(roles[1], now);
+        let second_plugin_on = reveal_onset_time(roles[2], now);
+        let draft_on = draft_text_onset_time(now);
+        assert!(state_on < draft_on && draft_on < first_plugin_on);
+        assert!(first_plugin_on < second_plugin_on);
+
+        // Plugin-only config (no state or tag) still starts at the display
+        // threshold, not at the state/tag thresholds.
+        let plugin_only_items = parse_overlay_items(&[
+            "silence.speaking".to_string(),
+            "demo.text".to_string(),
+        ])
+        .items;
+        let plugin_only = build_panel(&snapshot, &plugin_only_items);
+        assert_eq!(plugin_only.items.len(), 2);
+        let roles = inline_item_reveal_roles(&plugin_only.items);
+        assert_eq!(
+            roles,
+            vec![RevealRole::Display(0), RevealRole::Display(1)]
+        );
+        assert_eq!(item_reveal_start(roles[0]), 0.22);
+        assert_eq!(item_reveal_start(roles[1]), 0.28);
+        assert_eq!(item_reveal_progress(0.1, roles[0]), 0.0);
+        assert_eq!(item_reveal_progress(0.2, roles[0]), 0.0);
+        let now = Instant::now();
+        let first_plugin_on = reveal_onset_time(roles[0], now);
+        let second_plugin_on = reveal_onset_time(roles[1], now);
+        let draft_on = draft_text_onset_time(now);
+        assert!(draft_on < first_plugin_on && first_plugin_on < second_plugin_on);
+    }
+
+    #[test]
+    fn reveal_close_reverses_order_around_draft() {
+        let snapshot = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.5,
+            "display": {"silence.speaking": {"type": "light", "on": true}},
+            "draft": {"text": "hello", "preview": ""}
+        }));
+        let items = parse_overlay_items(&[
+            "state".to_string(),
+            "tag".to_string(),
+            "silence.speaking".to_string(),
+            "draft".to_string(),
+        ])
+        .items;
+        let panel = build_panel(&snapshot, &items);
+        assert!(panel.draft.is_some());
+        let roles = inline_item_reveal_roles(&panel.items);
+        assert_eq!(
+            roles,
+            vec![
+                RevealRole::State,
+                RevealRole::Tag,
+                RevealRole::Display(0)
+            ]
+        );
+        let now = Instant::now();
+        let mut form = FormAnimation::new(true);
+        let mut draft = DraftAnimation::new();
+        draft.update(true, 80.0, now);
+        let closed_at = now + Duration::from_millis(300);
+        form.update(false, closed_at);
+        draft.update(false, 0.0, closed_at);
+
+        let mut display_off = None;
+        let mut draft_off = None;
+        let mut tag_off = None;
+        let mut state_off = None;
+        for step in 1..=240_000u64 {
+            let t = closed_at + Duration::from_micros(step * 10);
+            let expansion = form.expansion(t);
+            let display_progress = item_reveal_progress(expansion, roles[2]);
+            let tag_progress = item_reveal_progress(expansion, roles[1]);
+            let state_progress = item_reveal_progress(expansion, roles[0]);
+            let draft_alpha = draft.text_alpha(t);
+            if display_off.is_none() && display_progress <= 1e-6 {
+                display_off = Some(t);
+            }
+            if draft_off.is_none() && draft_alpha <= 1e-6 {
+                draft_off = Some(t);
+            }
+            if tag_off.is_none() && tag_progress <= 1e-6 {
+                tag_off = Some(t);
+            }
+            if state_off.is_none() && state_progress <= 1e-6 {
+                state_off = Some(t);
+            }
+            if display_off.is_some()
+                && draft_off.is_some()
+                && tag_off.is_some()
+                && state_off.is_some()
+            {
+                break;
+            }
+        }
+        let display_off = display_off.expect("display item should retract");
+        let draft_off = draft_off.expect("draft text should fade out");
+        let tag_off = tag_off.expect("tag should retract");
+        let state_off = state_off.expect("state should retract");
+        assert!(
+            display_off < draft_off,
+            "display item should retract before draft text: display {display_off:?}, draft {draft_off:?}"
+        );
+        assert!(
+            draft_off < tag_off && tag_off < state_off,
+            "close should reverse state/tag/draft order: \
+             draft {draft_off:?}, tag {tag_off:?}, state {state_off:?}"
+        );
     }
 
     #[test]
