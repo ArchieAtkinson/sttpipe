@@ -3,7 +3,7 @@ local vb = require("sttpipe")
 local config = vb.config
 
 local SAMPLE_RATE = 44100
-local TONE_SPECS = {
+local DEFAULT_TONES = {
   prose = { 660, 90 },
   comment = { 520, 90 },
   thought = { 440, 120 },
@@ -12,30 +12,56 @@ local TONE_SPECS = {
   error = { 220, 220 },
 }
 
-local function parse_tag_cues(raw, label)
+local DEFAULT_TAG_CUES = {
+  prose = "prose",
+  comment = "comment",
+  thought = "thought",
+}
+
+local DEFAULT_COMMAND_CUES = {
+  marker = "marker",
+  ["end-paragraph"] = "paragraph",
+}
+
+local DEFAULT_EVENT_CUES = {
+  error = "error",
+}
+
+local function copy_table(source)
+  local copy = {}
+  for key, value in pairs(source) do
+    copy[key] = value
+  end
+  return copy
+end
+
+local function merge_into(target, extra)
+  if extra ~= nil then
+    for key, value in pairs(extra) do
+      target[key] = value
+    end
+  end
+end
+
+local function parse_tones(raw, label)
   if raw == nil then
     return nil
   end
   if type(raw) ~= "table" then
-    error(label .. ".tag_cues must be a table", 0)
+    error(label .. " must be a table", 0)
   end
   local parsed = {}
   for name, spec in pairs(raw) do
     if type(name) ~= "string" or name == "" then
-      error(label .. ".tag_cues keys must be non-empty strings", 0)
+      error(label .. " keys must be non-empty strings", 0)
     end
     if type(spec) ~= "table" then
-      error(label .. ".tag_cues." .. name .. " must be a table", 0)
+      error(label .. "." .. name .. " must be a table", 0)
     end
     for key in pairs(spec) do
       if key ~= "freq" and key ~= "duration_ms" then
         error(
-          "unknown "
-            .. label
-            .. ".tag_cues."
-            .. name
-            .. " key: "
-            .. tostring(key),
+          "unknown " .. label .. "." .. name .. " key: " .. tostring(key),
           0
         )
       end
@@ -43,24 +69,47 @@ local function parse_tag_cues(raw, label)
     local freq = spec.freq
     local duration = spec.duration_ms
     if type(freq) ~= "number" or freq <= 0 then
-      error(label .. ".tag_cues." .. name .. ".freq must be a positive number", 0)
+      error(label .. "." .. name .. ".freq must be a positive number", 0)
     end
     if type(duration) ~= "number" or duration <= 0 then
-      error(
-        label
-          .. ".tag_cues."
-          .. name
-          .. ".duration_ms must be a positive number",
-        0
-      )
+      error(label .. "." .. name .. ".duration_ms must be a positive number", 0)
     end
     parsed[name] = { freq, duration }
   end
   return parsed
 end
 
+local function parse_triggers(raw, label, tones)
+  if raw == nil then
+    return nil
+  end
+  if type(raw) ~= "table" then
+    error(label .. " must be a table", 0)
+  end
+  local parsed = {}
+  for name, tone in pairs(raw) do
+    if type(name) ~= "string" or name == "" then
+      error(label .. " keys must be non-empty strings", 0)
+    end
+    if type(tone) ~= "string" or tone == "" then
+      error(label .. "." .. name .. " must be a tone name", 0)
+    end
+    if tones[tone] == nil then
+      error(
+        label .. "." .. name .. " references unknown cue tone: " .. tone,
+        0
+      )
+    end
+    parsed[name] = tone
+  end
+  return parsed
+end
+
 local function settings_from_config(cfg)
-  local cues = nil
+  local tones = copy_table(DEFAULT_TONES)
+  local tag_cues = copy_table(DEFAULT_TAG_CUES)
+  local command_cues = copy_table(DEFAULT_COMMAND_CUES)
+  local event_cues = copy_table(DEFAULT_EVENT_CUES)
   local plugin_config = cfg and cfg.plugin_config
   if plugin_config ~= nil then
     local cue_config = plugin_config.cues
@@ -69,22 +118,59 @@ local function settings_from_config(cfg)
         error("plugin_config.cues must be a table", 0)
       end
       for key in pairs(cue_config) do
-        if key ~= "tag_cues" then
+        if
+          key ~= "tones"
+          and key ~= "tag_cues"
+          and key ~= "command_cues"
+          and key ~= "event_cues"
+        then
           error("unknown plugin_config.cues key: " .. tostring(key), 0)
         end
       end
-      cues = parse_tag_cues(cue_config.tag_cues, "plugin_config.cues")
+      merge_into(tones, parse_tones(cue_config.tones, "plugin_config.cues.tones"))
+      merge_into(
+        tag_cues,
+        parse_triggers(cue_config.tag_cues, "plugin_config.cues.tag_cues", tones)
+      )
+      merge_into(
+        command_cues,
+        parse_triggers(
+          cue_config.command_cues,
+          "plugin_config.cues.command_cues",
+          tones
+        )
+      )
+      merge_into(
+        event_cues,
+        parse_triggers(
+          cue_config.event_cues,
+          "plugin_config.cues.event_cues",
+          tones
+        )
+      )
     end
   end
-  return cues
+  return {
+    tones = tones,
+    tag_cues = tag_cues,
+    command_cues = command_cues,
+    event_cues = event_cues,
+  }
 end
 
 local configured_ok, configured = pcall(settings_from_config, config)
-if configured_ok and configured ~= nil then
-  for name, spec in pairs(configured) do
-    TONE_SPECS[name] = spec
-  end
+if not configured_ok or configured == nil then
+  configured = {
+    tones = DEFAULT_TONES,
+    tag_cues = DEFAULT_TAG_CUES,
+    command_cues = DEFAULT_COMMAND_CUES,
+    event_cues = DEFAULT_EVENT_CUES,
+  }
 end
+local tones = configured.tones
+local tag_cues = configured.tag_cues
+local command_cues = configured.command_cues
+local event_cues = configured.event_cues
 
 local function read_player_cmd()
   local result = {}
@@ -184,12 +270,12 @@ local function write_file(path, content)
   return ok ~= nil
 end
 
-local function play(cue)
-  local spec = TONE_SPECS[cue]
+local function play(tone)
+  local spec = tones[tone]
   if spec == nil then
     return
   end
-  local path = cue_dir .. "/" .. cue .. ".wav"
+  local path = cue_dir .. "/" .. tone .. ".wav"
   if not file_exists(path) then
     write_file(path, wav_bytes(spec[1], spec[2]))
   end
@@ -213,31 +299,31 @@ local function on_event(event)
     if tag == nil and event.data ~= nil then
       tag = event.data.tag
     end
-    if tag == "prose" or tag == "comment" or tag == "thought" then
-      play(tag)
+    if type(tag) == "string" and tag_cues[tag] ~= nil then
+      play(tag_cues[tag])
     end
-  elseif kind == "tag" then
+    return
+  end
+  if kind == "tag" then
     local name = event.data and event.data.name
-    if state ~= "idle" and type(name) == "string" and TONE_SPECS[name] ~= nil then
-      play(name)
+    if state ~= "idle" and type(name) == "string" and tag_cues[name] ~= nil then
+      play(tag_cues[name])
     end
-  elseif kind == "error" then
-    play("error")
+    return
+  end
+  local tone = event_cues[kind]
+  if tone ~= nil then
+    play(tone)
   end
 end
 
 local function on_command(name, _args)
-  if name == "marker" then
-    play("marker")
-    return true
+  local tone = command_cues[name]
+  if tone == nil then
+    return false
   end
-  if name == "end-paragraph" then
-    if state ~= "idle" then
-      play("paragraph")
-    end
-    return true
-  end
-  return false
+  play(tone)
+  return true
 end
 
 local function validate(cfg)
@@ -245,7 +331,6 @@ local function validate(cfg)
 end
 
 return {
-  commands = { "marker", "end-paragraph" },
   validate = validate,
   on_event = on_event,
   on_command = on_command,

@@ -331,8 +331,11 @@ fn cues_reads_tag_cues_from_plugin_config() {
         "cue_dir": cue_dir.to_string_lossy(),
         "plugin_config": {
             "cues": {
-                "tag_cues": {
+                "tones": {
                     "note": { "freq": 600, "duration_ms": 80 }
+                },
+                "tag_cues": {
+                    "note": "note"
                 }
             }
         },
@@ -354,17 +357,84 @@ fn cues_reads_tag_cues_from_plugin_config() {
 }
 
 #[test]
+fn cues_plays_custom_tag_command_and_event_cues() {
+    let dir = temp_dir("custom-triggers");
+    let (script, player_log) = write_player(&dir);
+    let cue_dir = dir.join("cues");
+    let (log, _) = capture_logs();
+    let config = json!({
+        "plugin_dir": dir.to_string_lossy(),
+        "state_dir": dir.to_string_lossy(),
+        "plugins": ["cues"],
+        "player_cmd": [script.to_string_lossy()],
+        "cue_dir": cue_dir.to_string_lossy(),
+        "plugin_config": {
+            "cues": {
+                "tones": {
+                    "note": { "freq": 600, "duration_ms": 80 }
+                },
+                "tag_cues": {
+                    "note": "note"
+                },
+                "command_cues": {
+                    "foo": "marker"
+                },
+                "event_cues": {
+                    "bar": "thought"
+                }
+            }
+        },
+    });
+    let plugin = load_plugin(&config, "cues", log.clone()).unwrap();
+    let consumer = LuaConsumer::from_plugin(plugin);
+    let sink = Arc::new(RecordingSink::default());
+    let dispatcher = Dispatcher::new(vec![consumer], sink, log);
+
+    let mut start_data = JsonMap::new();
+    start_data.insert("tag".to_string(), json!("note"));
+    dispatcher.event(event("session_start", Tag::new("note"), start_data));
+    let mut tag_data = JsonMap::new();
+    tag_data.insert("name".to_string(), json!("note"));
+    dispatcher.event(event("tag", Tag::prose(), tag_data));
+    dispatcher.command("foo", json!({}));
+    dispatcher.event(event("bar", Tag::prose(), JsonMap::new()));
+    assert!(dispatcher.drain(Duration::from_secs(5)));
+    dispatcher.close();
+
+    let p = |name: &str| cue_dir.join(name).to_string_lossy().into_owned();
+    assert_eq!(
+        player_calls(&player_log),
+        vec![
+            p("note.wav"),
+            p("note.wav"),
+            p("marker.wav"),
+            p("thought.wav")
+        ]
+    );
+    assert!(cue_dir.join("note.wav").is_file());
+    assert!(!cue_dir.join("bar.wav").exists());
+}
+
+#[test]
 fn cues_invalid_plugin_config_fails_loading() {
     let dir = temp_dir("tag-cues-invalid");
     let (log, _) = capture_logs();
     let cases = [
         (
-            json!({"tag_cues": {"note": {"freq": 0, "duration_ms": 80}}}),
+            json!({"tones": {"note": {"freq": 0, "duration_ms": 80}}}),
             ".freq must be a positive number",
         ),
         (
-            json!({"tag_cues": {"note": {"freq": 600, "duration_ms": 80, "wat": 1}}}),
-            "unknown plugin_config.cues.tag_cues.note key: wat",
+            json!({"tones": {"note": {"freq": 600, "duration_ms": 80, "wat": 1}}}),
+            "unknown plugin_config.cues.tones.note key: wat",
+        ),
+        (
+            json!({"tag_cues": {"note": "missing"}}),
+            "unknown cue tone: missing",
+        ),
+        (
+            json!({"tag_cues": {"note": {"freq": 600, "duration_ms": 80}}}),
+            "plugin_config.cues.tag_cues.note must be a tone name",
         ),
         (json!({"wat": 1}), "unknown plugin_config.cues key: wat"),
     ];

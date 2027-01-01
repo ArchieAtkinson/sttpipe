@@ -116,14 +116,23 @@ The STT worker streams append-only `committed` text and volatile `tentative` tex
 
 ### Cue tones
 
-The `cues` plugin plays generated tones for tags, markers, paragraph breaks and errors. Default tones, trigger rules and the `tag_cues` schema are documented in [docs/api.md](docs/api.md#plugin-settings); override tag cues per tag:
+The `cues` plugin plays generated tones for tags, markers, paragraph breaks and errors. Default tones, trigger rules and the schema are documented in [docs/api.md](docs/api.md#plugin-settings). Any tag, command or event name can be mapped to a tone, so plugins can add their own cues through configuration:
 
 ```toml
-[plugin_config.cues]
-tag_cues = { note = { freq = 600, duration_ms = 80 } }
+[plugin_config.cues.tones]
+note = { freq = 600, duration_ms = 80 }
+
+[plugin_config.cues.tag_cues]
+note = "note"
+
+[plugin_config.cues.command_cues]
+my-command = "note"
+
+[plugin_config.cues.event_cues]
+my_event = "marker"
 ```
 
-Unknown keys or invalid cue values abort startup.
+Trigger maps merge with the defaults; tone names refer to the built-in tones or entries under `tones`. Unknown keys, unknown tone names or invalid cue values abort startup.
 
 ### Hooks
 
