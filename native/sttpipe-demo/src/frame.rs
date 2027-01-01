@@ -34,6 +34,10 @@ impl FrameRenderer {
         })
     }
 
+    pub fn timeline(&self) -> &Timeline {
+        &self.timeline
+    }
+
     pub fn render(&self, time_ms: u64) -> Result<Pixmap, String> {
         let scenario = self.timeline.scenario();
         let width = scenario.width;

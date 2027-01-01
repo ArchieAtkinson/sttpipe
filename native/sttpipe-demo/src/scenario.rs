@@ -142,6 +142,21 @@ impl Timeline {
         Ok(Self { scenario, levels })
     }
 
+    pub fn with_dimensions(
+        mut self,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<Self, String> {
+        if let Some(width) = width {
+            self.scenario.width = width;
+        }
+        if let Some(height) = height {
+            self.scenario.height = height;
+        }
+        validate(&self.scenario)?;
+        Ok(self)
+    }
+
     pub fn scenario(&self) -> &Scenario {
         &self.scenario
     }

@@ -93,6 +93,20 @@ fn frames_cover_the_scenario_duration() {
 }
 
 #[test]
+fn canvas_dimensions_can_be_overridden_before_rendering() {
+    let resized = timeline("[]")
+        .with_dimensions(Some(800), Some(450))
+        .unwrap();
+    assert_eq!(resized.scenario().width, 800);
+    assert_eq!(resized.scenario().height, 450);
+
+    let error = timeline("[]")
+        .with_dimensions(Some(0), None)
+        .unwrap_err();
+    assert!(error.contains("positive"), "{error}");
+}
+
+#[test]
 fn rejects_events_that_would_make_the_animation_ambiguous() {
     let overlapping = r##"[
         {"at_ms": 100, "kind": "type", "over_ms": 300, "text": "one"},
