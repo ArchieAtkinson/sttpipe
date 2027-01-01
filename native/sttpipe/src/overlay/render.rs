@@ -466,62 +466,24 @@ fn position_file_path() -> Option<std::path::PathBuf> {
 
 const POSITION_VERSION: u64 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoredAnchorKind {
-    /// Main stored the handle's top-left in an unversioned `{x,y}` file.
-    LegacyTopLeft,
-    /// Version 2 stores the handle centre explicitly.
-    Center,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StoredPosition {
-    anchor: (i32, i32),
-    kind: StoredAnchorKind,
-}
-
-/// Legacy main saved the top-left of whatever handle form was active, without
-/// recording the form. Convert it to the centre of the minimum 24x24 dot
-/// handle: this keeps the old dot placement exact, shifts the taller pill top
-/// edge by only 2px, and avoids guessing a width from unrelated current config.
-fn legacy_top_left_to_center(top_left: (i32, i32)) -> (i32, i32) {
-    (
-        top_left.0 + HANDLE_HIT_SIZE / 2,
-        top_left.1 + HANDLE_HIT_SIZE / 2,
-    )
-}
-
-fn load_stored_position(path: &std::path::Path) -> Option<StoredPosition> {
+/// Reads the versioned centre-anchor position format. Pre-release unversioned
+/// `{x,y}` files recorded a handle top-left without the form/width, so they
+/// cannot be converted correctly for both dot and pill saves; treat them as
+/// absent and fall back to the default top-centre position instead of guessing.
+fn load_position(path: &std::path::Path) -> Option<(i32, i32)> {
     let text = fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let object = value.as_object()?;
+    if object.get("version").and_then(serde_json::Value::as_u64) != Some(POSITION_VERSION)
+        || object.get("anchor").and_then(serde_json::Value::as_str) != Some("center")
+    {
+        return None;
+    }
     let x = object.get("x")?.as_i64()?;
     let y = object.get("y")?.as_i64()?;
     let x = i32::try_from(x).ok()?;
     let y = i32::try_from(y).ok()?;
-    let kind = match (object.get("version"), object.get("anchor")) {
-        // Only absent version+anchor is the old format; a partial or unknown
-        // version marker must not be silently reinterpreted.
-        (None, None) => StoredAnchorKind::LegacyTopLeft,
-        (Some(version), Some(serde_json::Value::String(anchor)))
-            if version.as_u64() == Some(POSITION_VERSION) && anchor == "center" =>
-        {
-            StoredAnchorKind::Center
-        }
-        _ => return None,
-    };
-    Some(StoredPosition {
-        anchor: (x, y),
-        kind,
-    })
-}
-
-fn load_position(path: &std::path::Path) -> Option<(i32, i32)> {
-    let stored = load_stored_position(path)?;
-    Some(match stored.kind {
-        StoredAnchorKind::LegacyTopLeft => legacy_top_left_to_center(stored.anchor),
-        StoredAnchorKind::Center => stored.anchor,
-    })
+    Some((x, y))
 }
 
 fn save_position(path: &std::path::Path, anchor: (i32, i32)) -> std::io::Result<()> {
@@ -2954,17 +2916,11 @@ mod tests {
         let path = dir.join("nested/overlay-position.json");
         assert_eq!(load_position(&path), None);
 
-        // Unversioned old format stores the handle top-left; convert to centre.
+        // Unversioned old files recorded a top-left without the handle width;
+        // they are incompatible and fall back to the default position.
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "{\"x\": 100, \"y\": 50}\n").unwrap();
-        assert_eq!(
-            load_stored_position(&path),
-            Some(StoredPosition {
-                anchor: (100, 50),
-                kind: StoredAnchorKind::LegacyTopLeft,
-            })
-        );
-        assert_eq!(load_position(&path), Some((112, 62)));
+        assert_eq!(load_position(&path), None);
 
         // New saves explicitly record version 2 centre semantics and round-trip.
         save_position(&path, (321, 123)).unwrap();
@@ -2974,13 +2930,6 @@ mod tests {
         assert_eq!(raw["anchor"], "center");
         assert_eq!(raw["x"], 321);
         assert_eq!(raw["y"], 123);
-        assert_eq!(
-            load_stored_position(&path),
-            Some(StoredPosition {
-                anchor: (321, 123),
-                kind: StoredAnchorKind::Center,
-            })
-        );
         assert_eq!(load_position(&path), Some((321, 123)));
 
         fs::write(&path, "not json").unwrap();
