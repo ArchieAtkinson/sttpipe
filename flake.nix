@@ -134,7 +134,10 @@
           ];
           # Fully static musl builds (CPU-only worker): zig supplies the musl
           # C/C++ toolchain and RUST_LIB_SRC supplies the std sources for -Z build-std.
-          staticTools = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.zig ];
+          staticTools = pkgs.lib.optionals pkgs.stdenv.isLinux [
+            pkgs.zig
+            pkgs.file # verify the release binaries are statically linked
+          ];
         in
         {
           default = pkgs.mkShell (

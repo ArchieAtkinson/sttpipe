@@ -36,7 +36,7 @@ clippy:
 test:
     cargo test --workspace --manifest-path {{manifest}} --locked
 
-# Build fully static x86_64 musl binaries (sttpipe + CPU-only worker).
+# Build fully static x86_64 musl release binaries (sttpipe + CPU-only worker).
 build-static-musl:
     scripts/build-static-musl.sh
 
@@ -95,9 +95,9 @@ check:
 release-check tag:
     scripts/check-release-version.sh {{tag}}
 
-# Build and package the Linux x86_64 release artifacts into dist/.
+# Build and package the Linux x86_64 static musl release artifacts into dist/.
 dist version:
-    scripts/build-release.sh {{version}} x86_64-unknown-linux-gnu dist
+    scripts/build-release.sh {{version}} dist
 
 # Clean Cargo build artifacts.
 clean:

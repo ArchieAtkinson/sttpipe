@@ -7,11 +7,13 @@ No cloud service, no LLM, and no spoken commands by default. Everything runs loc
 ## Requirements
 
 - Linux on Wayland with Niri (the overlay uses `wlr-layer-shell`), Helix in a terminal, PipeWire (`pw-record`, `pw-play`), and `wtype`.
-- Rust/Cargo to build the binaries. The Nix dev shell (`nix develop` or direnv) also supplies CMake, libclang, and Vulkan headers for the STT worker. A manual setup needs those same build inputs.
+- Rust/Cargo to build the binaries. The Nix dev shell (`nix develop` or direnv) also supplies CMake, libclang, Zig, and the Vulkan headers for optional worker backends. A manual setup needs those same build inputs.
 - The **transcribe.cpp** Nemotron Speech Streaming English 0.6B GGUF, normally at `~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf`. Download `nemotron-speech-streaming-en-0.6b-Q8_0.gguf` (730 MB) from `handy-computer/nemotron-speech-streaming-en-0.6b-gguf` and place it there. Do **not** use NVIDIA's `nemotron-speech-streaming-en-0.6b.q8_0.gguf` (700 MB): that is a NeMo-Speech.cpp conversion with a different architecture and transcribe.cpp reports `unsupported architecture`. Parakeet Unified English 0.6B is also supported in buffered mode.
 - No Helix config changes.
 
 ## Build and setup
+
+Development builds:
 
 ```sh
 cargo build --release -p sttpipe --manifest-path native/Cargo.toml
@@ -20,7 +22,9 @@ cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml
 # cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml --features vulkan
 ```
 
-The binaries are at `native/target/release/sttpipe` and `native/target/release/sttpipe-worker` (`just build`, `just worker`, `just worker-vulkan` wrap these). `nix build` exposes `packages.<system>.sttpipe`, which installs both binaries, and `packages.<system>.sttpipe-worker` for the worker alone. In the Nix dev shell, `just build-static-musl` builds fully static x86_64 musl binaries (CPU-only worker) at `native/target/x86_64-unknown-linux-musl/release/` with no runtime libc or dynamic-library requirements.
+The dev binaries are at `native/target/release/sttpipe` and `native/target/release/sttpipe-worker` (`just build`, `just worker`, `just worker-vulkan` wrap these). `nix build` exposes `packages.<system>.sttpipe`, which installs both binaries, and `packages.<system>.sttpipe-worker` for the worker alone.
+
+The default release binaries are fully static x86_64 musl executables with the CPU-only worker. In the Nix dev shell, `just build-static-musl` (the release workflow's build step) produces them at `native/target/x86_64-unknown-linux-musl/release/`; they have no runtime libc or dynamic-library requirements.
 
 `sttpipe` looks for the worker on `PATH`, next to its own executable, or at `native/target/release/sttpipe-worker`; point `stt_worker_bin` at it explicitly if needed. A minimal `~/.config/sttpipe/config.toml`:
 
@@ -318,18 +322,17 @@ Per-plugin settings live under `[plugin_config.<plugin>]` and are validated by e
 
 Pushing a tag `vX.Y.Z` whose version matches `[workspace.package] version` in `native/Cargo.toml` runs the release workflow and publishes a GitHub Release with:
 
-- `sttpipe-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`: `bin/sttpipe`, `bin/sttpipe-worker` (CPU worker), the bundled `plugins/*.lua`, README, docs, and both license files.
-- `sttpipe-worker-vX.Y.Z-x86_64-unknown-linux-gnu-vulkan.tar.gz`: the Vulkan worker as `bin/sttpipe-worker`, plus README and license files; install it next to `sttpipe` in place of the CPU worker, or point `stt_worker_bin` at it.
+- `sttpipe-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`: `bin/sttpipe` and `bin/sttpipe-worker` (CPU-only, fully static musl), the bundled `plugins/*.lua`, README, docs, and both license files.
 - `SHA256SUMS`.
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf sttpipe-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 sttpipe-vX.Y.Z-x86_64-unknown-linux-gnu/bin/sttpipe ~/.local/bin/sttpipe
-install -Dm755 sttpipe-vX.Y.Z-x86_64-unknown-linux-gnu/bin/sttpipe-worker ~/.local/bin/sttpipe-worker
+tar xzf sttpipe-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz
+install -Dm755 sttpipe-vX.Y.Z-x86_64-unknown-linux-musl/bin/sttpipe ~/.local/bin/sttpipe
+install -Dm755 sttpipe-vX.Y.Z-x86_64-unknown-linux-musl/bin/sttpipe-worker ~/.local/bin/sttpipe-worker
 ```
 
-The release binaries are built on Ubuntu 24.04 x86_64 and require glibc 2.39 or newer, plus the runtime tools listed under Requirements (PipeWire, `wtype`, and Wayland). The bundled plugins are embedded in the binary; the tarball's `plugins/` directory is there if you want to copy them into `plugin_dir` to customise. Nix users can build the flake instead (`nix build .#sttpipe`), which supports `x86_64-linux` and `aarch64-linux`.
+The release binaries are built as static x86_64 musl executables (CPU-only worker) from the locked Nix dev shell, so they require no glibc or dynamic libraries; only the runtime tools listed under Requirements (PipeWire, `wtype`, and Wayland). The bundled plugins are embedded in the binary; the tarball's `plugins/` directory is there if you want to copy them into `plugin_dir` to customise. Nix users can build the flake instead (`nix build .#sttpipe`), which supports `x86_64-linux` and `aarch64-linux`.
 
 To cut a release, bump `[workspace.package] version` in `native/Cargo.toml`, refresh `native/Cargo.lock`, commit both, then tag and push:
 
@@ -344,7 +347,7 @@ git push origin vX.Y.Z
 
 The release `verify` job fails if the tag, workspace version, and `native/Cargo.lock` disagree.
 
-CI (`.github/workflows/ci.yml`) runs formatting, clippy, workspace tests, and `nix flake check --no-build` on pull requests and `main`. `just ci` runs the same Rust checks locally; `.venv/bin/pytest tests/integration -m integration` is local-only and not run in CI. `just release-check vX.Y.Z` verifies a tag against the workspace version before you push it.
+CI (`.github/workflows/ci.yml`) runs `just ci` (formatting, clippy and workspace tests) and the static musl release build inside `nix develop` with the pinned `flake.lock`, plus `nix flake check --no-build`, on pull requests and `main`. `just ci` runs the same Rust checks locally; `.venv/bin/pytest tests/integration -m integration` is local-only and not run in CI. `just release-check vX.Y.Z` verifies a tag against the workspace version before you push it.
 
 ## Development and docs
 
