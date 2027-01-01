@@ -63,6 +63,7 @@ const DRAFT_GAP: f32 = 6.0;
 const DRAFT_PADDING_TOP: f32 = 9.0;
 const DRAFT_PADDING_BOTTOM: f32 = 10.0;
 const DRAFT_MAX_LINES: usize = 5;
+const MIN_DRAFT_CARD_HEIGHT: i32 = 24;
 const DRAFT_PREVIEW_COLOR: (u8, u8, u8) = (196, 202, 214);
 const DRAFT_TENTATIVE_COLOR: (u8, u8, u8) = MUTED_TEXT_COLOR;
 const ENVELOPE_PAD: f32 = 12.0;
@@ -175,6 +176,21 @@ fn resolve_output_size(
         .unwrap_or(FALLBACK_OUTPUT_SIZE)
 }
 
+fn resolve_anchor(
+    preferred: Option<(i32, i32)>,
+    handle_size: (i32, i32),
+    output_size: (i32, i32),
+) -> (i32, i32) {
+    match preferred {
+        Some(raw) => clamp_anchor(raw, handle_size, output_size),
+        None => clamp_anchor(
+            default_anchor(output_size, handle_size),
+            handle_size,
+            output_size,
+        ),
+    }
+}
+
 fn clamp_anchor(
     anchor: (i32, i32),
     handle_size: (i32, i32),
@@ -221,15 +237,14 @@ fn layout_overlay(
     let anchor = clamp_anchor(anchor, handle_size, output_size);
     let pad = ENVELOPE_PAD as i32;
     let gap = DRAFT_GAP.ceil() as i32;
-    let card_requested = (reserve_card && form == OverlayForm::Pill).then(|| {
+    let full_card = (reserve_card && form == OverlayForm::Pill).then(|| {
         let requested_width = (DRAFT_MAX_WIDTH as i32).max(handle_size.0);
-        let requested_height = draft_box_height(DRAFT_MAX_LINES).ceil() as i32;
         (
             requested_width.min(output_size.0.max(1)),
-            requested_height.min(output_size.1.max(1)),
+            draft_box_height(DRAFT_MAX_LINES).ceil() as i32,
         )
     });
-    let placement = match card_requested {
+    let placement = match full_card {
         Some((_, card_height)) => {
             draft_placement(anchor, handle_size, card_height, output_size)
         }
@@ -241,21 +256,30 @@ fn layout_overlay(
         width: handle_size.0,
         height: handle_size.1,
     };
-    let card_screen = card_requested.map(|(width, height)| {
+    let card_screen = full_card.and_then(|(width, requested_height)| {
+        let available_height = match placement {
+            DraftPlacement::Below => {
+                output_size.1 - (anchor.1 + handle_size.1) - gap
+            }
+            DraftPlacement::Above => anchor.1 - gap,
+        };
+        let height = requested_height.min(available_height);
+        if height < MIN_DRAFT_CARD_HEIGHT {
+            return None;
+        }
         let max_x = (output_size.0 - width).max(0);
         let centered_x = handle_screen.x + (handle_screen.width - width) / 2;
         let x = centered_x.clamp(0, max_x);
-        let desired_y = match placement {
-            DraftPlacement::Below => handle_screen.y + handle_screen.height + gap,
-            DraftPlacement::Above => handle_screen.y - gap - height,
+        let y = match placement {
+            DraftPlacement::Below => anchor.1 + handle_size.1 + gap,
+            DraftPlacement::Above => anchor.1 - gap - height,
         };
-        let max_y = (output_size.1 - height).max(0);
-        Rect {
+        Some(Rect {
             x,
-            y: desired_y.clamp(0, max_y),
+            y,
             width,
             height,
-        }
+        })
     });
 
     let mut left = handle_screen.x;
@@ -669,6 +693,7 @@ struct App {
     pointer: Option<wl_pointer::WlPointer>,
     pointer_pos: (f64, f64),
     drag: Option<DragState>,
+    preferred_anchor: (i32, i32),
     anchor: (i32, i32),
     anchor_explicit: bool,
     output_size: (i32, i32),
@@ -1533,15 +1558,11 @@ impl App {
         let output_size = self.current_output_size().unwrap_or(self.output_size);
         let row_width = inline_row_width(&self.fonts.ui, &self.panel.items);
         let handle_size = handle_size_for(self.form, row_width);
-        let anchor = if self.anchor_explicit {
-            clamp_anchor(self.anchor, handle_size, output_size)
-        } else {
-            clamp_anchor(
-                default_anchor(output_size, handle_size),
-                handle_size,
-                output_size,
-            )
-        };
+        let anchor = resolve_anchor(
+            self.anchor_explicit.then_some(self.preferred_anchor),
+            handle_size,
+            output_size,
+        );
         self.anchor = anchor;
         self.output_size = output_size;
         let layout = layout_overlay(
@@ -1563,7 +1584,7 @@ impl App {
 
     fn save_anchor(&self) {
         if let Some(path) = &self.position_path {
-            if let Err(error) = save_position(path, self.anchor) {
+            if let Err(error) = save_position(path, self.preferred_anchor) {
                 eprintln!("voice-bridge overlay: failed to save position: {error}");
             }
         }
@@ -1596,6 +1617,7 @@ impl App {
         let moved = drag.moved;
         if moved && new_anchor != self.anchor {
             self.anchor = new_anchor;
+            self.preferred_anchor = new_anchor;
             self.anchor_explicit = true;
             self.sync_layout(qh);
             self.needs_redraw = true;
@@ -1611,6 +1633,7 @@ impl App {
         };
         if let Some(anchor) = drag.finish(self.anchor) {
             self.anchor = anchor;
+            self.preferred_anchor = anchor;
             self.anchor_explicit = true;
             self.save_anchor();
         }
@@ -1741,15 +1764,13 @@ pub fn run(config: &Config) -> Result<(), String> {
     let saved = position_path.as_deref().and_then(load_position);
     let anchor_explicit = saved.is_some();
     let handle_size = handle_size_for(form, row_width);
-    let anchor = saved
-        .map(|saved| clamp_anchor(saved, handle_size, initial_output))
-        .unwrap_or_else(|| {
-            clamp_anchor(
-                default_anchor(initial_output, handle_size),
-                handle_size,
-                initial_output,
-            )
-        });
+    let preferred_anchor =
+        saved.unwrap_or_else(|| resolve_anchor(None, handle_size, initial_output));
+    let anchor = resolve_anchor(
+        anchor_explicit.then_some(preferred_anchor),
+        handle_size,
+        initial_output,
+    );
     let layout = layout_overlay(
         anchor,
         initial_output,
@@ -1805,6 +1826,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         pointer: None,
         pointer_pos: (0.0, 0.0),
         drag: None,
+        preferred_anchor,
         anchor,
         anchor_explicit,
         output_size: initial_output,
@@ -2363,25 +2385,56 @@ mod tests {
         let output = (800, 130);
         let row_width = 180.0;
 
-        // Near the top: more space below, but still not enough for the full card.
+        // Near the top: more space below, capped to that side instead of overlapping.
         let below_anchor = (200, 1);
         let below = layout_overlay(below_anchor, output, OverlayForm::Pill, row_width, true);
         assert_eq!(below.placement, DraftPlacement::Below);
         assert_eq!(below.anchor, below_anchor);
         assert_layout_within_output(&below);
         let card = below.card_rect.unwrap();
-        assert_eq!(below.surface_pos.1 + card.y, 1);
-        assert_eq!(below.surface_pos.1 + card.y + card.height, 130);
+        let card_top = below.surface_pos.1 + card.y;
+        let card_bottom = card_top + card.height;
+        let handle_bottom = below.anchor.1 + below.handle_rect.height;
+        assert_eq!(card_top, handle_bottom + DRAFT_GAP.ceil() as i32);
+        assert_eq!(card_bottom, 130);
+        assert!(card_top >= handle_bottom, "card overlaps handle: {below:?}");
 
-        // Near the bottom: more space above, clamped to the top edge.
+        // Near the bottom: more space above, capped to that side.
         let above_anchor = (200, 102);
         let above = layout_overlay(above_anchor, output, OverlayForm::Pill, row_width, true);
         assert_eq!(above.placement, DraftPlacement::Above);
         assert_eq!(above.anchor, above_anchor);
         assert_layout_within_output(&above);
         let card = above.card_rect.unwrap();
-        assert_eq!(above.surface_pos.1 + card.y, 0);
+        let card_top = above.surface_pos.1 + card.y;
+        let card_bottom = card_top + card.height;
+        assert_eq!(card_top, 0);
+        assert!(card_bottom < above.anchor.1, "card overlaps handle: {above:?}");
         assert_eq!(above.hit_rect, above.handle_rect);
+
+        // Too little room on either side: hide the card instead of overlapping.
+        let short = layout_overlay((200, 0), (800, 50), OverlayForm::Pill, row_width, true);
+        assert_eq!(short.card_rect, None);
+        assert_layout_within_output(&short);
+        assert_eq!(short.hit_rect, short.handle_rect);
+    }
+
+    #[test]
+    fn saved_anchor_survives_until_entered_output_is_known() {
+        let saved = (2000, 900);
+        let handle = (180, 28);
+        let first_output = (1280, 800);
+        let initial = resolve_anchor(Some(saved), handle, first_output);
+        assert_eq!(initial, (1280 - 180, 800 - 28));
+
+        let entered_output = (2560, 1440);
+        let actual = resolve_anchor(Some(saved), handle, entered_output);
+        assert_eq!(actual, saved);
+        assert_eq!(
+            resolve_anchor(Some(saved), handle, first_output),
+            initial
+        );
+        assert_eq!(resolve_anchor(Some(saved), handle, entered_output), saved);
     }
 
     #[test]
