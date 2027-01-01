@@ -21,7 +21,7 @@ fn cursor_elapsed_ms(now: Instant) -> u64 {
 }
 
 pub fn cursor_on_phase(ms: u64) -> bool {
-    (ms / CURSOR_BLINK_PERIOD_MS) % 2 == 0
+    (ms / CURSOR_BLINK_PERIOD_MS).is_multiple_of(2)
 }
 
 pub fn cursor_visible(now: Instant) -> bool {
