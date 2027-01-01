@@ -73,7 +73,7 @@
       devShells = forAllSystems (
         pkgs:
         let
-          # Wayland client headers for the SCTK layer-shell overlay (Task 12).
+          # Wayland client headers for the SCTK layer-shell overlay.
           # Linux-only; keep the shell evaluable on darwin.
           waylandLibs = pkgs.lib.optionals pkgs.stdenv.isLinux [
             pkgs.wayland
@@ -84,6 +84,35 @@
           linuxTools = pkgs.lib.optionals pkgs.stdenv.isLinux [
             pkgs.wtype # key injection for Helix via helix.lua
             pkgs.pipewire # pw-play, pw-cat, pw-record
+            pkgs.dbus # dbus-run-session for headless compositor sessions
+          ];
+          # Headless Wayland and GUI/animation testing. sway (wlroots) supports
+          # the wlr-layer-shell and relative-pointer protocols the overlay needs
+          # and runs without a GPU via WLR_BACKENDS=headless WLR_RENDERER=pixman.
+          guiTestTools = pkgs.lib.optionals pkgs.stdenv.isLinux [
+            pkgs.sway
+            pkgs.weston
+            pkgs.wayland-utils # wayland-info
+            pkgs.wlr-randr # headless output layout/scale
+            pkgs.grim # screenshots from a wlroots compositor
+            pkgs.wf-recorder # record overlay animations
+            pkgs.imagemagick # compare/inspect rendered frames
+            pkgs.ffmpeg # extract/animate frames from recordings
+          ];
+          # Python integration tests (pytest + pexpect) and image helpers.
+          pythonTools = [
+            pkgs.python3
+            pkgs.uv
+            pkgs.python3Packages.pytest
+            pkgs.python3Packages.pexpect
+            pkgs.python3Packages.pillow
+          ];
+          # Developer tooling for the Rust workspace.
+          rustDevTools = [
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.rust-analyzer
+            pkgs.cargo-nextest
           ];
           # Build inputs for the Rust workspace, including sttpipe-worker's
           # transcribe.cpp and Vulkan features.
@@ -109,9 +138,15 @@
             {
               packages = [
                 pkgs.git
+                pkgs.just
+                pkgs.jq
+                pkgs.shellcheck
                 pkgs.helix # macro fixture tests drive a real helix in a PTY
               ]
               ++ linuxTools
+              ++ guiTestTools
+              ++ pythonTools
+              ++ rustDevTools
               ++ nativeTools;
               buildInputs = waylandLibs;
 
@@ -125,6 +160,9 @@
                   echo "  wtype  $(command -v wtype)"
                 fi
                 echo "  build  cargo build --release -p sttpipe --manifest-path native/Cargo.toml"
+                if command -v sway >/dev/null 2>&1; then
+                  echo "  gui    WLR_BACKENDS=headless WLR_RENDERER=pixman sway"
+                fi
               '';
             }
             // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
