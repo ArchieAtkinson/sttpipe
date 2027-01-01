@@ -228,7 +228,7 @@ It consumes `silence_tick` events and once `pause_ms` of silence passes performs
 
 ## Floating overlay
 
-The overlay is a separate, read-only client process, not part of the daemon. It opens a small always-on-top panel at the top center of the output (Wayland layer-shell, top anchor, no keyboard focus, pointer input passes through), polls the daemon over the socket every 80 ms, and shows `OFF` when the daemon is not running or unreachable. It sizes itself to its content and renders one compact row. It uses software rendering (tiny-skia/fontdue) with embedded Inter SemiBold (SIL Open Font License 1.1, `native/voice-bridge/assets/Inter-LICENSE.txt`), with no GTK stack. It does not need to be running for dictation to work.
+The overlay is a separate, read-only client process, not part of the daemon. It opens a small always-on-top panel at the top center of the output (Wayland layer-shell, top anchor, no keyboard focus, pointer input passes through), polls the daemon over the socket every 80 ms, and shows `OFF` when the daemon is not running or unreachable. It renders one compact row and, when the `draft` item is selected, reserves an invisible transparent envelope for the draft card so expansion never resizes the surface; the envelope has an empty input region and still passes pointer input through. It uses software rendering (tiny-skia/fontdue) with embedded Inter SemiBold and Inter Regular (SIL Open Font License 1.1, `native/voice-bridge/assets/Inter-LICENSE.txt`), with no GTK stack. It does not need to be running for dictation to work.
 
 ```sh
 native/target/release/voice-bridge serve --overlay   # launches overlay as a child and stops it with the daemon
@@ -241,7 +241,7 @@ The panel renders a fixed set of items chosen by `overlay_items` in order. Defau
 
 - `state`: a recording dot plus `REC` (recording), `IDLE`, or `OFF` (offline/unreachable).
 - `tag`: the active tag (omitted when none is active).
-- `draft`: the draft notepad block (finalized draft text and the live preview), shown below the row only while it has content. Only useful with `output_mode = "draft"`.
+- `draft`: the draft notepad card (finalized draft text, corrected in-progress text, and the tentative tail in three shades), shown below the row only while it has content. It expands from under the pill when text arrives and collapses back when cleared. Only useful with `output_mode = "draft"`.
 - `<plugin>.<item>`: a display item published by a plugin. The default `silence.speaking` is a light that is lit while you are talking and dim while silent; it is omitted outside recording. Missing or unpublished items are skipped.
 
 Unknown item names are skipped and logged once at startup. There is no stylesheet, script module, click handling or free-form bar configuration in this pass.
@@ -254,7 +254,7 @@ For example, `overlay_items = ["state", "tag", "silence.speaking", "myplugin.sta
 
 ### Draft mode
 
-With `output_mode = "draft"`, tokens are processed live through the transformer/formatter pipeline (so spoken commands, tags and paragraph boundaries take effect as you speak), but formatted output is held in the toolkit's draft buffer instead of being typed into Helix. Add `"draft"` to `overlay_items` to show it; the panel keeps its compact pill and shows a separate wider draft box below it: finalized draft text, then the corrected committed text of the in-progress segment, then its tentative tail in a slightly dimmer shade. As the STT commits, the corrected committed text replaces the tentative tail and command words disappear from the preview; at segment end the final-pass text is used for the segment (for segments without transformer edits; final suffix corrections apply normally). The draft box appears as soon as the session starts (even before text arrives) and collapses back to the one-row strip when idle with no draft. The daemon logs `draft final pass: segment N streamed=... final=... changed=...` for each segment so the streamed vs final-pass text can be compared.
+With `output_mode = "draft"`, tokens are processed live through the transformer/formatter pipeline (so spoken commands, tags and paragraph boundaries take effect as you speak), but formatted output is held in the toolkit's draft buffer instead of being typed into Helix. Add `"draft"` to `overlay_items` to show it; the panel keeps its compact pill and shows a separate wider draft box below it: finalized draft text, then the corrected committed text of the in-progress segment, then its tentative tail in a slightly dimmer shade. As the STT commits, the corrected committed text replaces the tentative tail and command words disappear from the preview; at segment end the final-pass text is used for the segment (for segments without transformer edits; final suffix corrections apply normally). The draft card unfurls from under the pill when the first text arrives, rather than at session start, and animates back into the pill when the draft is cleared or the session goes idle empty. The daemon logs `draft final pass: segment N streamed=... final=... changed=...` for each segment so the streamed vs final-pass text can be compared.
 
 Draft commands work through `voice-bridge command <name>` (and are mapped to spoken phrases by the opt-in `commands` plugin):
 

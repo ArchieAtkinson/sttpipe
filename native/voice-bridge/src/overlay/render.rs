@@ -1,5 +1,6 @@
 use voice_bridge_toolkit::config::Config;
 use voice_bridge_toolkit::display::DisplayPrimitive;
+use crate::overlay::anim::{DraftAnimation, FRAME_INTERVAL};
 use crate::overlay::client::{fetch_snapshot, POLL_TIMEOUT};
 use crate::overlay::model::{
     build_panel, parse_overlay_items, DraftView, InlineItem, OverlayItem, OverlaySnapshot,
@@ -26,7 +27,8 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 use tiny_skia::{
-    Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, Rect,
+    SpreadMode, Stroke, Transform,
 };
 
 const ROW_HEIGHT: u32 = 28;
@@ -49,13 +51,17 @@ const METER_COLOR: (u8, u8, u8) = (148, 163, 184);
 const MAX_BUFFER_SCALE: u32 = 4;
 const DRAFT_MAX_WIDTH: u32 = 520;
 const DRAFT_FONT_PX: f32 = 15.0;
-const DRAFT_LINE_HEIGHT: f32 = 20.0;
+const DRAFT_LINE_HEIGHT: f32 = 22.0;
 const DRAFT_GAP: f32 = 6.0;
-const DRAFT_PADDING_TOP: f32 = 8.0;
+const DRAFT_PADDING_TOP: f32 = 9.0;
 const DRAFT_PADDING_BOTTOM: f32 = 10.0;
 const DRAFT_MAX_LINES: usize = 5;
 const DRAFT_PREVIEW_COLOR: (u8, u8, u8) = (196, 202, 214);
 const DRAFT_TENTATIVE_COLOR: (u8, u8, u8) = MUTED_TEXT_COLOR;
+const ENVELOPE_PAD: f32 = 12.0;
+const OVERLAY_TOP_MARGIN: u32 = 22;
+const PILL_RADIUS: f32 = ROW_HEIGHT as f32 / 2.0;
+const CARD_RADIUS: f32 = 16.0;
 
 fn text_width(font: &Font, text: &str, px: f32) -> f32 {
     text.chars()
@@ -107,13 +113,20 @@ fn inline_row_width(font: &Font, items: &[InlineItem]) -> f32 {
     SIDE_PADDING * 2.0 + elements + gaps
 }
 
-fn panel_width(panel: &PanelModel, font: &Font) -> u32 {
-    let row = inline_row_width(font, &panel.items).ceil().max(1.0) as u32;
-    if panel.draft.is_some() {
-        row.max(DRAFT_MAX_WIDTH)
+fn envelope_size(row_width: f32, reserve_draft: bool) -> (u32, u32) {
+    let card_width = if reserve_draft {
+        DRAFT_MAX_WIDTH as f32
     } else {
-        row
-    }
+        0.0
+    };
+    let card_height = if reserve_draft {
+        DRAFT_GAP + draft_box_height(DRAFT_MAX_LINES)
+    } else {
+        0.0
+    };
+    let width = row_width.max(card_width) + ENVELOPE_PAD * 2.0;
+    let height = ROW_HEIGHT as f32 + card_height + ENVELOPE_PAD * 2.0;
+    (width.ceil() as u32, height.ceil() as u32)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +144,13 @@ struct DraftLine {
 struct DraftLayout {
     lines: Vec<DraftLine>,
     clipped: bool,
+}
+
+struct DraftRender<'a> {
+    layout: &'a DraftLayout,
+    open: f32,
+    height: f32,
+    text_alpha: f32,
 }
 
 enum DraftAtom {
@@ -306,17 +326,24 @@ fn draft_box_height(line_count: usize) -> f32 {
     DRAFT_PADDING_TOP + line_count as f32 * DRAFT_LINE_HEIGHT + DRAFT_PADDING_BOTTOM
 }
 
-fn panel_height(panel: &PanelModel, font: &Font) -> u32 {
-    let Some(draft) = &panel.draft else {
-        return ROW_HEIGHT;
-    };
-    let max_text_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
-    let layout = draft_layout(font, draft, max_text_width);
-    (ROW_HEIGHT as f32 + DRAFT_GAP + draft_box_height(layout.lines.len().max(1))).ceil() as u32
-}
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const FONT_BYTES: &[u8] = include_bytes!("../../assets/Inter-SemiBold.ttf");
 const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
+
+struct OverlayFonts {
+    ui: Font,
+    draft: Font,
+}
+
+impl OverlayFonts {
+    fn load() -> Result<Self, String> {
+        let ui = Font::from_bytes(FONT_BYTES, FontSettings::default())
+            .map_err(|error| format!("failed to load embedded overlay font: {error}"))?;
+        let draft = Font::from_bytes(FONT_REGULAR_BYTES, FontSettings::default())
+            .map_err(|error| format!("failed to load embedded draft font: {error}"))?;
+        Ok(Self { ui, draft })
+    }
+}
 
 struct App {
     shm: Shm,
@@ -325,14 +352,18 @@ struct App {
     pool: SlotPool,
     surface: wl_surface::WlSurface,
     _layer: LayerSurface,
-    font: Font,
+    fonts: OverlayFonts,
+    reserve_draft: bool,
     items: Vec<OverlayItem>,
     snapshot: OverlaySnapshot,
     panel: PanelModel,
+    anim: DraftAnimation,
+    shown_draft: Option<DraftView>,
     width: u32,
     height: u32,
     configured: bool,
     needs_redraw: bool,
+    next_frame: Option<Instant>,
     closed: bool,
 }
 
@@ -411,16 +442,10 @@ impl LayerShellHandler for App {
         _serial: u32,
     ) {
         let (width, height) = configure.new_size;
-        self.width = if width == 0 {
-            panel_width(&self.panel, &self.font)
-        } else {
-            width
-        };
-        self.height = if height == 0 {
-            panel_height(&self.panel, &self.font)
-        } else {
-            height
-        };
+        let row_width = inline_row_width(&self.fonts.ui, &self.panel.items);
+        let (fallback_width, fallback_height) = envelope_size(row_width, self.reserve_draft);
+        self.width = if width == 0 { fallback_width } else { width };
+        self.height = if height == 0 { fallback_height } else { height };
         self.configured = true;
         self.needs_redraw = true;
     }
@@ -514,10 +539,49 @@ fn fill_rounded(
     );
 }
 
-fn draw_panel_frame(pixmap: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, scale: f32) {
+fn draw_shadow(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    strength: f32,
+    scale: f32,
+) {
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= 0.0 {
+        return;
+    }
+    for (grow, alpha, offset_y) in [(6.0, 10.0, 3.0), (3.0, 15.0, 2.0), (1.0, 18.0, 1.0)] {
+        fill_rounded(
+            pixmap,
+            x - grow,
+            y - grow + offset_y,
+            width + grow * 2.0,
+            height + grow * 2.0,
+            radius + grow,
+            Color::from_rgba8(0, 0, 0, (alpha * strength).round() as u8),
+            scale,
+        );
+    }
+}
+
+fn draw_panel_frame(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    scale: f32,
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
     let w = (width - 1.0).max(1.0);
     let h = (height - 1.0).max(1.0);
-    let Some(path) = rounded_rect_path(x + 0.5, y + 0.5, w, h, 10.0) else {
+    let Some(path) = rounded_rect_path(x + 0.5, y + 0.5, w, h, radius) else {
         return;
     };
     let transform = Transform::from_scale(scale, scale);
@@ -531,6 +595,44 @@ fn draw_panel_frame(pixmap: &mut Pixmap, x: f32, y: f32, width: f32, height: f32
         ..Default::default()
     };
     pixmap.stroke_path(&path, &border, &stroke, transform, None);
+    if width > 3.0 && height > 3.0 {
+        let Some(highlight) =
+            rounded_rect_path(x + 1.5, y + 1.5, width - 3.0, height - 3.0, (radius - 1.0).max(0.0))
+        else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(255, 255, 255, 12));
+        let stroke = Stroke {
+            width: 1.0,
+            ..Default::default()
+        };
+        pixmap.stroke_path(&highlight, &paint, &stroke, transform, None);
+    }
+}
+
+fn draw_top_fade(pixmap: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, scale: f32) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let Some(shader) = LinearGradient::new(
+        Point::from_xy(x, y),
+        Point::from_xy(x, y + height),
+        vec![
+            GradientStop::new(0.0, Color::from_rgba8(21, 23, 29, 248)),
+            GradientStop::new(1.0, Color::from_rgba8(21, 23, 29, 0)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.shader = shader;
+    let Some(rect) = Rect::from_xywh(x, y, width, height) else {
+        return;
+    };
+    pixmap.fill_rect(rect, &paint, Transform::from_scale(scale, scale), None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -545,8 +647,34 @@ fn draw_text(
     alpha: f32,
     scale: f32,
 ) {
+    draw_text_clipped(
+        pixmap, font, text, x, baseline, px, color, alpha, scale, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_clipped(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    text: &str,
+    x: f32,
+    baseline: f32,
+    px: f32,
+    color: (u8, u8, u8),
+    alpha: f32,
+    scale: f32,
+    clip: Option<(f32, f32, f32, f32)>,
+) {
     let width = pixmap.width() as i32;
     let height = pixmap.height() as i32;
+    let clip = clip.map(|(cx, cy, cw, ch)| {
+        (
+            (cx * scale).floor() as i32,
+            (cy * scale).floor() as i32,
+            (cw * scale).ceil() as i32,
+            (ch * scale).ceil() as i32,
+        )
+    });
     let mut pen = x * scale;
     let baseline_px = baseline * scale;
     let font_px = px * scale;
@@ -563,6 +691,11 @@ fn draw_text(
                 let px_x = gx.round() as i32 + col as i32;
                 if px_x < 0 || px_x >= width {
                     continue;
+                }
+                if let Some((cx, cy, cw, ch)) = clip {
+                    if px_x < cx || px_x >= cx + cw || py < cy || py >= cy + ch {
+                        continue;
+                    }
                 }
                 let coverage = bitmap[row * metrics.width + col] as f32 / 255.0 * alpha;
                 if coverage <= 0.0 {
@@ -824,44 +957,86 @@ fn draw_inline_row(
     }
 }
 
-fn render_panel(pixmap: &mut Pixmap, font: &Font, panel: &PanelModel, scale: f32) {
-    let width = pixmap.width();
-    let logical_width = width as f32 / scale;
-    let row_width = inline_row_width(font, &panel.items);
+fn render_panel(
+    pixmap: &mut Pixmap,
+    fonts: &OverlayFonts,
+    panel: &PanelModel,
+    draft: Option<&DraftRender<'_>>,
+    scale: f32,
+) {
+    let logical_width = pixmap.width() as f32 / scale;
+    let row_width = inline_row_width(&fonts.ui, &panel.items);
     let pill_x = ((logical_width - row_width) / 2.0).max(0.0);
-    if let Some(draft) = &panel.draft {
-        let max_text_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
-        let layout = draft_layout(font, draft, max_text_width);
-        if !layout.lines.is_empty() {
-            let box_width = DRAFT_MAX_WIDTH as f32;
-            let box_height = draft_box_height(layout.lines.len().max(1));
-            let box_x = ((logical_width - box_width) / 2.0).max(0.0);
-            let box_y = ROW_HEIGHT as f32 + DRAFT_GAP;
-            draw_panel_frame(pixmap, box_x, box_y, box_width, box_height, scale);
-            for (index, line) in layout.lines.iter().enumerate() {
+    let pill_y = ENVELOPE_PAD;
+
+    if let Some(draft) = draft {
+        let open = draft.open.clamp(0.0, 1.0);
+        let target_width = (DRAFT_MAX_WIDTH as f32).max(row_width);
+        let card_width = row_width + (target_width - row_width) * open;
+        let card_height = draft.height.max(0.0);
+        if open > 0.0 && card_height > 0.0 {
+            let card_x = ((logical_width - card_width) / 2.0).max(0.0);
+            let card_y = pill_y + ROW_HEIGHT as f32 + DRAFT_GAP;
+            let radius = PILL_RADIUS + (CARD_RADIUS - PILL_RADIUS) * open;
+            draw_shadow(
+                pixmap, card_x, card_y, card_width, card_height, radius, open, scale,
+            );
+            draw_panel_frame(
+                pixmap, card_x, card_y, card_width, card_height, radius, scale,
+            );
+            let clip = (
+                card_x + 1.0,
+                card_y + 1.0,
+                (card_width - 2.0).max(0.0),
+                (card_height - 2.0).max(0.0),
+            );
+            for (index, line) in draft.layout.lines.iter().enumerate() {
                 let center_y =
-                    box_y + DRAFT_PADDING_TOP + (index as f32 + 0.5) * DRAFT_LINE_HEIGHT;
-                let baseline = text_baseline(font, DRAFT_FONT_PX, center_y);
-                let mut x = box_x + SIDE_PADDING;
+                    card_y + DRAFT_PADDING_TOP + (index as f32 + 0.5) * DRAFT_LINE_HEIGHT;
+                let baseline = text_baseline(&fonts.draft, DRAFT_FONT_PX, center_y);
+                let mut x = card_x + SIDE_PADDING;
                 for span in &line.spans {
-                    draw_text(
+                    draw_text_clipped(
                         pixmap,
-                        font,
+                        &fonts.draft,
                         &span.text,
                         x,
                         baseline,
                         DRAFT_FONT_PX,
                         span.color,
-                        1.0,
+                        draft.text_alpha,
                         scale,
+                        Some(clip),
                     );
-                    x += text_width(font, &span.text, DRAFT_FONT_PX);
+                    x += text_width(&fonts.draft, &span.text, DRAFT_FONT_PX);
                 }
+            }
+            if draft.layout.clipped && card_height > 4.0 {
+                draw_top_fade(
+                    pixmap,
+                    card_x + 1.0,
+                    card_y + 1.0,
+                    (card_width - 2.0).max(0.0),
+                    10.0_f32.min(card_height - 2.0),
+                    scale,
+                );
             }
         }
     }
-    draw_panel_frame(pixmap, pill_x, 0.0, row_width, ROW_HEIGHT as f32, scale);
-    draw_inline_row(pixmap, font, &panel.items, 0.0, pill_x, scale);
+
+    draw_shadow(
+        pixmap, pill_x, pill_y, row_width, ROW_HEIGHT as f32, PILL_RADIUS, 1.0, scale,
+    );
+    draw_panel_frame(
+        pixmap,
+        pill_x,
+        pill_y,
+        row_width,
+        ROW_HEIGHT as f32,
+        PILL_RADIUS,
+        scale,
+    );
+    draw_inline_row(pixmap, &fonts.ui, &panel.items, pill_y, pill_x, scale);
 }
 
 impl App {
@@ -876,7 +1051,7 @@ impl App {
             .clamp(1, MAX_BUFFER_SCALE)
     }
 
-    fn draw(&mut self, _qh: &QueueHandle<Self>) -> Result<(), String> {
+    fn draw(&mut self, _qh: &QueueHandle<Self>, now: Instant) -> Result<(), String> {
         let scale = self.output_scale();
         if self.surface.version() >= 3 {
             self.surface.set_buffer_scale(scale as i32);
@@ -886,7 +1061,27 @@ impl App {
         let height = self.height.max(1) * scale;
         let mut pixmap =
             Pixmap::new(width, height).ok_or_else(|| "failed to allocate overlay pixmap".to_string())?;
-        render_panel(&mut pixmap, &self.font, &self.panel, scale_f);
+        let layout = self
+            .shown_draft
+            .as_ref()
+            .filter(|_| self.anim.is_visible(now))
+            .map(|draft| {
+                let max_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
+                draft_layout(&self.fonts.draft, draft, max_width)
+            });
+        let draft = layout.as_ref().map(|layout| DraftRender {
+            layout,
+            open: self.anim.open_fraction(now),
+            height: self.anim.height(now),
+            text_alpha: self.anim.text_alpha(now),
+        });
+        render_panel(
+            &mut pixmap,
+            &self.fonts,
+            &self.panel,
+            draft.as_ref(),
+            scale_f,
+        );
         let stride = (width * 4) as i32;
         let (buffer, canvas) = self
             .pool
@@ -957,17 +1152,24 @@ pub fn run(config: &Config) -> Result<(), String> {
         Some("voice-bridge-overlay"),
         None,
     );
-    let font = Font::from_bytes(FONT_BYTES, FontSettings::default())
-        .map_err(|error| format!("failed to load embedded overlay font: {error}"))?;
+    let fonts = OverlayFonts::load()?;
+    let reserve_draft = items
+        .iter()
+        .any(|item| matches!(item, OverlayItem::Draft));
     let snapshot = OverlaySnapshot::offline();
     let panel = build_panel(&snapshot, &items);
-    let width = panel_width(&panel, &font);
-    let height = panel_height(&panel, &font);
+    let row_width = inline_row_width(&fonts.ui, &panel.items);
+    let (width, height) = envelope_size(row_width, reserve_draft);
     // Anchoring to TOP alone makes the compositor center the surface
     // horizontally at its requested size; adding LEFT|RIGHT would stretch it.
     layer.set_anchor(Anchor::TOP);
     layer.set_size(width, height);
-    layer.set_margin(22, 0, 0, 0);
+    layer.set_margin(
+        OVERLAY_TOP_MARGIN.saturating_sub(ENVELOPE_PAD as u32) as i32,
+        0,
+        0,
+        0,
+    );
     layer.set_exclusive_zone(0);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     let region = compositor.create_region(&qh, ());
@@ -988,14 +1190,18 @@ pub fn run(config: &Config) -> Result<(), String> {
         pool,
         surface,
         _layer: layer,
-        font,
+        fonts,
+        reserve_draft,
         items,
         snapshot,
         panel,
+        anim: DraftAnimation::new(),
+        shown_draft: None,
         width,
         height,
         configured: false,
         needs_redraw: false,
+        next_frame: None,
         closed: false,
     };
 
@@ -1024,13 +1230,31 @@ pub fn run(config: &Config) -> Result<(), String> {
                     ),
                 );
                 let panel = build_panel(&fetched, &app.items);
-                let width = panel_width(&panel, &app.font);
-                let height = panel_height(&panel, &app.font);
+                let row_width = inline_row_width(&app.fonts.ui, &panel.items);
+                let (width, height) = envelope_size(row_width, app.reserve_draft);
                 if width != app.width || height != app.height {
                     app.width = width;
                     app.height = height;
                     app._layer.set_size(width, height);
                 }
+                match panel.draft.clone() {
+                    Some(draft) => {
+                        let max_width = DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0;
+                        let layout = draft_layout(&app.fonts.draft, &draft, max_width);
+                        let target_height = draft_box_height(layout.lines.len().max(1));
+                        app.shown_draft = Some(draft);
+                        app.anim.update(true, target_height, now);
+                    }
+                    None => {
+                        if app.shown_draft.is_some() {
+                            app.anim.update(false, 0.0, now);
+                        }
+                    }
+                }
+                app.next_frame = app
+                    .anim
+                    .is_animating(now)
+                    .then_some(now + FRAME_INTERVAL);
                 app.panel = panel;
                 app.snapshot = fetched;
                 app.needs_redraw = true;
@@ -1038,12 +1262,28 @@ pub fn run(config: &Config) -> Result<(), String> {
             next_poll = now + POLL_INTERVAL;
         }
 
-        if app.configured && app.needs_redraw {
-            app.draw(&qh)?;
-            app.needs_redraw = false;
+        if let Some(frame_at) = app.next_frame {
+            if now >= frame_at {
+                app.needs_redraw = true;
+                app.next_frame = app
+                    .anim
+                    .is_animating(now)
+                    .then_some(now + FRAME_INTERVAL);
+            }
         }
 
-        let timeout = next_poll.saturating_duration_since(Instant::now());
+        if app.configured && app.needs_redraw {
+            let draw_now = Instant::now();
+            let visible = app.anim.is_visible(draw_now);
+            app.draw(&qh, draw_now)?;
+            app.needs_redraw = false;
+            if !visible {
+                app.shown_draft = None;
+            }
+        }
+
+        let deadline = app.next_frame.map_or(next_poll, |frame| next_poll.min(frame));
+        let timeout = deadline.saturating_duration_since(Instant::now());
         let timeout_ms = timeout.as_millis().min(POLL_INTERVAL.as_millis()) as i32;
 
         if let Some(guard) = event_queue.prepare_read() {
@@ -1081,7 +1321,7 @@ mod tests {
 
     #[test]
     fn indicator_dots_scale_with_output_scale() {
-        let font = Font::from_bytes(FONT_BYTES, FontSettings::default()).unwrap();
+        let fonts = OverlayFonts::load().unwrap();
         let snapshot = snapshot_from_reply(&json!({
             "ok": true,
             "state": "recording",
@@ -1097,37 +1337,34 @@ mod tests {
         ])
         .items;
         let panel = build_panel(&snapshot, &items);
+        let row_width = inline_row_width(&fonts.ui, &panel.items);
+        let (width, height) = envelope_size(row_width, false);
         let scale = 2.0_f32;
-        let width = panel_width(&panel, &font) * 2;
-        let height = panel_height(&panel, &font) * 2;
-        let mut pixmap = Pixmap::new(width, height).unwrap();
-        render_panel(&mut pixmap, &font, &panel, scale);
+        let mut pixmap = Pixmap::new(width * 2, height * 2).unwrap();
+        render_panel(&mut pixmap, &fonts, &panel, None, scale);
 
-        let dot_y = ((ROW_HEIGHT as f32 / 2.0) * scale) as u32;
-        let recording_x = ((SIDE_PADDING + DOT_DIAMETER / 2.0) * scale) as u32;
+        let pill_x = (width as f32 - row_width) / 2.0;
+        let dot_y = ((ENVELOPE_PAD + ROW_HEIGHT as f32 / 2.0) * scale) as u32;
+        let recording_x =
+            ((pill_x + SIDE_PADDING + DOT_DIAMETER / 2.0) * scale) as u32;
         let recording = pixel(&pixmap, recording_x, dot_y);
         assert!(
             recording[0] > 200 && recording[1] < 160 && recording[2] < 160,
             "recording dot should be red at its scaled position: {recording:?}"
         );
 
-        // The unscaled-transform bug drew the dot at logical coordinates in the
-        // top-left corner; the panel background must remain dark there.
-        let corner = pixel(&pixmap, 2, 2);
-        assert!(
-            corner[0] < 60 && corner[1] < 60 && corner[2] < 60,
-            "top-left corner should be panel background: {corner:?}"
-        );
+        let corner = pixel(&pixmap, 0, 0);
+        assert_eq!(corner[3], 0, "envelope corner must stay transparent: {corner:?}");
 
-        let state_width = inline_item_width(&font, &panel.items[0]);
-        let tag_width = inline_item_width(&font, &panel.items[1]);
+        let state_width = inline_item_width(&fonts.ui, &panel.items[0]);
+        let tag_width = inline_item_width(&fonts.ui, &panel.items[1]);
         let light_center = SIDE_PADDING
             + state_width
             + INLINE_GAP
             + tag_width
             + INLINE_GAP
             + DOT_DIAMETER / 2.0;
-        let light_x = (light_center * scale) as u32;
+        let light_x = ((pill_x + light_center) * scale) as u32;
         let speech = pixel(&pixmap, light_x, dot_y);
         assert!(
             speech[1] > 180 && speech[0] < 160,
@@ -1137,7 +1374,7 @@ mod tests {
 
     #[test]
     fn draft_block_grows_panel_and_render_preview_png() {
-        let font = Font::from_bytes(FONT_BYTES, FontSettings::default()).unwrap();
+        let fonts = OverlayFonts::load().unwrap();
         let items = parse_overlay_items(&[
             "state".to_string(),
             "tag".to_string(),
@@ -1157,12 +1394,24 @@ mod tests {
             }
         }));
         let panel = build_panel(&snapshot, &items);
-        let width = panel_width(&panel, &font);
-        let height = panel_height(&panel, &font);
+        let row_width = inline_row_width(&fonts.ui, &panel.items);
+        let (width, height) = envelope_size(row_width, true);
         assert!(width >= DRAFT_MAX_WIDTH);
         assert!(height > ROW_HEIGHT);
+        let layout = draft_layout(
+            &fonts.draft,
+            panel.draft.as_ref().unwrap(),
+            DRAFT_MAX_WIDTH as f32 - SIDE_PADDING * 2.0,
+        );
+        let draft_height = draft_box_height(layout.lines.len().max(1));
+        let draft = DraftRender {
+            layout: &layout,
+            open: 1.0,
+            height: draft_height,
+            text_alpha: 1.0,
+        };
         let mut pixmap = Pixmap::new(width, height).unwrap();
-        render_panel(&mut pixmap, &font, &panel, 1.0);
+        render_panel(&mut pixmap, &fonts, &panel, Some(&draft), 1.0);
         if let Ok(path) = std::env::var("VB_PREVIEW_PNG") {
             pixmap.save_png(path).unwrap();
         }
@@ -1176,8 +1425,7 @@ mod tests {
             "draft": {"text": "", "preview": ""}
         }));
         let active = build_panel(&empty_recording, &items);
-        assert!(active.draft.is_some());
-        assert!(panel_height(&active, &font) > ROW_HEIGHT);
+        assert!(active.draft.is_none());
 
         let row_only = snapshot_from_reply(&json!({
             "ok": true,
@@ -1189,7 +1437,20 @@ mod tests {
         }));
         let collapsed = build_panel(&row_only, &items);
         assert_eq!(collapsed.draft, None);
-        assert_eq!(panel_height(&collapsed, &font), ROW_HEIGHT);
+        let (_, pill_height) = envelope_size(row_width, false);
+        assert!(pill_height < height);
+    }
+
+    #[test]
+    fn envelope_reserves_card_space_only_for_the_draft_item() {
+        let row_width = 160.0;
+        let (pill_w, pill_h) = envelope_size(row_width, false);
+        let (draft_w, draft_h) = envelope_size(row_width, true);
+        assert_eq!(pill_w, 160 + ENVELOPE_PAD as u32 * 2);
+        assert_eq!(pill_h, ROW_HEIGHT + ENVELOPE_PAD as u32 * 2);
+        assert_eq!(draft_w, DRAFT_MAX_WIDTH + ENVELOPE_PAD as u32 * 2);
+        assert!(draft_h > pill_h);
+        assert!(draft_h >= (ROW_HEIGHT as f32 + DRAFT_GAP + draft_box_height(DRAFT_MAX_LINES)) as u32);
     }
 
     fn draft_view(text: &str, preview: &str, tentative: &str) -> DraftView {

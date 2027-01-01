@@ -1,0 +1,216 @@
+use std::time::{Duration, Instant};
+
+pub const OPEN_DURATION: Duration = Duration::from_millis(240);
+pub const CLOSE_DURATION: Duration = Duration::from_millis(180);
+pub const HEIGHT_DURATION: Duration = Duration::from_millis(140);
+pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Debug, Clone, Copy)]
+struct Tween {
+    from: f32,
+    to: f32,
+    start: Instant,
+    duration: Duration,
+    active: bool,
+}
+
+impl Tween {
+    fn new(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            start: Instant::now(),
+            duration: Duration::ZERO,
+            active: false,
+        }
+    }
+
+    fn target(&self) -> f32 {
+        self.to
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        if !self.active {
+            return self.to;
+        }
+        let elapsed = now.saturating_duration_since(self.start);
+        let progress = if self.duration.is_zero() {
+            1.0
+        } else {
+            (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        self.from + (self.to - self.from) * eased
+    }
+
+    fn retarget(&mut self, target: f32, now: Instant, duration: Duration) {
+        let current = self.value(now);
+        self.from = current;
+        self.to = target;
+        self.start = now;
+        self.duration = duration;
+        self.active = (current - target).abs() > 0.001 && !duration.is_zero();
+    }
+
+    fn is_running(&self, now: Instant) -> bool {
+        if !self.active {
+            return false;
+        }
+        now.saturating_duration_since(self.start) < self.duration
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DraftAnimation {
+    open: Tween,
+    height: Tween,
+    present: bool,
+}
+
+impl Default for DraftAnimation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DraftAnimation {
+    pub fn new() -> Self {
+        Self {
+            open: Tween::new(0.0),
+            height: Tween::new(0.0),
+            present: false,
+        }
+    }
+
+    pub fn update(&mut self, present: bool, target_height: f32, now: Instant) {
+        if present {
+            if self.open.target() < 1.0 {
+                self.open.retarget(1.0, now, OPEN_DURATION);
+                self.height.retarget(target_height.max(0.0), now, OPEN_DURATION);
+            } else if (self.height.target() - target_height).abs() > 0.5 {
+                self.height
+                    .retarget(target_height.max(0.0), now, HEIGHT_DURATION);
+            }
+            self.present = true;
+        } else {
+            if self.present {
+                self.open.retarget(0.0, now, CLOSE_DURATION);
+                self.height.retarget(0.0, now, CLOSE_DURATION);
+            }
+            self.present = false;
+        }
+    }
+
+    pub fn open_fraction(&self, now: Instant) -> f32 {
+        self.open.value(now).clamp(0.0, 1.0)
+    }
+
+    pub fn height(&self, now: Instant) -> f32 {
+        self.height.value(now).max(0.0)
+    }
+
+    pub fn text_alpha(&self, now: Instant) -> f32 {
+        let progress = ((self.open_fraction(now) - 0.25) / 0.55).clamp(0.0, 1.0);
+        progress * progress * (3.0 - 2.0 * progress)
+    }
+
+    pub fn is_visible(&self, now: Instant) -> bool {
+        self.present
+            || self.open.target() > 0.0
+            || self.open.value(now) > 0.0
+            || self.height.value(now) > 0.0
+    }
+
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.open.is_running(now) || self.height.is_running(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_and_close_reach_their_endpoints() {
+        let now = Instant::now();
+        let mut anim = DraftAnimation::new();
+        anim.update(true, 80.0, now);
+        assert!(anim.is_animating(now));
+        assert_eq!(anim.open_fraction(now + OPEN_DURATION), 1.0);
+        assert_eq!(anim.height(now + OPEN_DURATION), 80.0);
+        assert!(!anim.is_animating(now + OPEN_DURATION));
+
+        anim.update(false, 0.0, now + OPEN_DURATION);
+        let closing = now + OPEN_DURATION;
+        assert!(anim.is_visible(closing));
+        assert_eq!(anim.open_fraction(closing + CLOSE_DURATION), 0.0);
+        assert_eq!(anim.height(closing + CLOSE_DURATION), 0.0);
+        assert!(!anim.is_visible(closing + CLOSE_DURATION));
+        assert!(!anim.is_animating(closing + CLOSE_DURATION));
+    }
+
+    #[test]
+    fn retargeting_preserves_the_current_value() {
+        let now = Instant::now();
+        let mut anim = DraftAnimation::new();
+        anim.update(true, 80.0, now);
+        let mid = now + Duration::from_millis(80);
+        let before = anim.open_fraction(mid);
+        anim.update(true, 110.0, mid);
+        assert!((anim.open_fraction(mid) - before).abs() < 0.001);
+        assert!((anim.open_fraction(mid + OPEN_DURATION) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn height_changes_while_open_use_the_short_duration() {
+        let now = Instant::now();
+        let mut anim = DraftAnimation::new();
+        anim.update(true, 80.0, now);
+        let opened = now + OPEN_DURATION;
+        anim.update(true, 110.0, opened);
+        assert_eq!(anim.height(opened + HEIGHT_DURATION), 110.0);
+        assert!(!anim.is_animating(opened + HEIGHT_DURATION));
+    }
+
+    #[test]
+    fn content_reappearing_mid_close_reverses_in_place() {
+        let now = Instant::now();
+        let mut anim = DraftAnimation::new();
+        anim.update(true, 80.0, now);
+        let opened = now + OPEN_DURATION;
+        anim.update(false, 0.0, opened);
+        let mid = opened + Duration::from_millis(90);
+        let height = anim.height(mid);
+        let open = anim.open_fraction(mid);
+        assert!(height > 0.0 && height < 80.0);
+        anim.update(true, 80.0, mid);
+        assert!((anim.open_fraction(mid) - open).abs() < 0.001);
+        assert!((anim.height(mid) - height).abs() < 0.001);
+        assert!(anim.is_visible(mid));
+        assert_eq!(anim.open_fraction(mid + OPEN_DURATION), 1.0);
+    }
+
+    #[test]
+    fn text_fades_in_and_out_with_open_fraction() {
+        let now = Instant::now();
+        let mut anim = DraftAnimation::new();
+        assert_eq!(anim.text_alpha(now), 0.0);
+        anim.update(true, 80.0, now);
+        assert_eq!(anim.text_alpha(now + OPEN_DURATION), 1.0);
+        assert!(anim.text_alpha(now + Duration::from_millis(80)) < 1.0);
+        let opened = now + OPEN_DURATION;
+        anim.update(false, 0.0, opened);
+        assert_eq!(anim.text_alpha(opened + CLOSE_DURATION), 0.0);
+    }
+
+    #[test]
+    fn hidden_and_idle_do_not_animate() {
+        let now = Instant::now();
+        let mut anim = DraftAnimation::new();
+        assert!(!anim.is_animating(now));
+        assert!(!anim.is_visible(now));
+        anim.update(false, 0.0, now);
+        assert!(!anim.is_animating(now));
+        assert!(!anim.is_visible(now));
+    }
+}

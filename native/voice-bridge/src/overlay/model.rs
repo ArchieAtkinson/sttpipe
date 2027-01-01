@@ -11,7 +11,9 @@ pub struct DraftView {
 
 impl DraftView {
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.preview.is_empty() && self.tentative.is_empty()
+        self.text.trim().is_empty()
+            && self.preview.trim().is_empty()
+            && self.tentative.trim().is_empty()
     }
 }
 
@@ -240,11 +242,10 @@ pub fn build_panel(snapshot: &OverlaySnapshot, items: &[OverlayItem]) -> PanelMo
                 }
             }
             OverlayItem::Draft => {
-                let active = snapshot.connected && snapshot.state == "recording";
-                match &snapshot.draft {
-                    Some(view) if !view.is_empty() => draft = Some(view.clone()),
-                    _ if active => draft = Some(DraftView::default()),
-                    _ => {}
+                if let Some(view) = &snapshot.draft {
+                    if !view.is_empty() {
+                        draft = Some(view.clone());
+                    }
                 }
             }
             OverlayItem::Plugin(key) => {
@@ -804,5 +805,15 @@ mod tests {
             "draft": {"text": "", "preview": ""}
         }));
         assert_eq!(build_panel(&empty, &selected.items).draft, None);
+
+        let empty_recording = snapshot_from_reply(&json!({
+            "ok": true,
+            "state": "recording",
+            "tag": "prose",
+            "input_level": 0.0,
+            "display": {},
+            "draft": {"text": "", "preview": "", "tentative": " "}
+        }));
+        assert_eq!(build_panel(&empty_recording, &selected.items).draft, None);
     }
 }
