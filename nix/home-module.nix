@@ -32,7 +32,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    home.packages = [ pkgs.wtype ];
+    home.packages = lib.unique [ cfg.package pkgs.wtype ];
 
     xdg.configFile = lib.mkIf (cfg.settings != null) {
       "sttpipe/config.toml".source =
