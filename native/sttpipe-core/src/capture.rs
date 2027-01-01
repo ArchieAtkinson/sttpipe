@@ -1,4 +1,4 @@
-use crate::process::{send_signal, wait_with_timeout, SIGKILL, SIGTERM};
+use crate::process::{send_signal, spawn_with_retry, wait_with_timeout, SIGKILL, SIGTERM};
 use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,7 +110,7 @@ impl PwRecordCapture {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
+        let mut child = spawn_with_retry(&mut command)?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(child));

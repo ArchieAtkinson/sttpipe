@@ -87,7 +87,7 @@ n=0
 if [ -f "$count" ]; then n=$(cat "$count"); fi
 n=$((n + 1))
 printf '%s\n' "$n" > "$count"
-now=$(date +%s%N)
+now=$(python3 -c 'import time; print(time.time_ns())')
 sep=$(printf '\037')
 {{
   printf '%s' "$now"
@@ -376,13 +376,13 @@ fn helix_key_delay_between_steps() {
 
     // A single-step batch must not sleep after its last (only) step.
     let dir_single = temp_dir("delay-single");
-    let single = Harness::new(&dir_single, 300, None);
+    let single = Harness::new(&dir_single, 500, None);
     let started = Instant::now();
     single.send(vec![append("x")]);
     let elapsed = started.elapsed();
     assert_eq!(argv(&single.calls()), strs(&[&["--", "x"]]));
     assert!(
-        elapsed < Duration::from_millis(200),
+        elapsed < Duration::from_millis(350),
         "slept after last step: {elapsed:?}"
     );
 }

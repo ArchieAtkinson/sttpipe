@@ -1,4 +1,4 @@
-use crate::process::{send_signal, wait_with_timeout, SIGKILL, SIGTERM};
+use crate::process::{send_signal, spawn_with_retry, wait_with_timeout, SIGKILL, SIGTERM};
 use crate::tokens::SttToken;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -95,7 +95,7 @@ impl SttBackend for SttProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
+        let mut child = spawn_with_retry(&mut command)?;
         let stdin = child
             .stdin
             .take()

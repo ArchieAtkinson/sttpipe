@@ -3,6 +3,25 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Retries spawns that fail transiently with `ETXTBSY` while another thread is
+/// between `fork` and `exec` and still holds a writable fd to the target.
+fn spawn_with_retry(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if (error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    || error.raw_os_error() == Some(26))
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn terminate_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -59,7 +78,7 @@ pub(crate) fn run_process_cancellable(
         });
     }
 
-    let mut child = match command.spawn() {
+    let mut child = match spawn_with_retry(&mut command) {
         Ok(child) => child,
         Err(err) => return error_result(err.to_string()),
     };

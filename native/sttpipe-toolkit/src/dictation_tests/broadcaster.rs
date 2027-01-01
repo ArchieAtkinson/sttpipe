@@ -10,7 +10,7 @@ fn stalled_subscriber_does_not_block_recording() {
         Some(Arc::clone(&hub)),
     );
     let dir = std::env::temp_dir().join(format!(
-        "sttpipe-stalled-{}-{}",
+        "stp-b-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
