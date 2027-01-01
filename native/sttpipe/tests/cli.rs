@@ -27,8 +27,13 @@ struct BoundedChild {
 impl Drop for BoundedChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
         let _ = fs::remove_file(&self.stdout_path);
         let _ = fs::remove_file(&self.stderr_path);
@@ -100,9 +105,9 @@ impl BoundedChild {
             libc::kill(self.id() as i32, libc::SIGTERM);
         }
         let deadline = Instant::now() + timeout;
-        loop {
+        let status = loop {
             match self.child.as_mut().unwrap().try_wait().unwrap() {
-                Some(_) => break,
+                Some(status) => break status,
                 None if Instant::now() >= deadline => {
                     let mut child = self.child.take().unwrap();
                     let _ = child.kill();
@@ -114,10 +119,10 @@ impl BoundedChild {
                 }
                 None => thread::sleep(Duration::from_millis(10)),
             }
-        }
+        };
         let stdout = fs::read(&self.stdout_path).unwrap_or_default();
         let stderr = fs::read(&self.stderr_path).unwrap_or_default();
-        let status = self.child.take().unwrap().wait().unwrap();
+        self.child.take();
         Output {
             status,
             stdout,
