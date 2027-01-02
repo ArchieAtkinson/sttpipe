@@ -2,7 +2,7 @@ use super::jobs::{result_to_lua, Job, RunOptions};
 use super::process::{command_argv, run_process_cancellable};
 use super::shared::HostShared;
 use super::KvStore;
-use super::{API_VERSION, ROLE_CONSUMER};
+use super::{ContextProvider, InputBackend, API_VERSION, ROLE_CONSUMER};
 use mlua::{Lua, LuaSerdeExt, Table, Value};
 use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
@@ -336,6 +336,22 @@ pub(super) fn build_module(
             Ok(context_name.context_provider_name())
         })?,
     )?;
+    let context_register_shared = shared.clone();
+    context_table.set(
+        "register",
+        lua.create_function(
+            move |lua, (name, spec): (String, Table)| -> mlua::Result<bool> {
+                let snapshot_fn: mlua::Function = spec.get("snapshot")?;
+                let provider = LuaContextProvider {
+                    name,
+                    snapshot_fn,
+                    weak: lua.weak(),
+                };
+                context_register_shared.set_context_provider(Arc::new(provider));
+                Ok(true)
+            },
+        )?,
+    )?;
     module.set("context", context_table)?;
 
     let input_table = lua.create_table()?;
@@ -371,6 +387,26 @@ pub(super) fn build_module(
                 let mods = mods.unwrap_or_default();
                 let result = input_key_shared.input_key(target.as_ref(), &name, &mods);
                 input_result(lua, result)
+            },
+        )?,
+    )?;
+    let input_register_shared = shared.clone();
+    input_table.set(
+        "register",
+        lua.create_function(
+            move |lua, (name, spec): (String, Table)| -> mlua::Result<bool> {
+                let text_fn: mlua::Function = spec.get("text")?;
+                let key_fn: mlua::Function = spec.get("key")?;
+                let backend = LuaInputBackend {
+                    name,
+                    text_fn,
+                    key_fn,
+                    weak: lua.weak(),
+                };
+                let service = input_register_shared.input_service().ok_or_else(|| {
+                    mlua::Error::RuntimeError("input is not available".to_string())
+                })?;
+                Ok(service.register(Arc::new(backend)))
             },
         )?,
     )?;
@@ -712,3 +748,67 @@ fn parse_run_options(opts: Option<&Table>) -> mlua::Result<RunOptions> {
 #[cfg(test)]
 #[path = "lua_tests.rs"]
 mod tests;
+
+/// Context provider backed by a Lua `snapshot` function registered with
+/// `vb.context.register(name, { snapshot = fn })`.
+struct LuaContextProvider {
+    name: String,
+    snapshot_fn: mlua::Function,
+    weak: mlua::WeakLua,
+}
+
+impl ContextProvider for LuaContextProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn snapshot(&self) -> JsonValue {
+        let generic = serde_json::json!({ "kind": "generic" });
+        let Some(lua) = self.weak.try_upgrade() else {
+            return generic;
+        };
+        match self.snapshot_fn.call::<Value>(()) {
+            Ok(value) => lua.from_value(value).unwrap_or(generic),
+            Err(_) => generic,
+        }
+    }
+}
+
+/// Input backend backed by Lua `text`/`key` functions registered with
+/// `vb.input.register(name, { text = fn, key = fn })`.
+struct LuaInputBackend {
+    name: String,
+    text_fn: mlua::Function,
+    key_fn: mlua::Function,
+    weak: mlua::WeakLua,
+}
+
+impl LuaInputBackend {
+    fn lua(&self) -> Result<Lua, String> {
+        self.weak
+            .try_upgrade()
+            .ok_or_else(|| "lua instance is gone".to_string())
+    }
+}
+
+impl InputBackend for LuaInputBackend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn text(&self, target: &JsonValue, text: &str) -> Result<(), String> {
+        let lua = self.lua()?;
+        let target = lua.to_value(target).map_err(|error| error.to_string())?;
+        self.text_fn
+            .call::<()>((target, text.to_string()))
+            .map_err(|error| error.to_string())
+    }
+
+    fn key(&self, target: &JsonValue, name: &str, mods: &[String]) -> Result<(), String> {
+        let lua = self.lua()?;
+        let target = lua.to_value(target).map_err(|error| error.to_string())?;
+        self.key_fn
+            .call::<()>((target, name.to_string(), mods.to_vec()))
+            .map_err(|error| error.to_string())
+    }
+}

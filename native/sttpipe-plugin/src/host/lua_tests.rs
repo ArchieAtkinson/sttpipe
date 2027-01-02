@@ -661,3 +661,46 @@ fn zellij_requires_session_when_ambiguous() {
     assert!(err.is_some_and(|e| e.contains("session")));
     assert!(std::fs::read_to_string(&log).unwrap_or_default().is_empty());
 }
+
+#[test]
+fn lua_context_provider_registers_and_snapshots() {
+    let dir = temp_dir("register-context");
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    let kind: String = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                vb.context.register("custom", { snapshot = function() return { kind = "x" } end })
+                return vb.context.snapshot().kind
+                "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(kind, "x");
+}
+
+#[test]
+fn lua_input_backend_registers_and_sends() {
+    let dir = temp_dir("register-input");
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    let recorded: String = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                recorded = {}
+                local ok = vb.input.register("recorder", {
+                    text = function(target, text) recorded[#recorded + 1] = text end,
+                    key = function(target, name, mods) recorded[#recorded + 1] = name end,
+                })
+                local r = vb.input.text({ backend = "recorder" }, "hello")
+                return tostring(ok) .. ":" .. table.concat(recorded, ",") .. ":" .. tostring(r.ok)
+                "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(recorded, "true:hello:true");
+}

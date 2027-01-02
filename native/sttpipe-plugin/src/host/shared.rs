@@ -376,6 +376,13 @@ impl HostShared {
         *self.input_service.lock().unwrap_or_else(|e| e.into_inner()) = Some(service);
     }
 
+    pub(crate) fn input_service(&self) -> Option<Arc<InputService>> {
+        self.input_service
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn input_text(&self, target: Option<&JsonValue>, text: &str) -> Result<(), String> {
         let service = self
             .input_service
