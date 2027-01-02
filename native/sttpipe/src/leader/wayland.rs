@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::ffi::CStr;
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::raw::c_char;
 use std::path::PathBuf;
@@ -35,6 +34,7 @@ use xkbcommon_dl::{
     xkb_keymap_format, xkb_state, xkbcommon_option, XkbCommon,
 };
 
+use crate::leader::keymap::{read_keymap, KeymapBytes, MAX_KEYMAP_BYTES};
 use crate::leader::keys::canonical_key_name;
 use crate::leader::model::{action_request, LeaderAction, LeaderKeymap};
 use crate::leader::{check_reply_ok, DISPATCH_TIMEOUT};
@@ -156,6 +156,8 @@ struct App {
     height: u32,
     configured: bool,
     needs_redraw: bool,
+    /// Extra re-commits left, so the compositor places the surface on an output.
+    placement_retries: u8,
     closed: bool,
     error: Option<String>,
     pending_action: Option<(String, Map<String, Value>)>,
@@ -281,15 +283,17 @@ impl App {
             scale as f32,
         );
         let stride = (width * 4) as i32;
-        let (buffer, canvas) = self
-            .pool
-            .create_buffer(
-                width as i32,
-                height as i32,
-                stride,
-                wl_shm::Format::Argb8888,
-            )
-            .map_err(|error| format!("failed to allocate leader buffer: {error}"))?;
+        // Every slot may still be held by the compositor if it has not drawn
+        // the surface yet. Skip the frame instead of failing, and try again on
+        // the next repaint.
+        let Ok((buffer, canvas)) = self.pool.create_buffer(
+            width as i32,
+            height as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            return Ok(());
+        };
         let source = pixmap.data();
         let length = source.len().min(canvas.len());
         let (source_chunks, _) = source[..length].as_chunks::<4>();
@@ -365,12 +369,14 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
     let width = layout.surface_size.0;
     let height = layout.surface_size.1;
 
+    // Room for several frames so the repaint retries below cannot exhaust the
+    // pool before the compositor starts releasing buffers.
     let pool_bytes = (width as usize).max(1)
         * (height as usize).max(1)
         * 4
         * scale as usize
         * scale as usize
-        * 2;
+        * 6;
     let pool = SlotPool::new(pool_bytes, &shm)
         .map_err(|error| format!("failed to allocate Wayland shared memory pool: {error}"))?;
 
@@ -394,6 +400,7 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         height,
         configured: false,
         needs_redraw: false,
+        placement_retries: 40,
         closed: false,
         error: None,
         pending_action: None,
@@ -422,13 +429,24 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         if Instant::now() >= app.deadline {
             break;
         }
-        if app.configured && app.needs_redraw {
+        if app.configured && (app.needs_redraw || app.placement_retries > 0) {
             app.draw()?;
             app.needs_redraw = false;
+            // A freshly-mapped layer surface is only placed on its output
+            // after a further commit or two, so keep repainting on a short
+            // timer regardless of damage. `wl_surface.enter` is not a usable
+            // signal here: compositors send it for unplaced layer surfaces
+            // too, so it cannot be used to stop early.
+            app.placement_retries = app.placement_retries.saturating_sub(1);
         }
 
         let remaining = app.deadline.saturating_duration_since(Instant::now());
-        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let poll_cap = if app.placement_retries > 0 {
+            Duration::from_millis(50)
+        } else {
+            remaining
+        };
+        let timeout_ms = poll_cap.min(remaining).as_millis().min(i32::MAX as u128) as i32;
         if let Some(guard) = event_queue.prepare_read() {
             let fd = guard.connection_fd().as_raw_fd();
             let mut pollfd = libc::pollfd {
@@ -561,23 +579,44 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         match event {
             wl_keyboard::Event::Keymap { format, fd, size } => {
                 if !matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
-                    state.error = Some("compositor keymap is not in xkb_v1 format".to_string());
-                    state.closed = true;
+                    eprintln!(
+                        "sttpipe leader: ignoring keymap in an unsupported format; \
+                         the palette can only be dismissed by pressing Escape or waiting"
+                    );
                     return;
                 }
                 let mut file = std::fs::File::from(fd);
-                let mut text = Vec::with_capacity(size as usize);
-                let mut limited = (&mut file).take(size as u64);
-                if let Err(error) = limited.read_to_end(&mut text) {
-                    state.error = Some(format!("failed to read compositor keymap: {error}"));
-                    state.closed = true;
-                    return;
-                }
-                match XkbKeyboard::new(&text) {
+                let bytes = match read_keymap(&mut file, size) {
+                    Ok(KeymapBytes::Text(bytes)) => bytes,
+                    Ok(KeymapBytes::Empty) => {
+                        eprintln!(
+                            "sttpipe leader: compositor sent an empty keymap (size {size}); \
+                             keys are unavailable"
+                        );
+                        return;
+                    }
+                    Ok(KeymapBytes::TooLarge(size)) => {
+                        eprintln!(
+                            "sttpipe leader: refusing to read a {size} byte keymap \
+                             (limit {MAX_KEYMAP_BYTES}); keys are unavailable"
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "sttpipe leader: failed to read compositor keymap: {error}; \
+                             keys are unavailable"
+                        );
+                        return;
+                    }
+                };
+                match XkbKeyboard::new(&bytes) {
                     Ok(xkb) => state.xkb = Some(xkb),
                     Err(error) => {
-                        state.error = Some(error);
-                        state.closed = true;
+                        eprintln!(
+                            "sttpipe leader: unusable compositor keymap: {error}; \
+                             keys are unavailable"
+                        );
                     }
                 }
             }
