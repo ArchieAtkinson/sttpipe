@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tiny_skia::Pixmap;
+
 use crate::frame::FrameRenderer;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -14,6 +16,25 @@ pub type Encoder<'a> = dyn Fn(&Path, u32, &Path) -> Result<(), String> + 'a;
 /// final rename stays on one filesystem and cannot leave a partial GIF.
 pub fn export_gif(
     renderer: &FrameRenderer,
+    output: &Path,
+    encoder: &Encoder<'_>,
+) -> Result<(), String> {
+    let timeline = renderer.timeline();
+    export_frames(
+        timeline.frame_count(),
+        timeline.scenario().fps,
+        |index| renderer.render(timeline.frame_time_ms(index)),
+        output,
+        encoder,
+    )
+}
+
+/// Like [`export_gif`], for any frame source: `render` is asked for one pixmap
+/// per frame index.
+pub fn export_frames(
+    frame_count: usize,
+    fps: u32,
+    mut render: impl FnMut(usize) -> Result<Pixmap, String>,
     output: &Path,
     encoder: &Encoder<'_>,
 ) -> Result<(), String> {
@@ -29,10 +50,8 @@ pub fn export_gif(
         let frames = temporary.join("frames");
         fs::create_dir(&frames)
             .map_err(|error| format!("cannot create {}: {error}", frames.display()))?;
-        let timeline = renderer.timeline();
-        for index in 0..timeline.frame_count() {
-            let time_ms = timeline.frame_time_ms(index);
-            let pixmap = renderer.render(time_ms)?;
+        for index in 0..frame_count {
+            let pixmap = render(index)?;
             let path = frames.join(format!("frame-{index:05}.png"));
             pixmap
                 .save_png(&path)
@@ -40,7 +59,7 @@ pub fn export_gif(
         }
 
         let encoded = temporary.join("encoded.gif");
-        encoder(&frames, timeline.scenario().fps, &encoded)?;
+        encoder(&frames, fps, &encoded)?;
         fs::rename(&encoded, output).map_err(|error| {
             format!(
                 "cannot move {} to {}: {error}",

@@ -24,8 +24,14 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use sttpipe_overlay::draw::{render_leader, OverlayFonts};
-use sttpipe_overlay::layout::resolve_output_size;
-use sttpipe_overlay::{layout_leader, LeaderLayout, LeaderSection};
+use sttpipe_overlay::layout::{
+    layout_overlay, resolve_anchor, resolve_output_size, stable_handle_size, Rect,
+};
+use sttpipe_overlay::metrics::inline_row_width;
+use sttpipe_overlay::model::{build_panel, overlay_form, parse_overlay_items, OverlayItem};
+use sttpipe_overlay::position::{load_position, position_file_path};
+use sttpipe_overlay::snapshot::fetch_snapshot;
+use sttpipe_overlay::{layout_leader_for, LeaderLayout, LeaderOrigin, LeaderSection};
 use sttpipe_protocol::client::send_command;
 use sttpipe_toolkit::config::Config;
 use tiny_skia::Pixmap;
@@ -37,7 +43,10 @@ use xkbcommon_dl::{
 use crate::leader::keymap::{read_keymap, KeymapBytes, MAX_KEYMAP_BYTES};
 use crate::leader::keys::canonical_key_name;
 use crate::leader::model::{action_request, LeaderAction, LeaderKeymap};
-use crate::leader::{check_reply_ok, DISPATCH_TIMEOUT};
+use crate::leader::{check_reply_ok, DISPATCH_TIMEOUT, KEYBINDS_QUERY_TIMEOUT};
+
+/// How long the palette takes to grow out of the overlay pill.
+const OPEN_DURATION: Duration = Duration::from_millis(220);
 
 struct XkbKeyboard {
     handle: &'static XkbCommon,
@@ -148,6 +157,9 @@ struct App {
     fonts: OverlayFonts,
     sections: Vec<LeaderSection>,
     layout: LeaderLayout,
+    /// Where the overlay pill was when the palette was created, so the palette
+    /// can open beside it and grow out of it.
+    origin: Option<LeaderOrigin>,
     actions: BTreeMap<String, LeaderAction>,
     socket_path: PathBuf,
     timeout: Duration,
@@ -156,6 +168,10 @@ struct App {
     height: u32,
     configured: bool,
     needs_redraw: bool,
+    /// When the opening animation started, set on the first frame drawn.
+    opened_at: Option<Instant>,
+    /// Whether the opening animation is still running.
+    opening: bool,
     /// Extra re-commits left, so the compositor places the surface on an output.
     placement_retries: u8,
     closed: bool,
@@ -231,7 +247,12 @@ impl App {
     }
 
     fn sync_layout(&mut self, qh: &QueueHandle<Self>) -> bool {
-        let layout = layout_leader(&self.sections, self.current_output_size());
+        let layout = layout_leader_for(
+            &self.fonts.ui,
+            &self.sections,
+            self.current_output_size(),
+            self.origin,
+        );
         let scale = self.output_scale();
         let changed = layout != self.layout || scale != self.scale;
         self.layout = layout;
@@ -266,7 +287,17 @@ impl App {
         }
     }
 
+    /// Fraction of the opening animation: 0 is a pill-sized bar, 1 is the fully
+    /// open palette. The clock starts on the first frame drawn.
+    fn open_fraction(&mut self) -> f32 {
+        let start = *self.opened_at.get_or_insert_with(Instant::now);
+        let elapsed = Instant::now().saturating_duration_since(start);
+        (elapsed.as_secs_f32() / OPEN_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
     fn draw(&mut self) -> Result<(), String> {
+        let open = self.open_fraction();
+        self.opening = open < 1.0;
         let scale = self.scale.max(1);
         if self.surface.version() >= 3 {
             self.surface.set_buffer_scale(scale as i32);
@@ -281,6 +312,7 @@ impl App {
             &self.sections,
             &self.layout,
             scale as f32,
+            open,
         );
         let stride = (width * 4) as i32;
         // Every slot may still be held by the compositor if it has not drawn
@@ -318,6 +350,56 @@ impl App {
         self.surface.commit();
         Ok(())
     }
+}
+
+/// Where the overlay pill is, and what the overlay is occupying beside it, so
+/// the palette can open clear of it the way the draft card does.
+///
+/// Mirrors the overlay's own placement: the same item list, snapshot and saved
+/// drag anchor, so a pill that has been dragged (or is showing as a dot rather
+/// than a pill) is still matched.
+fn leader_origin(config: &Config, fonts: &OverlayFonts, output_size: (i32, i32)) -> LeaderOrigin {
+    let snapshot = fetch_snapshot(&config.socket_path, KEYBINDS_QUERY_TIMEOUT);
+    let selected = parse_overlay_items(&config.overlay_items);
+    let draft_configured = selected
+        .items
+        .iter()
+        .any(|item| matches!(item, OverlayItem::Draft));
+    let panel = build_panel(&snapshot, &selected.items);
+    let form = overlay_form(&snapshot, &panel);
+    let row_width = inline_row_width(&fonts.ui, &panel.items);
+    let saved = position_file_path().as_deref().and_then(load_position);
+    let anchor = resolve_anchor(saved, stable_handle_size(row_width), output_size);
+    let reserve_card = draft_configured || snapshot.draft.is_some();
+    let overlay = layout_overlay(anchor, output_size, form, row_width, reserve_card);
+    // `handle_rect` and `card_rect` are surface-local.
+    let to_output = |rect: Rect| Rect {
+        x: overlay.surface_pos.0 + rect.x,
+        y: overlay.surface_pos.1 + rect.y,
+        width: rect.width,
+        height: rect.height,
+    };
+    let pill = to_output(overlay.handle_rect);
+    // Only count the card when a draft is actually showing: with the card
+    // merely reserved the band is empty, and the palette should sit beside the
+    // pill rather than being pushed past the space it reserves.
+    let occupied = match overlay.card_rect {
+        Some(card) if snapshot.draft.is_some() => {
+            let card = to_output(card);
+            let left = pill.x.min(card.x);
+            let top = pill.y.min(card.y);
+            let right = (pill.x + pill.width).max(card.x + card.width);
+            let bottom = (pill.y + pill.height).max(card.y + card.height);
+            Rect {
+                x: left,
+                y: top,
+                width: right - left,
+                height: bottom - top,
+            }
+        }
+        _ => pill,
+    };
+    LeaderOrigin { pill, occupied }
 }
 
 pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> Result<(), String> {
@@ -365,7 +447,8 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         .clamp(1, sttpipe_overlay::MAX_BUFFER_SCALE);
 
     let sections = keymap.sections;
-    let layout = layout_leader(&sections, output_size);
+    let origin = leader_origin(config, &fonts, output_size);
+    let layout = layout_leader_for(&fonts.ui, &sections, output_size, Some(origin));
     let width = layout.surface_size.0;
     let height = layout.surface_size.1;
 
@@ -392,6 +475,7 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         fonts,
         sections,
         layout,
+        origin: Some(origin),
         actions: keymap.actions,
         socket_path: config.socket_path.clone(),
         timeout,
@@ -400,6 +484,8 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         height,
         configured: false,
         needs_redraw: false,
+        opened_at: None,
+        opening: false,
         placement_retries: 40,
         closed: false,
         error: None,
@@ -429,7 +515,7 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         if Instant::now() >= app.deadline {
             break;
         }
-        if app.configured && (app.needs_redraw || app.placement_retries > 0) {
+        if app.configured && (app.needs_redraw || app.placement_retries > 0 || app.opening) {
             app.draw()?;
             app.needs_redraw = false;
             // A freshly-mapped layer surface is only placed on its output
@@ -441,7 +527,10 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         }
 
         let remaining = app.deadline.saturating_duration_since(Instant::now());
-        let poll_cap = if app.placement_retries > 0 {
+        let poll_cap = if app.opening {
+            // Repaint quickly while the palette is growing out of the pill.
+            Duration::from_millis(16)
+        } else if app.placement_retries > 0 {
             Duration::from_millis(50)
         } else {
             remaining

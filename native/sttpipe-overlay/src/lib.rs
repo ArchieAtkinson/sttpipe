@@ -5,7 +5,9 @@ pub mod draw;
 pub mod layout;
 pub mod leader;
 
-pub use leader::{layout_leader, LeaderLayout, LeaderRow, LeaderSection};
+pub use leader::{
+    layout_leader, layout_leader_for, LeaderLayout, LeaderOrigin, LeaderRow, LeaderSection,
+};
 pub mod metrics;
 pub mod model;
 pub mod position;
