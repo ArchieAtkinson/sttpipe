@@ -58,14 +58,14 @@ impl ContextProvider for CommandProvider {
         }
         let result = run_process_cancellable(&self.argv, &RunOptions::default(), None);
         match serde_json::from_str::<JsonValue>(&result.stdout) {
-            Ok(value) => normalize_context(&value),
+            Ok(value) => context_from_window(&value),
             Err(_) => json!({ "kind": "generic" }),
         }
     }
 }
 
 /// Keeps only the recognised context fields and derives a coarse `kind`.
-fn normalize_context(value: &JsonValue) -> JsonValue {
+fn context_from_window(value: &JsonValue) -> JsonValue {
     let app_id = value.get("app_id").cloned().unwrap_or(JsonValue::Null);
     let has_app = app_id.as_str().is_some_and(|text| !text.is_empty());
     json!({
@@ -123,7 +123,7 @@ impl NiriProvider {
         }
         match serde_json::from_str::<JsonValue>(&result.stdout) {
             Ok(JsonValue::Null) => Some(json!({ "kind": "generic" })),
-            Ok(value @ JsonValue::Object(_)) => Some(niri_context(&value)),
+            Ok(value @ JsonValue::Object(_)) => Some(context_from_window(&value)),
             _ => None,
         }
     }
@@ -193,15 +193,4 @@ impl ContextProvider for NiriProvider {
         }
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
-}
-
-fn niri_context(value: &JsonValue) -> JsonValue {
-    let app_id = value.get("app_id").cloned().unwrap_or(JsonValue::Null);
-    let has_app = app_id.as_str().is_some_and(|text| !text.is_empty());
-    json!({
-        "app_id": app_id,
-        "title": value.get("title").cloned().unwrap_or(JsonValue::Null),
-        "pid": value.get("pid").cloned().unwrap_or(JsonValue::Null),
-        "kind": if has_app { "app" } else { "generic" },
-    })
 }

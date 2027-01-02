@@ -1,5 +1,5 @@
 use crate::cli::daemon::DaemonQueries;
-use crate::cli::serve::build_plugins;
+use crate::cli::serve::{build_plugins, PluginServices};
 use serde_json::Map;
 use std::fs;
 use std::path::PathBuf;
@@ -77,17 +77,17 @@ fn transformer_only_fatal_reaches_action_sink() {
         Arc::new(sttpipe_toolkit::plugin::host::NoneProvider);
     let input_service: Arc<sttpipe_toolkit::plugin::host::InputService> =
         Arc::new(sttpipe_toolkit::plugin::host::InputService::new("wtype"));
-    let (transformers, _formatters, consumers) = build_plugins(
-        loaded,
-        sink.clone(),
-        &display,
-        &kv,
-        &timer,
-        &queries,
-        &context_provider,
-        &input_service,
-        log.clone(),
-    );
+    let services = PluginServices {
+        actions: sink.clone(),
+        display,
+        kv,
+        timer,
+        queries,
+        context_provider,
+        input_service,
+        log: log.clone(),
+    };
+    let (transformers, _formatters, consumers) = build_plugins(loaded, &services);
     assert!(consumers.is_empty());
     let mut pipeline = TextPipeline::new(transformers, log.clone());
     let token = sttpipe_toolkit::tokens::Token {
@@ -146,17 +146,17 @@ fn dual_role_plugin_gets_separate_vms_and_both_roles_work() {
         Arc::new(sttpipe_toolkit::plugin::host::NoneProvider);
     let input_service: Arc<sttpipe_toolkit::plugin::host::InputService> =
         Arc::new(sttpipe_toolkit::plugin::host::InputService::new("wtype"));
-    let (transformers, _formatters, consumers) = build_plugins(
-        loaded,
-        sink.clone(),
-        &display,
-        &kv,
-        &timer,
-        &queries,
-        &context_provider,
-        &input_service,
-        log.clone(),
-    );
+    let services = PluginServices {
+        actions: sink.clone(),
+        display,
+        kv,
+        timer,
+        queries,
+        context_provider,
+        input_service,
+        log: log.clone(),
+    };
+    let (transformers, _formatters, consumers) = build_plugins(loaded, &services);
     assert_eq!(transformers.len(), 1);
     assert_eq!(consumers.len(), 1);
     let mut pipeline = TextPipeline::new(transformers, log.clone());

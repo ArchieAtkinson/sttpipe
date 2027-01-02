@@ -7,8 +7,8 @@ local delay_s = key_delay_ms / 1000
 
 -- `[plugin_config.helix] leave_mode = "normal" | "insert"` (default "insert").
 -- On a routed target the paste is forced into insert mode so chunks append in
--- order; with "normal", Helix is returned to normal mode afterwards so the mode
--- you started in is restored.
+-- order; "normal" sends a trailing Escape so the batch ends in normal mode,
+-- while "insert" leaves Helix in insert mode.
 local helix_config = (config.plugin_config or {}).helix or {}
 local leave_mode = helix_config.leave_mode or "insert"
 
@@ -74,11 +74,6 @@ local function add_jumplist_steps(steps)
   table.insert(steps, key_step("i"))
 end
 
--- Sends each step through the `input` service, sleeping `key_delay_ms` between
--- invocations. `target` is the resolved target table for routed targets, or nil
--- for generic targets (which selects the default backend, `wtype`). The first
--- failure is fatal: it is logged and raised with `vb.fail`, and every later
--- batch is dropped.
 local function send_step(step, target)
   local result
   if step.kind == "key" then

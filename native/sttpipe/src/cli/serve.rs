@@ -22,9 +22,11 @@ use sttpipe_toolkit::pipeline::TextPipeline;
 use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use sttpipe_toolkit::plugin::format::LuaFormatter;
 use sttpipe_toolkit::plugin::host::{
-    command_argv, strip_ansi, CommandBackend, CommandProvider, ContextProviderRef, InputService,
-    KvStore, LogFn, NiriProvider, NoneProvider, SessionFn, SpeechFn, StatusFn, TimelineFn,
-    TimerService, WtypeBackend, ZellijBackend,
+    client_pane_id_from_output, command_argv, focused_pane_from_json, matcher_alternatives,
+    pane_matches, parse_live_sessions, scan_sessions, session_from_title, window_pane_part,
+    CommandBackend, CommandProvider, ContextProviderRef, InputService, KvStore, LogFn,
+    NiriProvider, NoneProvider, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
+    WtypeBackend, ZellijBackend,
 };
 use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use sttpipe_toolkit::plugin::transform::LuaTransformer;
@@ -37,22 +39,52 @@ type BuiltPlugins = (
     Vec<LuaConsumer>,
 );
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_plugins(
-    loaded: Vec<LoadedPlugin>,
-    actions: Arc<dyn ActionSink>,
-    display: &Arc<DisplayStore>,
-    kv: &Arc<KvStore>,
-    timer: &Arc<TimerService>,
-    queries: &Arc<DaemonQueries>,
-    context_provider: &ContextProviderRef,
-    input_service: &Arc<InputService>,
-    log: LogFn,
-) -> BuiltPlugins {
+pub(crate) struct PluginServices {
+    pub(crate) actions: Arc<dyn ActionSink>,
+    pub(crate) display: Arc<DisplayStore>,
+    pub(crate) kv: Arc<KvStore>,
+    pub(crate) timer: Arc<TimerService>,
+    pub(crate) queries: Arc<DaemonQueries>,
+    pub(crate) context_provider: ContextProviderRef,
+    pub(crate) input_service: Arc<InputService>,
+    pub(crate) log: LogFn,
+}
+
+impl PluginServices {
+    fn configure(&self, plugin: &mut LoadedPlugin) {
+        plugin.host.set_display_store(Arc::clone(&self.display));
+        plugin.host.set_kv_store(Arc::clone(&self.kv));
+        plugin.host.set_timer_service(Arc::clone(&self.timer));
+        let fatal_actions = self.actions.clone();
+        plugin.host.set_fatal_handler(Arc::new(move |message| {
+            fatal_actions.fatal(message.to_string());
+        }));
+        let status_queries = Arc::clone(&self.queries);
+        let status_provider: StatusFn = Arc::new(move || status_queries.status());
+        plugin.host.set_status_provider(status_provider);
+        let timeline_queries = Arc::clone(&self.queries);
+        let timeline_provider: TimelineFn = Arc::new(move || timeline_queries.timeline());
+        plugin.host.set_timeline_provider(timeline_provider);
+        let session_queries = Arc::clone(&self.queries);
+        let session_provider: SessionFn = Arc::new(move || session_queries.session());
+        plugin.host.set_session_provider(session_provider);
+        let speech_queries = Arc::clone(&self.queries);
+        let speech_provider: SpeechFn = Arc::new(move || speech_queries.speech());
+        plugin.host.set_speech_provider(speech_provider);
+        plugin
+            .host
+            .set_context_provider(Arc::clone(&self.context_provider));
+        plugin
+            .host
+            .set_input_service(Arc::clone(&self.input_service));
+    }
+}
+
+pub(crate) fn build_plugins(loaded: Vec<LoadedPlugin>, services: &PluginServices) -> BuiltPlugins {
     let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
     let mut formatters: Vec<Arc<dyn Formatter>> = Vec::new();
     let mut consumers: Vec<LuaConsumer> = Vec::new();
-    for plugin in loaded {
+    for mut plugin in loaded {
         let role_count = plugin.roles.transformer as u8
             + plugin.roles.formatter as u8
             + plugin.roles.consumer as u8;
@@ -61,39 +93,17 @@ pub(crate) fn build_plugins(
             "plugin {} was not split into separate Lua hosts",
             plugin.name
         );
-        plugin.host.set_display_store(Arc::clone(display));
-        plugin.host.set_kv_store(Arc::clone(kv));
-        plugin.host.set_timer_service(Arc::clone(timer));
-        let fatal_actions = actions.clone();
-        plugin.host.set_fatal_handler(Arc::new(move |message| {
-            fatal_actions.fatal(message.to_string());
-        }));
-        let status_queries = Arc::clone(queries);
-        let status_provider: StatusFn = Arc::new(move || status_queries.status());
-        plugin.host.set_status_provider(status_provider);
-        let timeline_queries = Arc::clone(queries);
-        let timeline_provider: TimelineFn = Arc::new(move || timeline_queries.timeline());
-        plugin.host.set_timeline_provider(timeline_provider);
-        let session_queries = Arc::clone(queries);
-        let session_provider: SessionFn = Arc::new(move || session_queries.session());
-        plugin.host.set_session_provider(session_provider);
-        let speech_queries = Arc::clone(queries);
-        let speech_provider: SpeechFn = Arc::new(move || speech_queries.speech());
-        plugin.host.set_speech_provider(speech_provider);
-        plugin
-            .host
-            .set_context_provider(Arc::clone(context_provider));
-        plugin.host.set_input_service(Arc::clone(input_service));
+        services.configure(&mut plugin);
         if plugin.roles.transformer {
             match LuaTransformer::from_plugin(&plugin) {
                 Ok(transformer) => transformers.push(Box::new(transformer)),
-                Err(error) => log(&format!("plugin {} failed: {error}", plugin.name)),
+                Err(error) => (services.log)(&format!("plugin {} failed: {error}", plugin.name)),
             }
         }
         if plugin.roles.formatter {
             match LuaFormatter::from_plugin(&plugin) {
                 Ok(formatter) => formatters.push(Arc::new(formatter)),
-                Err(error) => log(&format!("plugin {} failed: {error}", plugin.name)),
+                Err(error) => (services.log)(&format!("plugin {} failed: {error}", plugin.name)),
             }
         }
         if plugin.roles.consumer {
@@ -175,17 +185,17 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
     ) {
         log(&line);
     }
-    let (transformers, formatters, consumers) = build_plugins(
-        loaded,
-        actions.clone(),
-        &display,
-        &kv,
-        &timer,
-        &queries,
-        &context_provider,
-        &input_service,
-        log.clone(),
-    );
+    let services = PluginServices {
+        actions: actions.clone(),
+        display: Arc::clone(&display),
+        kv,
+        timer,
+        queries: Arc::clone(&queries),
+        context_provider,
+        input_service,
+        log: log.clone(),
+    };
+    let (transformers, formatters, consumers) = build_plugins(loaded, &services);
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
     let sink: Arc<dyn CoreSink> = Arc::new(BroadcastSink::new(
         dispatcher.clone() as Arc<dyn CoreSink>,
@@ -284,8 +294,8 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
     0
 }
 
-/// Builds the configured context provider. `niri` is wired in a later task and
-/// falls back to `none` for now; `command` uses the configured query argv.
+/// Builds the configured context provider: `niri` or `command`, falling back
+/// to `none` for any other value.
 fn build_context_provider(config: &Config) -> ContextProviderRef {
     match config.focus.provider.as_str() {
         "niri" => {
@@ -305,7 +315,8 @@ fn build_context_provider(config: &Config) -> ContextProviderRef {
     }
 }
 
-/// Builds the input service and registers the built-in `wtype` backend.
+/// Builds the input service and registers the built-in `wtype`, `command` and
+/// `zellij` backends.
 pub(crate) fn build_input_service(wtype_bin: &str, input: &InputConfig) -> Arc<InputService> {
     let service = InputService::new(input.backend.clone());
     let wtype_argv = command_argv(wtype_bin).unwrap_or_else(|_| vec![wtype_bin.to_string()]);
@@ -364,13 +375,7 @@ pub(crate) fn startup_diagnostics(
     if uses_zellij {
         match probe_output(&["zellij".to_string(), "list-sessions".to_string()]) {
             Some(out) => {
-                let sessions: Vec<String> = out
-                    .lines()
-                    .map(strip_ansi)
-                    .filter(|line| !line.contains("EXITED"))
-                    .filter_map(|line| line.split_whitespace().next().map(str::to_string))
-                    .filter(|name| !name.is_empty())
-                    .collect();
+                let sessions = parse_live_sessions(&out);
                 lines.push(format!("detect: zellij sessions live = {sessions:?}"));
                 let pinned = routes
                     .iter()
@@ -379,10 +384,7 @@ pub(crate) fn startup_diagnostics(
                 let from_title = context
                     .get("title")
                     .and_then(serde_json::Value::as_str)
-                    .and_then(|title| title.split(" | ").next())
-                    .map(str::trim)
-                    .filter(|leading| sessions.iter().any(|session| session == leading))
-                    .map(str::to_string);
+                    .and_then(|title| session_from_title(title, &sessions));
                 let single = if sessions.len() == 1 {
                     Some(sessions[0].clone())
                 } else {
@@ -429,60 +431,13 @@ fn diagnostic_scan_sessions(
     let alternatives: Vec<&str> = routes
         .iter()
         .filter_map(|route| route.match_.as_deref())
-        .flat_map(|matcher| matcher.split('|'))
-        .filter(|part| !part.is_empty())
+        .flat_map(matcher_alternatives)
         .collect();
-    if alternatives.is_empty() {
-        return None;
-    }
     let window_title = context.get("title").and_then(serde_json::Value::as_str);
     let pane_part = window_pane_part(context);
-    let mut matched: Vec<(String, String)> = Vec::new();
-    for session in sessions {
-        let Some(pane) = focused_pane_of(session, pane_part) else {
-            continue;
-        };
-        let title = pane
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let command = pane
-            .get("pane_command")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if alternatives
-            .iter()
-            .any(|alternative| title.contains(alternative) || command.contains(alternative))
-        {
-            matched.push((session.clone(), title.to_string()));
-        }
-    }
-    if matched.len() == 1 {
-        return Some(matched.remove(0).0);
-    }
-    if matched.len() > 1 {
-        if let Some(window_title) = window_title {
-            let pane_part = window_title
-                .split_once(" | ")
-                .map(|(_, rest)| rest)
-                .unwrap_or(window_title)
-                .trim();
-            let refined: Vec<&(String, String)> = matched
-                .iter()
-                .filter(|(_, title)| {
-                    let title = title.trim();
-                    !title.is_empty()
-                        && (title == pane_part
-                            || pane_part.contains(title)
-                            || title.contains(pane_part))
-                })
-                .collect();
-            if refined.len() == 1 {
-                return Some(refined[0].0.clone());
-            }
-        }
-    }
-    None
+    scan_sessions(sessions, &alternatives, window_title, |session| {
+        focused_pane_of(session, pane_part)
+    })
 }
 
 fn probe_zellij_panes(
@@ -513,10 +468,7 @@ fn probe_zellij_panes(
     ));
     for (index, route) in routes.iter().enumerate() {
         if let Some(matcher) = &route.match_ {
-            let matched = matcher
-                .split('|')
-                .filter(|part| !part.is_empty())
-                .any(|alternative| title.contains(alternative) || command.contains(alternative));
+            let matched = pane_matches(matcher, &pane);
             lines.push(format!(
                 "detect: route[{index}] match {matcher:?} -> {}",
                 if matched { "ok" } else { "no match" }
@@ -525,11 +477,9 @@ fn probe_zellij_panes(
     }
 }
 
-/// The client's focused pane of a session. Prefers the compositor's window
-/// title (`"<session> | <pane title>"`) — Zellij's per-pane `is_focused` is
-/// `true` for the focused pane of every tab and layer, so it cannot name the
-/// client's pane. Then `list-clients`, then the first focused, selectable,
-/// non-plugin pane.
+/// The client's focused pane of a session, using the shared Zellij selection
+/// rules: window title, then the client's pane, then the first focused,
+/// selectable, non-plugin pane.
 fn focused_pane_of(session: &str, pane_part: Option<&str>) -> Option<serde_json::Value> {
     let argv = vec![
         "zellij".to_string(),
@@ -540,54 +490,8 @@ fn focused_pane_of(session: &str, pane_part: Option<&str>) -> Option<serde_json:
         "--json".to_string(),
         "--all".to_string(),
     ];
-    let panes: serde_json::Value = serde_json::from_str(&probe_output(&argv)?).ok()?;
-    let panes = panes.as_array()?;
-    let candidates = || {
-        panes.iter().filter(|pane| {
-            pane.get("is_plugin").and_then(serde_json::Value::as_bool) == Some(false)
-        })
-    };
-    if let Some(pane_part) = pane_part {
-        if let Some(pane) = candidates().find(|pane| {
-            let title = pane
-                .get("title")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .trim();
-            !title.is_empty()
-                && (title == pane_part || pane_part.contains(title) || title.contains(pane_part))
-        }) {
-            return Some(pane.clone());
-        }
-    }
-    if let Some(id) = probe_client_pane_id(session) {
-        if let Some(pane) =
-            candidates().find(|pane| pane.get("id").and_then(serde_json::Value::as_u64) == Some(id))
-        {
-            return Some(pane.clone());
-        }
-    }
-    candidates()
-        .find(|pane| {
-            pane.get("is_focused").and_then(serde_json::Value::as_bool) == Some(true)
-                && pane
-                    .get("is_selectable")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-        })
-        .cloned()
-}
-
-/// The pane title the compositor reports, from a Zellij window title of the
-/// form `"<session> | <pane title>"`. `None` when the title is empty.
-fn window_pane_part(context: &serde_json::Value) -> Option<&str> {
-    let title = context.get("title").and_then(serde_json::Value::as_str)?;
-    let part = title
-        .split_once(" | ")
-        .map(|(_, rest)| rest)
-        .unwrap_or(title)
-        .trim();
-    (!part.is_empty()).then_some(part)
+    let out = probe_output(&argv)?;
+    focused_pane_from_json(&out, pane_part, || probe_client_pane_id(session))
 }
 
 fn probe_client_pane_id(session: &str) -> Option<u64> {
@@ -598,20 +502,7 @@ fn probe_client_pane_id(session: &str) -> Option<u64> {
         "action".to_string(),
         "list-clients".to_string(),
     ];
-    let out = probe_output(&argv)?;
-    for line in out.lines() {
-        // "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND"
-        let Some(field) = line.split_whitespace().nth(1) else {
-            continue;
-        };
-        if let Some(id) = strip_ansi(field)
-            .strip_prefix("terminal_")
-            .and_then(|id| id.parse::<u64>().ok())
-        {
-            return Some(id);
-        }
-    }
-    None
+    client_pane_id_from_output(&probe_output(&argv)?)
 }
 
 fn probe_output(argv: &[String]) -> Option<String> {

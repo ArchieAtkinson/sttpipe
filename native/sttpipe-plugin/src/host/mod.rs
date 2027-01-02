@@ -7,6 +7,7 @@ mod routes;
 mod shared;
 mod store;
 mod timer;
+mod zellij;
 
 pub use context::*;
 pub use input::*;
@@ -17,6 +18,7 @@ pub use routes::*;
 pub use shared::*;
 pub use store::KvStore;
 pub use timer::TimerService;
+pub use zellij::*;
 
 use lua::{build_module, make_readonly};
 use mlua::{HookTriggers, Lua, Table, Value, VmState};
