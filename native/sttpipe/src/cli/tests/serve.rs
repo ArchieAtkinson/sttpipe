@@ -1,5 +1,6 @@
 use crate::cli::daemon::DaemonQueries;
-use crate::cli::serve::build_plugins;
+use crate::cli::keybinds::keybinds_reply;
+use crate::cli::serve::{answer_request, build_plugins, collect_keybinds};
 use serde_json::Map;
 use std::fs;
 use std::path::PathBuf;
@@ -40,6 +41,53 @@ fn plugin_logs() -> (LogFn, Arc<Mutex<Vec<String>>>) {
         captured.lock().unwrap().push(line.to_string());
     });
     (log, logs)
+}
+
+#[test]
+fn keybinds_request_returns_declared_plugin() {
+    let dir = plugin_temp_dir("keybinds-query");
+    let (log, _logs) = plugin_logs();
+    fs::write(
+        dir.join("marker.lua"),
+        r#"
+            return {
+              keybinds = {
+                { key = "m", label = "marker", command = "marker" },
+              },
+            }
+            "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("plain.lua"),
+        r#"return { feed = function(t) return { tokens = { t } } end }"#,
+    )
+    .unwrap();
+    let config = serde_json::json!({
+        "plugin_dir": dir.to_string_lossy(),
+        "state_dir": dir.to_string_lossy(),
+        "plugins": ["marker", "plain"],
+    });
+    let loaded = load_plugins(&config, log.clone()).unwrap();
+    let reply = keybinds_reply(&collect_keybinds(&loaded));
+    let answer = answer_request(&reply, serde_json::json!({ "cmd": "keybinds" }), |_| {
+        panic!("keybinds must not reach dispatch_request")
+    });
+    assert_eq!(
+        answer,
+        serde_json::json!({
+            "ok": true,
+            "plugins": [{
+                "plugin": "marker",
+                "binds": [{ "key": "m", "label": "marker", "command": "marker" }],
+            }],
+        })
+    );
+    let other = answer_request(&reply, serde_json::json!({ "cmd": "status" }), |request| {
+        request
+    });
+    assert_eq!(other, serde_json::json!({ "cmd": "status" }));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

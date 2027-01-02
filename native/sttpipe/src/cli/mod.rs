@@ -1,6 +1,7 @@
 mod args;
 mod client;
 mod daemon;
+mod keybinds;
 mod overlay_process;
 mod serve;
 
