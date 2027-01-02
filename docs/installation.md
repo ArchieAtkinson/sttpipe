@@ -31,7 +31,8 @@ Import the module and enable the service:
 
 ## Runtime requirements and services
 
-- A Wayland compositor with `wlr-layer-shell` support for the overlay.
+- A Wayland compositor with `wlr-layer-shell` support for the overlay and the `sttpipe leader` palette.
+- `libxkbcommon` (`libxkbcommon.so.0`) at runtime for `sttpipe leader` key handling. The Nix package wraps `sttpipe` with `libxkbcommon` on `LD_LIBRARY_PATH`; on non-Nix Linux installs provide the system `libxkbcommon` package.
 - PipeWire (`pw-record`, `pw-play`) on `PATH`; enable it separately.
 - `wtype`, which the module adds to `home.packages`.
 - The STT model files referenced by your configuration.
