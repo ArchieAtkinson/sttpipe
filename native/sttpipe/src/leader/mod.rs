@@ -1,5 +1,6 @@
 pub mod keymap;
 pub mod keys;
+mod lock;
 pub mod model;
 
 #[cfg(target_os = "linux")]
@@ -26,6 +27,13 @@ pub fn run(config: &Config) -> Result<(), String> {
 }
 
 fn run_inner(config: &Config) -> Result<(), String> {
+    let lock_path = lock::lock_path(&config.socket_path);
+    let lock = lock::LeaderLock::acquire(&lock_path)
+        .map_err(|error| format!("cannot acquire leader lock: {error}"))?;
+    if lock.is_none() {
+        // Another palette already holds the keyboard grab; do not stack one.
+        return Ok(());
+    }
     let reply = send_command(
         &config.socket_path,
         "keybinds",

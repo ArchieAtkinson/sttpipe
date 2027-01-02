@@ -48,6 +48,46 @@ use crate::leader::{check_reply_ok, DISPATCH_TIMEOUT, KEYBINDS_QUERY_TIMEOUT};
 /// How long the palette takes to grow out of the overlay pill.
 const OPEN_DURATION: Duration = Duration::from_millis(220);
 
+/// evdev keycode for Escape (`KEY_ESC`). Used as a fallback dismiss when no
+/// usable keymap is available, so the exclusive grab is never a trap.
+const ESCAPE_EVDEV: u32 = 1;
+
+/// What a raw key press should do, decided without the action table so it can
+/// be tested without a Wayland connection.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyDecision {
+    /// The key could not be mapped. Do not reset the idle timer: an unusable
+    /// keymap or an unnamed keysym must not keep the palette alive forever.
+    Ignore,
+    /// The key was named but triggers nothing; it still counts as typing.
+    Refresh,
+    /// Dismiss the palette.
+    Close,
+    /// Dispatch the action bound to this canonical key name.
+    Dispatch(String),
+}
+
+/// Decides what a key press does. `name` is the xkb keysym name, or `None` when
+/// there is no usable keymap or the keysym is unnamed.
+fn decide_key(key: u32, name: Option<&str>) -> KeyDecision {
+    let Some(name) = name else {
+        // Without a keymap we cannot name keys, so keep the raw Escape keycode
+        // as an escape hatch and let the idle timeout handle everything else.
+        return if key == ESCAPE_EVDEV {
+            KeyDecision::Close
+        } else {
+            KeyDecision::Ignore
+        };
+    };
+    if name.eq_ignore_ascii_case("escape") {
+        return KeyDecision::Close;
+    }
+    match canonical_key_name(name) {
+        Some(key_name) => KeyDecision::Dispatch(key_name),
+        None => KeyDecision::Refresh,
+    }
+}
+
 struct XkbKeyboard {
     handle: &'static XkbCommon,
     context: *mut xkb_context,
@@ -266,24 +306,26 @@ impl App {
     }
 
     fn handle_key(&mut self, key: u32) {
-        self.deadline = Instant::now() + self.timeout;
         let name = match self.xkb.as_mut() {
             Some(xkb) => xkb.key_name(key),
             None => None,
         };
-        let Some(name) = name else {
-            return;
-        };
-        if name.eq_ignore_ascii_case("escape") {
-            self.closed = true;
-            return;
-        }
-        let Some(key_name) = canonical_key_name(&name) else {
-            return;
-        };
-        if let Some(action) = self.actions.get(&key_name) {
-            self.pending_action = Some(action_request(action));
-            self.closed = true;
+        match decide_key(key, name.as_deref()) {
+            KeyDecision::Ignore => {}
+            KeyDecision::Refresh => {
+                self.deadline = Instant::now() + self.timeout;
+            }
+            KeyDecision::Close => {
+                self.deadline = Instant::now() + self.timeout;
+                self.closed = true;
+            }
+            KeyDecision::Dispatch(key_name) => {
+                self.deadline = Instant::now() + self.timeout;
+                if let Some(action) = self.actions.get(&key_name) {
+                    self.pending_action = Some(action_request(action));
+                    self.closed = true;
+                }
+            }
         }
     }
 
@@ -798,3 +840,41 @@ impl OutputHandler for App {
 delegate_shm!(App);
 delegate_layer!(App);
 delegate_output!(App);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unnamed_key_without_a_keymap_is_ignored_so_it_cannot_hold_the_palette_open() {
+        assert_eq!(decide_key(30, None), KeyDecision::Ignore);
+    }
+
+    #[test]
+    fn the_raw_escape_keycode_closes_without_a_keymap() {
+        assert_eq!(decide_key(ESCAPE_EVDEV, None), KeyDecision::Close);
+    }
+
+    #[test]
+    fn a_named_escape_closes() {
+        assert_eq!(decide_key(1, Some("Escape")), KeyDecision::Close);
+        assert_eq!(decide_key(1, Some("escape")), KeyDecision::Close);
+    }
+
+    #[test]
+    fn a_bound_key_dispatches_its_canonical_name() {
+        assert_eq!(
+            decide_key(38, Some("l")),
+            KeyDecision::Dispatch("l".to_string())
+        );
+        assert_eq!(
+            decide_key(28, Some("Return")),
+            KeyDecision::Dispatch("enter".to_string())
+        );
+    }
+
+    #[test]
+    fn a_named_modifier_refreshes_without_dispatching() {
+        assert_eq!(decide_key(50, Some("Shift_L")), KeyDecision::Refresh);
+    }
+}
