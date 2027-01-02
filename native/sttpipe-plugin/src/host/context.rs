@@ -76,9 +76,10 @@ fn normalize_context(value: &JsonValue) -> JsonValue {
     })
 }
 
-/// Niri preset: seeds the context from `niri msg --json focused-window` and
-/// refreshes it from a background `event-stream` watcher. Any failure leaves
-/// the context generic.
+/// Niri preset: `snapshot()` queries `niri msg --json focused-window` fresh
+/// each call; a background `event-stream` watcher keeps the last good value
+/// warm for the case where a query fails. Any failure leaves the last good
+/// context in place.
 pub struct NiriProvider {
     program: String,
     cache: Arc<Mutex<JsonValue>>,
@@ -181,7 +182,15 @@ impl ContextProvider for NiriProvider {
         "niri"
     }
 
+    /// Queries the focused window fresh on every call so routing sees the live
+    /// focus, matching `CommandProvider`. If the query fails, the last good
+    /// value is returned rather than a generic context. (The event watcher keeps
+    /// the cache warm purely as that fallback.)
     fn snapshot(&self) -> JsonValue {
+        if let Some(snapshot) = self.query_focused() {
+            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+            return snapshot;
+        }
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }

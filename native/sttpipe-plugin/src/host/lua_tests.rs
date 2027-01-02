@@ -874,3 +874,126 @@ esac
         "recorded: {recorded:?}"
     );
 }
+
+#[test]
+fn target_then_input_chain_resolves_zellij_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("chain-zellij");
+    let script = dir.join("zellij.sh");
+    let log = dir.join("zellij.log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *list-sessions*) printf '%s\\n' empty system lore-dump ;;\n  *list-panes*) printf '%s' '[{{\"id\":2,\"is_plugin\":false,\"is_focused\":true,\"is_selectable\":true,\"title\":\"hx\",\"pane_command\":\"hx\"}}]' ;;\n  *) printf '%s\\n' \"$*\" >> {} ;;\nesac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let mut config = config_for(&dir);
+    config["input"] = json!({ "backend": "wtype" });
+    config["routes"] = json!([{ "when": { "app_id": "dev.zellij.Zellij" }, "backend": "zellij", "match": "hx|helix" }]);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config, logfn).unwrap();
+    host.set_input_service(zellij_service(&script.to_string_lossy()));
+    let (has_context, ok, err) = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                vb.context.register("t", { snapshot = function()
+                    return { app_id = "dev.zellij.Zellij", title = "empty | x", kind = "app" }
+                end })
+                local t = vb.target()
+                local ctx = t.context and t.context.title or "NO-CONTEXT"
+                local r = vb.input.text(t, "hi")
+                return ctx, r.ok, tostring(r.error)
+                "#,
+        )
+        .eval::<(String, bool, String)>()
+        .unwrap();
+    assert_eq!(has_context, "empty | x");
+    assert!(ok, "err: {err}");
+    assert!(std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("--session empty"));
+}
+
+#[test]
+fn niri_snapshot_reflects_latest_query() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("niri-fresh");
+    let script = dir.join("niri.sh");
+    let count = dir.join("niri.count");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *focused-window*)\n    n=0\n    if [ -f {count} ]; then n=$(cat {count}); fi\n    n=$((n + 1))\n    printf '%s' \"$n\" > {count}\n    printf '{{\"app_id\":\"foot\",\"title\":\"t%s\"}}' \"$n\" ;;\n  *) sleep 5 ;;\nesac\n",
+            count = count.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let provider = NiriProvider::new(script.to_string_lossy().into_owned());
+    let first = provider.snapshot();
+    let second = provider.snapshot();
+    assert_ne!(
+        first.get("title"),
+        second.get("title"),
+        "snapshot must query fresh: {first} vs {second}"
+    );
+}
+
+#[test]
+fn zellij_session_cache_follows_focus() {
+    let dir = temp_dir("zellij-cache-focus");
+    let (program, log) = fake_zellij(&dir, "dev other", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    for (title, text) in [("dev | x", "a"), ("other | y", "b")] {
+        let script = format!(
+            r#"return require("sttpipe").input.text({{ backend = "zellij", context = {{ title = "{title}" }} }}, "{text}").ok"#
+        );
+        let ok: bool = host.lua().load(script).eval().unwrap();
+        assert!(ok);
+    }
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        recorded.contains("--session dev action paste --pane-id terminal_2 -- a"),
+        "{recorded}"
+    );
+    assert!(
+        recorded.contains("--session other action paste --pane-id terminal_2 -- b"),
+        "{recorded}"
+    );
+}
+
+#[test]
+fn zellij_title_token_does_not_pick_the_wrong_session() {
+    let dir = temp_dir("zellij-token");
+    let (program, log) = fake_zellij(&dir, "dev other", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let (ok, err): (bool, Option<String>) = host
+        .lua()
+        .load(
+            r#"local r = require("sttpipe").input.text({ backend = "zellij", context = { title = "notes | about dev" } }, "x") return r.ok, r.error"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(!ok);
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("session")),
+        "{err:?}"
+    );
+    assert!(
+        std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
+        "must not paste into a guessed session"
+    );
+}

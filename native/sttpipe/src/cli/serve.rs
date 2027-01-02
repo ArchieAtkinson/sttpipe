@@ -361,19 +361,16 @@ pub(crate) fn startup_diagnostics(
     let uses_zellij =
         input_backend == "zellij" || routes.iter().any(|route| route.backend == "zellij");
     if uses_zellij {
-        match probe_output(&[
-            "zellij".to_string(),
-            "list-sessions".to_string(),
-            "-s".to_string(),
-        ]) {
+        match probe_output(&["zellij".to_string(), "list-sessions".to_string()]) {
             Some(out) => {
                 let sessions: Vec<String> = out
                     .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
+                    .filter(|line| !line.contains("EXITED"))
+                    .filter_map(|line| line.split_whitespace().next())
+                    .filter(|name| !name.is_empty())
                     .map(str::to_string)
                     .collect();
-                lines.push(format!("detect: zellij sessions = {sessions:?}"));
+                lines.push(format!("detect: zellij sessions live = {sessions:?}"));
                 let pinned = routes
                     .iter()
                     .find_map(|route| route.session.clone())
@@ -396,7 +393,7 @@ pub(crate) fn startup_diagnostics(
                     (Some(session), "window title")
                 } else if let Some(session) = single {
                     (Some(session), "single live session")
-                } else if let Some(session) = diagnostic_scan_sessions(&sessions, routes) {
+                } else if let Some(session) = diagnostic_scan_sessions(&sessions, routes, context) {
                     (Some(session), "focused pane match")
                 } else {
                     (None, "")
@@ -423,7 +420,11 @@ pub(crate) fn startup_diagnostics(
     lines
 }
 
-fn diagnostic_scan_sessions(sessions: &[String], routes: &[RouteConfig]) -> Option<String> {
+fn diagnostic_scan_sessions(
+    sessions: &[String],
+    routes: &[RouteConfig],
+    context: &serde_json::Value,
+) -> Option<String> {
     let alternatives: Vec<&str> = routes
         .iter()
         .filter_map(|route| route.match_.as_deref())
@@ -433,7 +434,8 @@ fn diagnostic_scan_sessions(sessions: &[String], routes: &[RouteConfig]) -> Opti
     if alternatives.is_empty() {
         return None;
     }
-    let mut matched = Vec::new();
+    let window_title = context.get("title").and_then(serde_json::Value::as_str);
+    let mut matched: Vec<(String, String)> = Vec::new();
     for session in sessions {
         let argv = vec![
             "zellij".to_string(),
@@ -454,6 +456,10 @@ fn diagnostic_scan_sessions(sessions: &[String], routes: &[RouteConfig]) -> Opti
             panes.iter().find(|pane| {
                 pane.get("is_focused").and_then(serde_json::Value::as_bool) == Some(true)
                     && pane.get("is_plugin").and_then(serde_json::Value::as_bool) == Some(false)
+                    && pane
+                        .get("is_selectable")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
             })
         }) else {
             continue;
@@ -470,14 +476,35 @@ fn diagnostic_scan_sessions(sessions: &[String], routes: &[RouteConfig]) -> Opti
             .iter()
             .any(|alternative| title.contains(alternative) || command.contains(alternative))
         {
-            matched.push(session.clone());
+            matched.push((session.clone(), title.to_string()));
         }
     }
     if matched.len() == 1 {
-        matched.pop()
-    } else {
-        None
+        return Some(matched.remove(0).0);
     }
+    if matched.len() > 1 {
+        if let Some(window_title) = window_title {
+            let pane_part = window_title
+                .split_once(" | ")
+                .map(|(_, rest)| rest)
+                .unwrap_or(window_title)
+                .trim();
+            let refined: Vec<&(String, String)> = matched
+                .iter()
+                .filter(|(_, title)| {
+                    let title = title.trim();
+                    !title.is_empty()
+                        && (title == pane_part
+                            || pane_part.contains(title)
+                            || title.contains(pane_part))
+                })
+                .collect();
+            if refined.len() == 1 {
+                return Some(refined[0].0.clone());
+            }
+        }
+    }
+    None
 }
 
 fn probe_zellij_panes(session: &str, routes: &[RouteConfig], lines: &mut Vec<String>) {
