@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value};
 use sttpipe_overlay::{LeaderRow, LeaderSection};
@@ -34,6 +34,7 @@ fn command_fields(name: &str, args: &Map<String, Value>) -> (String, Map<String,
 pub fn parse_keymap(reply: &Value) -> LeaderKeymap {
     let mut sections = Vec::new();
     let mut actions = BTreeMap::new();
+    let mut seen_keys = HashSet::new();
 
     let Some(plugins) = reply.get("plugins").and_then(Value::as_array) else {
         return LeaderKeymap { sections, actions };
@@ -62,6 +63,11 @@ pub fn parse_keymap(reply: &Value) -> LeaderKeymap {
                 let label = declared_label
                     .map(str::to_string)
                     .unwrap_or_else(|| key.clone());
+                if !seen_keys.insert(key.clone()) {
+                    eprintln!(
+                        "sttpipe leader: duplicate key {key} from plugin {title}; keeping first binding"
+                    );
+                }
                 rows.push(LeaderRow {
                     key,
                     label,
@@ -95,12 +101,13 @@ pub fn parse_keymap(reply: &Value) -> LeaderKeymap {
             let label = declared_label
                 .map(str::to_string)
                 .unwrap_or(label_default);
+            let duplicate = !seen_keys.insert(key.clone());
             rows.push(LeaderRow {
                 key: key.clone(),
                 label,
                 submenu: false,
             });
-            if actions.contains_key(&key) {
+            if duplicate {
                 eprintln!(
                     "sttpipe leader: duplicate key {key} from plugin {title}; keeping first binding"
                 );
@@ -254,6 +261,74 @@ mod tests {
         assert_eq!(keymap.sections[1].rows[0].key, "x");
         assert_eq!(
             keymap.actions["x"],
+            LeaderAction::Command {
+                name: "one".to_string(),
+                args: Map::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_keymap_keeps_first_submenu_over_later_leaf() {
+        let reply = json!({
+            "ok": true,
+            "plugins": [
+                {
+                    "plugin": "first",
+                    "binds": [{
+                        "key": "p",
+                        "label": "paragraph",
+                        "children": [{ "key": "e", "command": "end-paragraph" }],
+                    }],
+                },
+                {
+                    "plugin": "second",
+                    "binds": [{ "key": "p", "command": "two" }],
+                },
+            ],
+        });
+
+        let keymap = parse_keymap(&reply);
+
+        assert_eq!(keymap.sections.len(), 2);
+        assert_eq!(keymap.sections[0].rows.len(), 1);
+        assert!(keymap.sections[0].rows[0].submenu);
+        assert_eq!(keymap.sections[1].rows.len(), 1);
+        assert_eq!(keymap.sections[1].rows[0].key, "p");
+        assert!(!keymap.sections[1].rows[0].submenu);
+        assert!(keymap.actions.is_empty());
+    }
+
+    #[test]
+    fn parse_keymap_keeps_first_leaf_over_later_submenu() {
+        let reply = json!({
+            "ok": true,
+            "plugins": [
+                {
+                    "plugin": "first",
+                    "binds": [{ "key": "p", "command": "one" }],
+                },
+                {
+                    "plugin": "second",
+                    "binds": [{
+                        "key": "p",
+                        "label": "paragraph",
+                        "children": [{ "key": "e", "command": "end-paragraph" }],
+                    }],
+                },
+            ],
+        });
+
+        let keymap = parse_keymap(&reply);
+
+        assert_eq!(keymap.sections.len(), 2);
+        assert_eq!(keymap.sections[0].rows.len(), 1);
+        assert!(!keymap.sections[0].rows[0].submenu);
+        assert_eq!(keymap.sections[1].rows.len(), 1);
+        assert_eq!(keymap.sections[1].rows[0].key, "p");
+        assert!(keymap.sections[1].rows[0].submenu);
+        assert_eq!(
+            keymap.actions["p"],
             LeaderAction::Command {
                 name: "one".to_string(),
                 args: Map::new(),
