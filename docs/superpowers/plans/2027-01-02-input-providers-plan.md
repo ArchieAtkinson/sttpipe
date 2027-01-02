@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (edition per `native/Cargo.toml`), Lua 5.4 via `mlua`, `serde_json`, `toml`. Subprocess calls to `niri`, `zellij`, `wtype`. Tests via `cargo test`.
 
-**Spec:** `/home/archie/.opencode/plan/2027-01-02-input-providers-design.md`
+**Spec:** `docs/superpowers/specs/2027-01-02-input-providers-design.md`
 
 ## Global Constraints
 

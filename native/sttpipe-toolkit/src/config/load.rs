@@ -3,8 +3,8 @@ use super::env::xdg_dir;
 use super::env::{expand_tilde, Env};
 use super::paths::resolve_worker_bin;
 use super::{
-    CommandsConfig, Config, ConfigError, FocusConfig, InputConfig, RouteConfig,
-    DEFAULT_MODEL_NAME, DEFAULT_OVERLAY_ITEMS, DEFAULT_PLAYER_CMD, DEFAULT_PLUGINS, STREAM_MODES,
+    CommandsConfig, Config, ConfigError, FocusConfig, InputConfig, RouteConfig, DEFAULT_MODEL_NAME,
+    DEFAULT_OVERLAY_ITEMS, DEFAULT_PLAYER_CMD, DEFAULT_PLUGINS, STREAM_MODES,
 };
 use crate::dictation::OutputMode;
 use std::collections::BTreeMap;
@@ -421,7 +421,9 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
                 match key.as_str() {
                     "when" => {
                         let toml::Value::Table(when) = value else {
-                            return Err(ConfigError(format!("route[{index}].when must be a table")));
+                            return Err(ConfigError(format!(
+                                "route[{index}].when must be a table"
+                            )));
                         };
                         let mut matchers = BTreeMap::new();
                         for (field, matcher) in when {

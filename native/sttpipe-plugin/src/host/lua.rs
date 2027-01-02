@@ -318,6 +318,26 @@ pub(super) fn build_module(
     )?;
     module.set("speech", speech_table)?;
 
+    let context_table = lua.create_table()?;
+    let context_snapshot = shared.clone();
+    context_table.set(
+        "snapshot",
+        lua.create_function(move |lua, ()| -> mlua::Result<Value> {
+            let value = context_snapshot
+                .context()
+                .map_err(mlua::Error::RuntimeError)?;
+            json_to_lua(lua, &value)
+        })?,
+    )?;
+    let context_name = shared.clone();
+    context_table.set(
+        "provider",
+        lua.create_function(move |_, ()| -> mlua::Result<String> {
+            Ok(context_name.context_provider_name())
+        })?,
+    )?;
+    module.set("context", context_table)?;
+
     let wtype_bin = config_table
         .get::<Option<String>>("wtype_bin")
         .ok()

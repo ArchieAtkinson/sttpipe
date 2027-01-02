@@ -142,7 +142,10 @@ impl Config {
         }
         let focus = {
             let mut map = serde_json::Map::new();
-            map.insert("provider".to_string(), serde_json::json!(self.focus.provider));
+            map.insert(
+                "provider".to_string(),
+                serde_json::json!(self.focus.provider),
+            );
             if let Some(query) = &self.focus.query {
                 map.insert("query".to_string(), serde_json::json!(query));
             }

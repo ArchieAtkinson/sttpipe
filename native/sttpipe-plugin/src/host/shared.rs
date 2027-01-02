@@ -1,6 +1,6 @@
 use super::{
-    DeliverFn, FatalHandlerFn, Job, JobHandlerFn, JobResult, KvStore, LogFn, SessionFn, SpeechFn,
-    StatusFn, TimelineFn, TimerService,
+    ContextProviderRef, DeliverFn, FatalHandlerFn, Job, JobHandlerFn, JobResult, KvStore, LogFn,
+    SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
 };
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, VecDeque};
@@ -161,6 +161,7 @@ pub struct HostShared {
     timeline_provider: Mutex<Option<TimelineFn>>,
     session_provider: Mutex<Option<SessionFn>>,
     speech_provider: Mutex<Option<SpeechFn>>,
+    context_provider: Mutex<Option<ContextProviderRef>>,
     callback_session: AtomicU64,
     pending_actions: Mutex<Vec<Action>>,
 }
@@ -187,6 +188,7 @@ impl HostShared {
             timeline_provider: Mutex::new(None),
             session_provider: Mutex::new(None),
             speech_provider: Mutex::new(None),
+            context_provider: Mutex::new(None),
             callback_session: AtomicU64::new(0),
             pending_actions: Mutex::new(Vec::new()),
         }
@@ -339,6 +341,33 @@ impl HostShared {
             .speech_provider
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    pub fn set_context_provider(&self, provider: ContextProviderRef) {
+        *self
+            .context_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    pub(crate) fn context(&self) -> Result<JsonValue, String> {
+        let provider = self
+            .context_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Ok(provider
+            .map(|provider| provider.snapshot())
+            .unwrap_or_else(|| serde_json::json!({ "kind": "generic" })))
+    }
+
+    pub(crate) fn context_provider_name(&self) -> String {
+        self.context_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|provider| provider.name().to_string())
+            .unwrap_or_else(|| "none".to_string())
     }
 
     pub(crate) fn speech(&self) -> Result<JsonValue, String> {

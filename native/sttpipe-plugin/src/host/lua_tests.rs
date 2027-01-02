@@ -1,5 +1,5 @@
 use super::*;
-use crate::host::{LogFn, LuaHost, ROLE_TRANSFORMER};
+use crate::host::{CommandProvider, LogFn, LuaHost, NoneProvider, ROLE_TRANSFORMER};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -348,4 +348,57 @@ fn host_status_and_timeline_read_providers() {
     assert_eq!(state, "recording");
     assert_eq!(tag, "thought");
     assert_eq!(event, "tag");
+}
+
+#[test]
+fn context_snapshot_default_is_generic() {
+    let dir = temp_dir("context-none");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    host.set_context_provider(Arc::new(NoneProvider));
+    let (kind, provider) = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                return vb.context.snapshot().kind, vb.context.provider()
+                "#,
+        )
+        .eval::<(String, String)>()
+        .unwrap();
+    assert_eq!(kind, "generic");
+    assert_eq!(provider, "none");
+}
+
+#[test]
+fn command_provider_parses_query_json() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("context-command");
+    let script = dir.join("focus.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '{\"app_id\":\"foot\",\"title\":\"hx main.rs\",\"pid\":42}'\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    host.set_context_provider(Arc::new(CommandProvider::new(vec![script
+        .to_string_lossy()
+        .into_owned()])));
+    let (app_id, title, kind) = host
+        .lua()
+        .load(
+            r#"
+                local c = require("sttpipe").context.snapshot()
+                return c.app_id, c.title, c.kind
+                "#,
+        )
+        .eval::<(String, String, String)>()
+        .unwrap();
+    assert_eq!(app_id, "foot");
+    assert_eq!(title, "hx main.rs");
+    assert_eq!(kind, "app");
 }

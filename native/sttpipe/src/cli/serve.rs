@@ -20,7 +20,8 @@ use sttpipe_toolkit::pipeline::TextPipeline;
 use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use sttpipe_toolkit::plugin::format::LuaFormatter;
 use sttpipe_toolkit::plugin::host::{
-    KvStore, LogFn, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
+    CommandProvider, ContextProviderRef, KvStore, LogFn, NoneProvider, SessionFn, SpeechFn,
+    StatusFn, TimelineFn, TimerService,
 };
 use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use sttpipe_toolkit::plugin::transform::LuaTransformer;
@@ -40,6 +41,7 @@ pub(crate) fn build_plugins(
     kv: &Arc<KvStore>,
     timer: &Arc<TimerService>,
     queries: &Arc<DaemonQueries>,
+    context_provider: &ContextProviderRef,
     log: LogFn,
 ) -> BuiltPlugins {
     let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
@@ -73,6 +75,9 @@ pub(crate) fn build_plugins(
         let speech_queries = Arc::clone(queries);
         let speech_provider: SpeechFn = Arc::new(move || speech_queries.speech());
         plugin.host.set_speech_provider(speech_provider);
+        plugin
+            .host
+            .set_context_provider(Arc::clone(context_provider));
         if plugin.roles.transformer {
             match LuaTransformer::from_plugin(&plugin) {
                 Ok(transformer) => transformers.push(Box::new(transformer)),
@@ -152,6 +157,7 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
             display_hub.publish_display(&change.key, change.item.as_ref());
         }
     }));
+    let context_provider = build_context_provider(config);
     let (transformers, formatters, consumers) = build_plugins(
         loaded,
         actions.clone(),
@@ -159,6 +165,7 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
         &kv,
         &timer,
         &queries,
+        &context_provider,
         log.clone(),
     );
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
@@ -257,4 +264,15 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
     dispatcher.close();
     let _ = fs::remove_file(&socket_path);
     0
+}
+
+/// Builds the configured context provider. `niri` is wired in a later task and
+/// falls back to `none` for now; `command` uses the configured query argv.
+fn build_context_provider(config: &Config) -> ContextProviderRef {
+    match config.focus.provider.as_str() {
+        "command" => Arc::new(CommandProvider::new(
+            config.focus.query.clone().unwrap_or_default(),
+        )),
+        _ => Arc::new(NoneProvider),
+    }
 }

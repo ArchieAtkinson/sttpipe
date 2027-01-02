@@ -73,6 +73,8 @@ fn transformer_only_fatal_reaches_action_sink() {
     let display = Arc::new(DisplayStore::new());
     let kv = KvStore::new(dir.join("kv.json"), log.clone());
     let timer = TimerService::new();
+    let context_provider: sttpipe_toolkit::plugin::host::ContextProviderRef =
+        Arc::new(sttpipe_toolkit::plugin::host::NoneProvider);
     let (transformers, _formatters, consumers) = build_plugins(
         loaded,
         sink.clone(),
@@ -80,6 +82,7 @@ fn transformer_only_fatal_reaches_action_sink() {
         &kv,
         &timer,
         &queries,
+        &context_provider,
         log.clone(),
     );
     assert!(consumers.is_empty());
@@ -136,6 +139,8 @@ fn dual_role_plugin_gets_separate_vms_and_both_roles_work() {
     let display = Arc::new(DisplayStore::new());
     let kv = KvStore::new(dir.join("kv.json"), log.clone());
     let timer = TimerService::new();
+    let context_provider: sttpipe_toolkit::plugin::host::ContextProviderRef =
+        Arc::new(sttpipe_toolkit::plugin::host::NoneProvider);
     let (transformers, _formatters, consumers) = build_plugins(
         loaded,
         sink.clone(),
@@ -143,6 +148,7 @@ fn dual_role_plugin_gets_separate_vms_and_both_roles_work() {
         &kv,
         &timer,
         &queries,
+        &context_provider,
         log.clone(),
     );
     assert_eq!(transformers.len(), 1);

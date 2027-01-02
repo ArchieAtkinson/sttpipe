@@ -1,3 +1,4 @@
+mod context;
 mod jobs;
 mod lua;
 mod process;
@@ -5,6 +6,7 @@ mod shared;
 mod store;
 mod timer;
 
+pub use context::*;
 pub use jobs::*;
 pub(crate) use lua::json_to_lua;
 pub use process::*;
@@ -44,6 +46,7 @@ pub const CAPABILITIES: &[&str] = &[
     "timer",
     "speech",
     "typing",
+    "context",
 ];
 pub const ROLE_FORMATTER: &str = "formatter";
 pub const ROLE_TRANSFORMER: &str = "transformer";
@@ -229,6 +232,10 @@ impl LuaHost {
 
     pub fn set_speech_provider(&self, provider: SpeechFn) {
         self.shared.set_speech_provider(provider);
+    }
+
+    pub fn set_context_provider(&self, provider: ContextProviderRef) {
+        self.shared.set_context_provider(provider);
     }
 
     pub(crate) fn message_inbox(&self) -> Option<Arc<MessageInbox>> {
