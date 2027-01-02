@@ -74,6 +74,9 @@ fn format_comment_and_thought() {
     );
     assert_eq!(call("heading", "Title", true).unwrap(), "## Title");
     assert_eq!(call("bullet", "   ", true).unwrap(), "");
+    assert_eq!(call("bullet", "a\nb", true).unwrap(), "- a\n  b");
+    assert_eq!(call("numbered", "a\nb", true).unwrap(), "1. a\n   b");
+    assert_eq!(call("heading", "a\nb", true).unwrap(), "## a b");
 }
 
 #[derive(Default)]

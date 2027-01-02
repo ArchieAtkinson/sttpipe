@@ -51,7 +51,7 @@ The `dictation` plugin starts with the `prose` tag. `sttpipe tag <name>` changes
 | quote | `> body` (each line prefixed) | — | `> body⏎⏎` |
 | heading | `## body` | — | `## body⏎⏎` |
 
-`thought` and `comment` are inline: switching to them keeps the paragraph flowing, so you can annotate a sentence. The block tags are line-oriented — the `bullet`, `numbered`, `quote` and `heading` commands (spoken `vex bullet`, `vex quote`, …) each end the current segment and start a new line carrying the tag, so consecutive items form a real Markdown list, quote or heading. While idle, these commands just set the tag, and `sttpipe tag bullet` works the same as any other tag.
+`thought` and `comment` are inline: switching to them keeps the paragraph flowing, so you can annotate a sentence. The block tags are line-oriented — the `bullet`, `numbered`, `quote` and `heading` commands (spoken `vex bullet`, `vex quote`, …) each end the current segment and start a new line carrying the tag, so consecutive items form a real Markdown list, quote or heading. A multi-line segment still produces valid Markdown: `quote` prefixes every line with `> `, `bullet` and `numbered` indent continuation lines, and `heading` folds the body onto a single line. Consecutive block commands render as loose lists (a blank line between items), since segment breaks are paragraph breaks. While idle, these commands just set the tag, and `sttpipe tag bullet` works the same as any other tag.
 
 For example:
 

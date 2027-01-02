@@ -48,12 +48,13 @@ local function format_block(tag, body)
     return "> " .. body:gsub("\n", "\n> ")
   end
   if tag == "bullet" then
-    return "- " .. body
+    return "- " .. body:gsub("\n", "\n  ")
   end
   if tag == "numbered" then
-    return "1. " .. body
+    return "1. " .. body:gsub("\n", "\n   ")
   end
-  return "## " .. body
+  -- A heading has to stay on a single line.
+  return "## " .. body:gsub("\n", " ")
 end
 
 local function format(tag, raw, final_)
