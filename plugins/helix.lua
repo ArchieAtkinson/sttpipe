@@ -1,4 +1,5 @@
 local vb = require("sttpipe")
+local sttpipe = vb
 
 local config = vb.config
 local key_delay_ms = config.key_delay_ms or 25
@@ -14,7 +15,17 @@ local function text_step(text)
   return { kind = "text", text = text }
 end
 
-local function add_text_steps(steps, text)
+-- Generic targets go through the `wtype` backend, which cannot carry a literal
+-- newline, so text is split into segments separated by Return key presses.
+-- Routed targets (a matched route, e.g. a Helix pane) receive the whole text as
+-- one bracketed paste, newlines and all, so no splitting happens there.
+local function add_text_steps(steps, text, single)
+  if single then
+    if text ~= "" then
+      table.insert(steps, text_step(text))
+    end
+    return
+  end
   local start = 1
   while true do
     local newline = string.find(text, "\n", start, true)
@@ -56,11 +67,12 @@ local function add_jumplist_steps(steps)
   table.insert(steps, text_step("i"))
 end
 
--- Types each step through the daemon's `typing` service (which wraps the
--- configured `wtype_bin`), sleeping `key_delay_ms` between invocations. The
--- first failure is fatal: it is logged and raised with `vb.fail`, and every
--- later batch is dropped.
-local function execute(steps)
+-- Sends each step through the `input` service, sleeping `key_delay_ms` between
+-- invocations. `target` is the resolved target table for routed targets, or nil
+-- for generic targets (which selects the default backend, `wtype`). The first
+-- failure is fatal: it is logged and raised with `vb.fail`, and every later
+-- batch is dropped.
+local function execute(steps, target)
   if failed then
     return false
   end
@@ -76,15 +88,15 @@ local function execute(steps)
     end
     local result
     if step.kind == "key" then
-      result = vb.typing.key(step.name, step.mods)
+      result = vb.input.key(target, step.name, step.mods)
     else
-      result = vb.typing.text(step.text)
+      result = vb.input.text(target, step.text)
     end
     local ok = type(result) == "table" and result.ok == true
     if not ok then
       failed = true
-      local detail = type(result) == "table" and result.error or "typing is not available"
-      local message = "wtype failed: " .. tostring(detail)
+      local detail = type(result) == "table" and result.error or "input is not available"
+      local message = "input failed: " .. tostring(detail)
       vb.log(message)
       vb.fail(message)
       return false
@@ -96,9 +108,9 @@ local function execute(steps)
   return true
 end
 
-local function flush_text(steps, pending)
+local function flush_text(steps, pending, single)
   if pending.text ~= nil then
-    add_text_steps(steps, pending.text)
+    add_text_steps(steps, pending.text, single)
     pending.text = nil
     pending.segment = nil
   end
@@ -119,10 +131,25 @@ local function handle_command_steps(steps, name, args, log_unknown)
   return false
 end
 
+-- True when the current target is a routed (non-generic) target this plugin
+-- owns. The resolved target is returned so the caller can pass it to `input`.
+local function resolve_target()
+  local ok, target = pcall(sttpipe.target)
+  if not ok or type(target) ~= "table" then
+    return nil
+  end
+  if target.kind == "target" then
+    return target
+  end
+  return nil
+end
+
 local function on_ops(ops)
   if failed then
     return
   end
+  local target = resolve_target()
+  local single = target ~= nil
   local steps = {}
   local pending = { text = nil, segment = nil }
   for _, op in ipairs(ops) do
@@ -130,7 +157,7 @@ local function on_ops(ops)
     if kind == "append" then
       local text = op.text or ""
       if pending.text ~= nil and pending.segment ~= op.segment then
-        flush_text(steps, pending)
+        flush_text(steps, pending, single)
       end
       if text ~= "" then
         if pending.text == nil then
@@ -141,14 +168,14 @@ local function on_ops(ops)
         end
       end
     elseif kind == "replace" then
-      flush_text(steps, pending)
+      flush_text(steps, pending, single)
       add_delete_steps(steps, op.count or 0)
       local text = op.text or ""
       if text ~= "" then
-        add_text_steps(steps, text)
+        add_text_steps(steps, text, single)
       end
     elseif kind == "command" then
-      flush_text(steps, pending)
+      flush_text(steps, pending, single)
       -- Generic plugin commands pass through every consumer's on_ops; ignore
       -- ones this plugin does not act on instead of logging noise.
       handle_command_steps(steps, op.name, op.args, false)
@@ -156,16 +183,17 @@ local function on_ops(ops)
       vb.log("unsupported output op: " .. tostring(kind))
     end
   end
-  flush_text(steps, pending)
-  execute(steps)
+  flush_text(steps, pending, single)
+  execute(steps, target)
 end
 
 local function on_command(name, args)
   if name == "jumplist" or name == "type_marker" then
     if not failed then
+      local target = resolve_target()
       local steps = {}
       handle_command_steps(steps, name, args, true)
-      execute(steps)
+      execute(steps, target)
     end
     return true
   end

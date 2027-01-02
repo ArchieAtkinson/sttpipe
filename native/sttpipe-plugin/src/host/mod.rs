@@ -149,7 +149,7 @@ impl LuaHost {
             _ => return Err("config must be a table".to_string()),
         };
 
-        let module = build_module(&lua, &shared, &config_table, &plugin_dir, &state_dir)
+        let module = build_module(&lua, &shared, &view, &config_table, &plugin_dir, &state_dir)
             .map_err(|e| format!("failed to build sttpipe module: {e}"))?;
         let package: Table = lua
             .globals()

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
-use sttpipe_toolkit::plugin::host::LogFn;
+use sttpipe_toolkit::plugin::host::{CommandBackend, CommandProvider, InputService, LogFn};
 use sttpipe_toolkit::plugin::loader::load_plugin;
 use sttpipe_toolkit::stream::{CoreSink, OutputOp};
 
@@ -395,7 +395,7 @@ fn helix_wtype_failure_marks_fatal() {
 
     let fatals = harness.sink.fatals();
     assert_eq!(fatals.len(), 1, "fatals: {fatals:?}");
-    assert!(fatals[0].contains("wtype"), "fatals: {fatals:?}");
+    assert!(fatals[0].contains("failed"), "fatals: {fatals:?}");
     assert_eq!(
         argv(&harness.calls()),
         strs(&[&["--", "one"], &["-k", "Return"]])
@@ -433,4 +433,65 @@ fn helix_silently_ignores_generic_commands_in_ops() {
             .any(|line| line.contains("unsupported plugin command")),
         "logs: {logs:?}"
     );
+}
+
+#[test]
+fn helix_pastes_routed_target_as_one_paste() {
+    let dir = temp_dir("routed");
+    let focus = dir.join("focus.sh");
+    fs::write(
+        &focus,
+        "#!/bin/sh\nprintf '{\"app_id\":\"foot\",\"title\":\"hx main.rs\"}'\n",
+    )
+    .unwrap();
+    let recorder = dir.join("rec.sh");
+    let log = dir.join("rec.log");
+    fs::write(
+        &recorder,
+        format!(
+            "#!/bin/sh\n{{ printf '%s' \"$*\" | tr '\\n' '~'; printf '\\n'; }} >> {}\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    for script in [&focus, &recorder] {
+        let mut perms = fs::metadata(script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(script, perms).unwrap();
+    }
+    let (logfn, _logs) = capture_logs();
+    let focus_s = focus.to_string_lossy().into_owned();
+    let recorder_s = recorder.to_string_lossy().into_owned();
+    let config = json!({
+        "plugin_dir": dir.to_string_lossy(),
+        "state_dir": dir.to_string_lossy(),
+        "plugins": ["helix"],
+        "input": {
+            "backend": "command",
+            "text": [recorder_s, "--"],
+            "key": [recorder_s, "key"],
+        },
+        "focus": { "provider": "command", "query": [focus_s] },
+        "routes": [ { "when": { "title": "hx" }, "backend": "command" } ],
+    });
+    let plugin = load_plugin(&config, "helix", logfn.clone()).unwrap();
+    let service = InputService::new("command");
+    service.register(Arc::new(CommandBackend::new(
+        vec![recorder_s.clone(), "--".to_string()],
+        vec![recorder_s.clone(), "key".to_string()],
+    )));
+    plugin.host.set_input_service(Arc::new(service));
+    plugin
+        .host
+        .set_context_provider(Arc::new(CommandProvider::new(vec![focus_s])));
+    let consumer = LuaConsumer::from_plugin(plugin);
+    let sink = Arc::new(RecordingSink::default());
+    let dispatcher = Dispatcher::new(vec![consumer], sink, logfn);
+    dispatcher.output(OutputOp::Append {
+        segment: Some(0),
+        text: "hi\nthere".to_string(),
+    });
+    assert!(dispatcher.drain(Duration::from_secs(5)));
+    dispatcher.close();
+    assert_eq!(fs::read_to_string(&log).unwrap().trim(), "-- hi~there");
 }

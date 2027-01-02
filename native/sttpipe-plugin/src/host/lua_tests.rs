@@ -718,3 +718,29 @@ fn target_defaults_to_generic_wtype() {
     assert_eq!(backend, "wtype");
     assert_eq!(kind, "generic");
 }
+
+#[test]
+fn target_uses_routes_and_context() {
+    let dir = temp_dir("target-route");
+    let mut config = config_for(&dir);
+    config["input"] = json!({ "backend": "wtype" });
+    config["routes"] =
+        json!([{ "when": { "title": "hx" }, "backend": "zellij", "session": "dev" }]);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config, logfn).unwrap();
+    let (backend, kind, session) = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                vb.context.register("t", { snapshot = function() return { title = "hx main.rs" } end })
+                local t = vb.target()
+                return t.backend, t.kind, tostring(t.session)
+                "#,
+        )
+        .eval::<(String, String, String)>()
+        .unwrap();
+    assert_eq!(backend, "zellij");
+    assert_eq!(kind, "target");
+    assert_eq!(session, "dev");
+}

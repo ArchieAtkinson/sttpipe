@@ -15,6 +15,7 @@ use sttpipe_dictation::stream::Action;
 pub(super) fn build_module(
     lua: &Lua,
     shared: &Arc<HostShared>,
+    config: &JsonValue,
     config_table: &Table,
     plugin_dir: &Path,
     state_dir: &Path,
@@ -434,23 +435,16 @@ pub(super) fn build_module(
     )?;
     module.set("typing", typing_table)?;
 
-    let routes: Vec<JsonValue> = config_table
-        .get::<Option<Value>>("routes")
-        .ok()
-        .flatten()
-        .and_then(|value| lua.from_value::<Vec<JsonValue>>(value).ok())
+    let routes: Vec<JsonValue> = config
+        .get("routes")
+        .and_then(JsonValue::as_array)
+        .cloned()
         .unwrap_or_default();
-    let default_backend: String = config_table
-        .get::<Option<Value>>("input")
-        .ok()
-        .flatten()
-        .and_then(|value| lua.from_value::<JsonValue>(value).ok())
-        .and_then(|input| {
-            input
-                .get("backend")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string)
-        })
+    let default_backend: String = config
+        .get("input")
+        .and_then(|input| input.get("backend"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
         .unwrap_or_else(|| "wtype".to_string());
     let target_shared = shared.clone();
     module.set(
