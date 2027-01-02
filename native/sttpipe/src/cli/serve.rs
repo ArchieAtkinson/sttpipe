@@ -20,8 +20,9 @@ use sttpipe_toolkit::pipeline::TextPipeline;
 use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use sttpipe_toolkit::plugin::format::LuaFormatter;
 use sttpipe_toolkit::plugin::host::{
-    command_argv, CommandProvider, ContextProviderRef, InputService, KvStore, LogFn, NiriProvider,
-    NoneProvider, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService, WtypeBackend,
+    command_argv, CommandBackend, CommandProvider, ContextProviderRef, InputService, KvStore,
+    LogFn, NiriProvider, NoneProvider, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
+    WtypeBackend,
 };
 use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use sttpipe_toolkit::plugin::transform::LuaTransformer;
@@ -297,5 +298,11 @@ fn build_input_service(config: &Config) -> Arc<InputService> {
     let wtype_argv =
         command_argv(&config.wtype_bin).unwrap_or_else(|_| vec![config.wtype_bin.clone()]);
     service.register(Arc::new(WtypeBackend::new(wtype_argv)));
+    if config.input.backend == "command" {
+        service.register(Arc::new(CommandBackend::new(
+            config.input.text.clone().unwrap_or_default(),
+            config.input.key.clone().unwrap_or_default(),
+        )));
+    }
     Arc::new(service)
 }

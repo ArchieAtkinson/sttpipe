@@ -1,7 +1,7 @@
 use super::*;
 use crate::host::{
-    CommandProvider, InputService, LogFn, LuaHost, NiriProvider, NoneProvider, WtypeBackend,
-    ROLE_TRANSFORMER,
+    CommandBackend, CommandProvider, InputService, LogFn, LuaHost, NiriProvider, NoneProvider,
+    WtypeBackend, ROLE_TRANSFORMER,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -509,4 +509,36 @@ fn input_wtype_missing_reports_error() {
         .unwrap();
     assert!(!ok);
     assert!(err.is_some_and(|e| !e.is_empty()));
+}
+
+#[test]
+fn command_backend_appends_args() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("input-command");
+    let script = dir.join("send.sh");
+    let log = dir.join("send.log");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n", log.display()),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    let service = InputService::new("command");
+    let program = script.to_string_lossy().into_owned();
+    service.register(Arc::new(CommandBackend::new(
+        vec![program.clone(), "--".to_string()],
+        vec![program.clone(), "key".to_string()],
+    )));
+    host.set_input_service(Arc::new(service));
+    let ok: bool = host
+        .lua()
+        .load(r#"return require("sttpipe").input.text(nil, "x").ok"#)
+        .eval()
+        .unwrap();
+    assert!(ok);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "-- x");
 }

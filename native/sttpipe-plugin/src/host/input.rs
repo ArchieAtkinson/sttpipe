@@ -101,24 +101,7 @@ impl WtypeBackend {
     fn run(&self, extra: Vec<String>) -> Result<(), String> {
         let mut argv = self.argv.clone();
         argv.extend(extra);
-        if argv.is_empty() {
-            return Err("wtype command is empty".to_string());
-        }
-        let result = run_process_cancellable(&argv, &RunOptions::default(), None);
-        if result.error.is_none() && !result.timed_out && result.code == Some(0) {
-            return Ok(());
-        }
-        if let Some(error) = result.error {
-            return Err(error);
-        }
-        if result.timed_out {
-            return Err("timed out".to_string());
-        }
-        if result.stderr.is_empty() {
-            Err(format!("exit status {:?}", result.code))
-        } else {
-            Err(format!("exit status {:?}: {}", result.code, result.stderr))
-        }
+        run_input(argv)
     }
 }
 
@@ -144,5 +127,65 @@ impl InputBackend for WtypeBackend {
             extra.push(modifier.clone());
         }
         self.run(extra)
+    }
+}
+
+/// A backend defined entirely by configured command templates. `text` appends
+/// the text to `text_argv`; `key` appends the modifier flags then the key name
+/// to `key_argv`.
+pub struct CommandBackend {
+    text_argv: Vec<String>,
+    key_argv: Vec<String>,
+}
+
+impl CommandBackend {
+    pub fn new(text_argv: Vec<String>, key_argv: Vec<String>) -> Self {
+        Self {
+            text_argv,
+            key_argv,
+        }
+    }
+}
+
+impl InputBackend for CommandBackend {
+    fn name(&self) -> &str {
+        "command"
+    }
+
+    fn text(&self, _target: &JsonValue, text: &str) -> Result<(), String> {
+        let mut argv = self.text_argv.clone();
+        argv.push(text.to_string());
+        run_input(argv)
+    }
+
+    fn key(&self, _target: &JsonValue, name: &str, mods: &[String]) -> Result<(), String> {
+        let mut argv = self.key_argv.clone();
+        for modifier in mods {
+            argv.push(modifier.clone());
+        }
+        argv.push(name.to_string());
+        run_input(argv)
+    }
+}
+
+/// Runs one backend command, mapping failure onto a human-readable error.
+fn run_input(argv: Vec<String>) -> Result<(), String> {
+    if argv.is_empty() {
+        return Err("input command is empty".to_string());
+    }
+    let result = run_process_cancellable(&argv, &RunOptions::default(), None);
+    if result.error.is_none() && !result.timed_out && result.code == Some(0) {
+        return Ok(());
+    }
+    if let Some(error) = result.error {
+        return Err(error);
+    }
+    if result.timed_out {
+        return Err("timed out".to_string());
+    }
+    if result.stderr.is_empty() {
+        Err(format!("exit status {:?}", result.code))
+    } else {
+        Err(format!("exit status {:?}: {}", result.code, result.stderr))
     }
 }
