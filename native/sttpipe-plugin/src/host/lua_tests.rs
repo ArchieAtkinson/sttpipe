@@ -1,7 +1,7 @@
 use super::*;
 use crate::host::{
     CommandBackend, CommandProvider, InputService, LogFn, LuaHost, NiriProvider, NoneProvider,
-    WtypeBackend, ROLE_TRANSFORMER,
+    WtypeBackend, ZellijBackend, ROLE_TRANSFORMER,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -541,4 +541,123 @@ fn command_backend_appends_args() {
         .unwrap();
     assert!(ok);
     assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "-- x");
+}
+
+fn fake_zellij(dir: &Path, sessions: &str, panes: &str) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("zellij.sh");
+    let log = dir.join("zellij.log");
+    let panes_file = dir.join("panes.json");
+    std::fs::write(&panes_file, panes).unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *list-sessions*) printf '%s\\n' {sessions} ;;\n  *list-panes*) cat {} ;;\n  *) printf '%s\\n' \"$*\" >> {} ;;\nesac\n",
+            panes_file.display(),
+            log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    (script.to_string_lossy().into_owned(), log)
+}
+
+fn zellij_service(program: &str) -> Arc<InputService> {
+    let service = InputService::new("wtype");
+    service.register(Arc::new(ZellijBackend::new(program.to_string(), None)));
+    Arc::new(service)
+}
+
+const ONE_PANE: &str =
+    "[{\"id\":2,\"is_plugin\":false,\"is_focused\":true,\"is_selectable\":true,\"title\":\"hx\"}]";
+
+#[test]
+fn zellij_text_uses_paste_to_focused_pane() {
+    let dir = temp_dir("zellij-paste");
+    let (program, log) = fake_zellij(&dir, "dev", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let ok: bool = host
+        .lua()
+        .load(r#"return require("sttpipe").input.text({ backend = "zellij" }, "hello").ok"#)
+        .eval()
+        .unwrap();
+    assert!(ok);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().trim(),
+        "--session dev action paste --pane-id terminal_2 -- hello"
+    );
+}
+
+#[test]
+fn zellij_single_session_is_auto_selected() {
+    let dir = temp_dir("zellij-solo");
+    let (program, log) = fake_zellij(&dir, "solo", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let _: bool = host
+        .lua()
+        .load(r#"return require("sttpipe").input.text({ backend = "zellij" }, "hi").ok"#)
+        .eval()
+        .unwrap();
+    assert!(std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("--session solo"));
+}
+
+#[test]
+fn zellij_multiline_text_is_one_paste() {
+    let dir = temp_dir("zellij-multiline");
+    let (program, log) = fake_zellij(&dir, "dev", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let _: bool = host
+        .lua()
+        .load(r#"return require("sttpipe").input.text({ backend = "zellij" }, "a\nb").ok"#)
+        .eval()
+        .unwrap();
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(recorded.matches("action paste").count(), 1);
+    assert!(recorded.contains("a\nb"));
+    assert!(!recorded.contains("send-keys"));
+}
+
+#[test]
+fn zellij_paste_marker_is_passed_through() {
+    let dir = temp_dir("zellij-marker");
+    let (program, log) = fake_zellij(&dir, "dev", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let _: bool = host
+        .lua()
+        .load(r#"return require("sttpipe").input.text({ backend = "zellij" }, "x\27[201~y").ok"#)
+        .eval()
+        .unwrap();
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert!(recorded.contains("\u{1b}[201~"));
+}
+
+#[test]
+fn zellij_requires_session_when_ambiguous() {
+    let dir = temp_dir("zellij-ambiguous");
+    let (program, log) = fake_zellij(&dir, "\"dev\" \"other\"", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let (ok, err): (bool, Option<String>) = host
+        .lua()
+        .load(
+            r#"local r = require("sttpipe").input.text({ backend = "zellij" }, "x") return r.ok, r.error"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(!ok);
+    assert!(err.is_some_and(|e| e.contains("session")));
+    assert!(std::fs::read_to_string(&log).unwrap_or_default().is_empty());
 }

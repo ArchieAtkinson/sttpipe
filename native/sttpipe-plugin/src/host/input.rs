@@ -189,3 +189,140 @@ fn run_input(argv: Vec<String>) -> Result<(), String> {
         Err(format!("exit status {:?}: {}", result.code, result.stderr))
     }
 }
+
+/// Zellij backend: text is delivered as a bracketed paste to a specific pane
+/// (`action paste`), keys as `action send-keys`. The session comes from the
+/// target, then the backend default, then the sole session.
+pub struct ZellijBackend {
+    program: String,
+    session: Option<String>,
+}
+
+impl ZellijBackend {
+    pub fn new(program: String, session: Option<String>) -> Self {
+        Self { program, session }
+    }
+
+    fn base_argv(&self, session: &str) -> Vec<String> {
+        vec![
+            self.program.clone(),
+            "--session".to_string(),
+            session.to_string(),
+        ]
+    }
+
+    fn resolve_session(&self, target: &JsonValue) -> Result<String, String> {
+        if let Some(session) = target
+            .get("session")
+            .and_then(JsonValue::as_str)
+            .filter(|session| !session.is_empty())
+        {
+            return Ok(session.to_string());
+        }
+        if let Some(session) = &self.session {
+            return Ok(session.clone());
+        }
+        let argv = vec![
+            self.program.clone(),
+            "list-sessions".to_string(),
+            "-s".to_string(),
+        ];
+        let result = run_process_cancellable(&argv, &RunOptions::default(), None);
+        let sessions: Vec<&str> = result
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        match sessions.as_slice() {
+            [only] => Ok(only.to_string()),
+            [] => Err("no zellij session found".to_string()),
+            many => Err(format!(
+                "zellij session required: {} sessions exist",
+                many.len()
+            )),
+        }
+    }
+
+    fn resolve_pane(&self, session: &str, target: &JsonValue) -> Result<String, String> {
+        if let Some(pane) = target
+            .get("pane")
+            .and_then(JsonValue::as_str)
+            .filter(|pane| !pane.is_empty())
+        {
+            return Ok(pane.to_string());
+        }
+        let mut argv = self.base_argv(session);
+        for arg in ["action", "list-panes", "--json", "--all"] {
+            argv.push(arg.to_string());
+        }
+        let result = run_process_cancellable(&argv, &RunOptions::default(), None);
+        let panes: JsonValue = serde_json::from_str(&result.stdout)
+            .map_err(|error| format!("zellij list-panes: {error}"))?;
+        let pane = panes
+            .as_array()
+            .and_then(|panes| {
+                panes.iter().find(|pane| {
+                    pane.get("is_focused").and_then(JsonValue::as_bool) == Some(true)
+                        && pane.get("is_plugin").and_then(JsonValue::as_bool) == Some(false)
+                        && pane.get("is_selectable").and_then(JsonValue::as_bool) == Some(true)
+                })
+            })
+            .ok_or_else(|| "no focused zellij pane".to_string())?;
+        let id = pane
+            .get("id")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| "zellij pane has no id".to_string())?;
+        Ok(format!("terminal_{id}"))
+    }
+}
+
+impl InputBackend for ZellijBackend {
+    fn name(&self) -> &str {
+        "zellij"
+    }
+
+    fn text(&self, target: &JsonValue, text: &str) -> Result<(), String> {
+        let session = self.resolve_session(target)?;
+        let pane = self.resolve_pane(&session, target)?;
+        let mut argv = self.base_argv(&session);
+        for arg in ["action", "paste", "--pane-id"] {
+            argv.push(arg.to_string());
+        }
+        argv.push(pane);
+        argv.push("--".to_string());
+        argv.push(text.to_string());
+        run_input(argv)
+    }
+
+    fn key(&self, target: &JsonValue, name: &str, mods: &[String]) -> Result<(), String> {
+        let session = self.resolve_session(target)?;
+        let pane = self.resolve_pane(&session, target)?;
+        let mut argv = self.base_argv(&session);
+        for arg in ["action", "send-keys", "--pane-id"] {
+            argv.push(arg.to_string());
+        }
+        argv.push(pane);
+        argv.push(zellij_key(name, mods));
+        run_input(argv)
+    }
+}
+
+/// Maps a wtype-style key name and modifiers onto a Zellij key token.
+fn zellij_key(name: &str, mods: &[String]) -> String {
+    let base = match name {
+        "Escape" | "Esc" => "Esc",
+        "Return" | "Enter" => "Enter",
+        "BackSpace" | "Backspace" => "Backspace",
+        other => other,
+    };
+    if mods.is_empty() {
+        return base.to_string();
+    }
+    let mut parts: Vec<String> = mods
+        .iter()
+        .map(|modifier| modifier.to_lowercase())
+        .collect();
+    parts.push(base.to_string());
+    parts.join(" ")
+}

@@ -22,7 +22,7 @@ use sttpipe_toolkit::plugin::format::LuaFormatter;
 use sttpipe_toolkit::plugin::host::{
     command_argv, CommandBackend, CommandProvider, ContextProviderRef, InputService, KvStore,
     LogFn, NiriProvider, NoneProvider, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
-    WtypeBackend,
+    WtypeBackend, ZellijBackend,
 };
 use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use sttpipe_toolkit::plugin::transform::LuaTransformer;
@@ -303,6 +303,9 @@ fn build_input_service(config: &Config) -> Arc<InputService> {
             config.input.text.clone().unwrap_or_default(),
             config.input.key.clone().unwrap_or_default(),
         )));
+    }
+    if config.input.backend == "zellij" {
+        service.register(Arc::new(ZellijBackend::new("zellij".to_string(), None)));
     }
     Arc::new(service)
 }
