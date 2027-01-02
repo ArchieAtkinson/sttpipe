@@ -138,10 +138,11 @@ impl Drop for XkbKeyboard {
 struct App {
     shm: Shm,
     _layer_shell: LayerShell,
+    compositor: wl_compositor::WlCompositor,
     output_state: OutputState,
     pool: SlotPool,
     surface: wl_surface::WlSurface,
-    _layer: LayerSurface,
+    layer: LayerSurface,
     fonts: OverlayFonts,
     sections: Vec<LeaderSection>,
     layout: LeaderLayout,
@@ -163,6 +164,55 @@ struct App {
 }
 
 impl App {
+    fn current_output_size(&self) -> (i32, i32) {
+        resolve_output_size(
+            None,
+            self.output_state
+                .outputs()
+                .filter_map(|output| self.output_state.info(&output))
+                .filter_map(|info| info.logical_size)
+                .find(|(width, height)| *width > 0 && *height > 0),
+        )
+    }
+
+    fn output_scale(&self) -> u32 {
+        self.output_state
+            .outputs()
+            .filter_map(|output| self.output_state.info(&output))
+            .map(|info| info.scale_factor.max(1) as u32)
+            .max()
+            .unwrap_or(1)
+            .clamp(1, sttpipe_overlay::MAX_BUFFER_SCALE)
+    }
+
+    fn apply_layer_layout(&self, qh: &QueueHandle<Self>) {
+        self.layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        self.layer.set_size(self.width, self.height);
+        self.layer
+            .set_margin(self.layout.surface_pos.1, 0, 0, self.layout.surface_pos.0);
+        self.layer.set_exclusive_zone(0);
+        self.layer
+            .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        let region = self.compositor.create_region(qh, ());
+        region.add(0, 0, self.width as i32, self.height as i32);
+        self.layer.set_input_region(Some(&region));
+        region.destroy();
+    }
+
+    fn sync_layout(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let layout = layout_leader(&self.sections, self.current_output_size());
+        let scale = self.output_scale();
+        let changed = layout != self.layout || scale != self.scale;
+        self.layout = layout;
+        self.width = layout.surface_size.0;
+        self.height = layout.surface_size.1;
+        self.scale = scale;
+        if changed {
+            self.apply_layer_layout(qh);
+        }
+        changed
+    }
+
     fn handle_key(&mut self, key: u32) {
         self.deadline = Instant::now() + self.timeout;
         let name = match self.xkb.as_mut() {
@@ -286,17 +336,6 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
     let width = layout.surface_size.0;
     let height = layout.surface_size.1;
 
-    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
-    layer.set_size(width, height);
-    layer.set_margin(layout.surface_pos.1, 0, 0, layout.surface_pos.0);
-    layer.set_exclusive_zone(0);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-    let region = compositor.create_region(&qh, ());
-    region.add(0, 0, width as i32, height as i32);
-    layer.set_input_region(Some(&region));
-    region.destroy();
-    layer.wl_surface().commit();
-
     let pool_bytes = (width as usize).max(1)
         * (height as usize).max(1)
         * 4
@@ -309,10 +348,11 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
     let mut app = App {
         shm,
         _layer_shell: layer_shell,
+        compositor,
         output_state,
         pool,
         surface,
-        _layer: layer,
+        layer,
         fonts,
         sections,
         layout,
@@ -332,6 +372,9 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         xkb: None,
         deadline: Instant::now() + timeout,
     };
+    app.sync_layout(&qh);
+    app.apply_layer_layout(&qh);
+    app.layer.wl_surface().commit();
 
     loop {
         event_queue
@@ -525,11 +568,12 @@ impl LayerShellHandler for App {
     fn configure(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _layer: &LayerSurface,
         _configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        self.sync_layout(qh);
         self.configured = true;
         self.needs_redraw = true;
     }
@@ -543,25 +587,31 @@ impl OutputHandler for App {
     fn new_output(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.sync_layout(qh);
+        self.needs_redraw = true;
     }
 
     fn update_output(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.sync_layout(qh);
+        self.needs_redraw = true;
     }
 
     fn output_destroyed(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.sync_layout(qh);
+        self.needs_redraw = true;
     }
 }
 
