@@ -1,4 +1,5 @@
 mod cli;
+mod leader;
 mod overlay;
 
 fn main() {

@@ -35,9 +35,15 @@ I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue
 
 `command marker` allocates the next `[Mn]`, finishes the current segment, types `[Mn] `, then uses `Esc`, `Ctrl-s`, `i` to save the jumplist position and return to insert mode. The previous segment's text and tag are logged to `markers_path` (default `$XDG_STATE_HOME/sttpipe/markers.md`), one line per marker: `- [M<n>] YYYY-MM-DD HH:MM:SS [tag] — text`. Numbers continue from the highest in the file. Empty segments log `(no utterance)`.
 
-## Commands
+## Commands and keybinds
 
-`marker`, `bullet`, `numbered`, `quote`, `heading`.
+| Key | Command |
+|---|---|
+| `m` | `marker` |
+| `b` | `bullet` |
+| `n` | `numbered` |
+| `q` | `quote` |
+| `h` | `heading` |
 
 ## Configuration
 

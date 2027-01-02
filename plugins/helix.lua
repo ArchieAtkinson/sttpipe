@@ -237,6 +237,10 @@ end
 
 return {
   commands = { "jumplist", "type_marker" },
+  keybinds = {
+    { key = "j", label = "jumplist", command = "jumplist" },
+    { key = "t", label = "type marker", command = "type_marker" },
+  },
   requires = { "context", "input" },
   on_ops = on_ops,
   on_command = on_command,

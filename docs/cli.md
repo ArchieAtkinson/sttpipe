@@ -8,6 +8,7 @@ sttpipe [--config PATH] <command>
 |---|---|
 | `serve [--overlay]` | Run the daemon. `--overlay` also starts the overlay. |
 | `overlay` | Run the overlay as a standalone panel. |
+| `leader` | Open the keybind palette and run one bind. |
 | `session-toggle` | Start capture, or stop and finish the last segment. |
 | `tag <name>` | Set the tag. |
 | `output-mode <mode>` | Switch between `stream`, `segment` and `draft` while idle. |
@@ -32,6 +33,7 @@ binds {
     Mod+A { spawn "sttpipe" "session-toggle"; }
     Mod+Return { spawn "sttpipe" "command" "end-paragraph"; }
     Mod+M { spawn "sttpipe" "command" "marker"; }
+    Mod+Space { spawn "sttpipe" "leader"; }
 }
 ```
 

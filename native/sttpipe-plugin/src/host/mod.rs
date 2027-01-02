@@ -46,6 +46,7 @@ pub const CAPABILITIES: &[&str] = &[
     "tentative",
     "events",
     "requires",
+    "keybinds",
     "kv",
     "clipboard",
     "notify",

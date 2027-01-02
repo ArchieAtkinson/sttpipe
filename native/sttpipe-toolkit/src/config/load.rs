@@ -153,6 +153,7 @@ pub(super) fn default_config(env: &Env) -> Config {
         plugin_dir: config_home.join("sttpipe").join("plugins"),
         plugins: DEFAULT_PLUGINS.iter().map(|s| s.to_string()).collect(),
         hook_timeout_ms: 2000,
+        leader_timeout_ms: 2000,
         hooks: BTreeMap::new(),
         commands: CommandsConfig::default(),
         focus: FocusConfig::default(),
@@ -333,6 +334,7 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     for key in [
         "key_delay_ms",
         "hook_timeout_ms",
+        "leader_timeout_ms",
         "stt_att_right",
         "stt_feed_ms",
         "stt_left_ms",
@@ -343,6 +345,7 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
             match key {
                 "key_delay_ms" => config.key_delay_ms = value,
                 "hook_timeout_ms" => config.hook_timeout_ms = value,
+                "leader_timeout_ms" => config.leader_timeout_ms = value,
                 "stt_att_right" => config.stt_att_right = value,
                 "stt_feed_ms" => config.stt_feed_ms = value,
                 "stt_left_ms" => config.stt_left_ms = value,

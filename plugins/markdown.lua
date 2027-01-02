@@ -250,6 +250,13 @@ end
 
 return {
   commands = { "marker", "bullet", "numbered", "quote", "heading" },
+  keybinds = {
+    { key = "m", label = "marker", command = "marker" },
+    { key = "b", label = "bullet", command = "bullet" },
+    { key = "n", label = "numbered", command = "numbered" },
+    { key = "q", label = "quote", command = "quote" },
+    { key = "h", label = "heading", command = "heading" },
+  },
   format = format,
   on_event = on_event,
   on_command = on_command,

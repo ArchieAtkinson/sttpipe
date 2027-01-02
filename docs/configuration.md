@@ -38,6 +38,7 @@ The file is read once at `serve` startup. Restart after changing it.
 | `plugin_dir` | `$XDG_CONFIG_HOME/sttpipe/plugins` | User plugin override directory. |
 | `plugins` | `["dictation", "markdown", "helix", "hooks", "cues", "silence"]` | Ordered plugin list; `plugins = []` disables all. |
 | `hook_timeout_ms` | `2000` | Timeout for each hook command. |
+| `leader_timeout_ms` | `2000` | Idle-cancel timeout for the `sttpipe leader` palette (reset on each key). The initial `keybinds` query uses a fixed 2 s timeout and the final dispatched command uses a fixed 15 s timeout. |
 | `hooks` | `{}` | Event name to list of command strings. |
 | `commands` | `{}` | Optional `guard` and `phrases` overrides for `commands`. |
 | `plugin_config` | `{}` | Per-plugin settings; sections for unloaded plugins are ignored. |

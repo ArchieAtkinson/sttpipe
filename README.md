@@ -27,10 +27,11 @@ binds {
     Mod+A { spawn "sttpipe" "session-toggle"; }
     Mod+Return { spawn "sttpipe" "command" "end-paragraph"; }
     Mod+M { spawn "sttpipe" "command" "marker"; }
+    Mod+Space { spawn "sttpipe" "leader"; }
 }
 ```
 
-The starting tag is `prose`. Tags change formatting through the `markdown` plugin. All commands are in [docs/cli.md](docs/cli.md).
+`sttpipe leader` opens a palette of plugin keybinds; see [docs/leader.md](docs/leader.md). The starting tag is `prose`. Tags change formatting through the `markdown` plugin. All commands are in [docs/cli.md](docs/cli.md).
 
 ## Plugins
 
@@ -55,7 +56,8 @@ See [docs/plugins/](docs/plugins/README.md) for details.
 
 | Requirement | Needed for |
 |---|---|
-| Linux on Wayland with `wlr-layer-shell` (for example Niri) | The overlay. |
+| Linux on Wayland with `wlr-layer-shell` (for example Niri) | The overlay and the leader palette. |
+| `libxkbcommon` | Leader key handling. |
 | PipeWire (`pw-record`, `pw-play`) | Recording and cue tones. |
 | `wtype` | Typing text. |
 | A transcribe.cpp GGUF model | Transcription. |
@@ -110,6 +112,7 @@ More build details are in [docs/development.md](docs/development.md).
 | [Configuration](docs/configuration.md) | Configuration keys and model settings. |
 | [Plugins](docs/plugins/README.md) | One page per bundled plugin. |
 | [Overlay](docs/overlay.md) | The status panel. |
+| [Leader key](docs/leader.md) | The keybind palette. |
 | [Draft mode](docs/draft-mode.md) | Draft mode and its commands. |
 | [Installation](docs/installation.md) | Home Manager and systemd setup. |
 | [Troubleshooting](docs/troubleshooting.md) | Common failures and their causes. |

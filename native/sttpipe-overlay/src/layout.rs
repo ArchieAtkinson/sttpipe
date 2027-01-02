@@ -7,7 +7,7 @@ pub(crate) const HANDLE_HIT_SIZE: i32 = 24;
 pub(crate) const DRAFT_GAP: f32 = 6.0;
 const MIN_DRAFT_CARD_HEIGHT: i32 = 24;
 const ENVELOPE_PAD: f32 = 12.0;
-const OVERLAY_TOP_MARGIN: u32 = 22;
+pub(crate) const OVERLAY_TOP_MARGIN: u32 = 22;
 pub const DRAFT_MAX_WIDTH: u32 = 520;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

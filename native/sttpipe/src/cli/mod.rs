@@ -1,6 +1,7 @@
 mod args;
 mod client;
 mod daemon;
+mod keybinds;
 mod overlay_process;
 mod serve;
 
@@ -39,7 +40,7 @@ fn run_overlay(_config: &Config) -> i32 {
 }
 
 const USAGE: &str =
-    "usage: sttpipe [--config PATH] {serve [--overlay],overlay,session-toggle,tag,output-mode,command,status} ...";
+    "usage: sttpipe [--config PATH] {serve [--overlay],overlay,leader,session-toggle,tag,output-mode,command,status} ...";
 
 pub fn run(argv: Vec<String>, env: &Env) -> i32 {
     if argv.len() == 1 && (argv[0] == "--help" || argv[0] == "-h") {
@@ -64,6 +65,10 @@ pub fn run(argv: Vec<String>, env: &Env) -> i32 {
     match parsed.command {
         Command::Serve { overlay } => serve(&config, env, overlay, parsed.config.as_deref()),
         Command::Overlay => run_overlay(&config),
+        Command::Leader => match crate::leader::run(&config) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
         Command::SessionToggle => send_simple(&config, "session-toggle", Map::new()),
         Command::Status => send_simple(&config, "status", Map::new()),
         Command::Tag(name) => {

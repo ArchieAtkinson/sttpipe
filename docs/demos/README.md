@@ -8,4 +8,6 @@ Each GIF is generated from a JSON timeline in `native/sttpipe-demo/scenarios/`. 
 just demos
 ```
 
+`leader.gif` is the exception: it has no timeline, and is rendered directly by `sttpipe-demo --leader`, which draws the real overlay pill with `render_overlay` and the palette growing out of it with `render_leader` at the same 220 ms cadence the leader itself runs.
+
 This requires `ffmpeg`. Frames are rendered deterministically at fixed times, so repeated runs produce the same images.

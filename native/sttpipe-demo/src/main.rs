@@ -5,14 +5,18 @@ use std::process;
 
 use sttpipe_demo::export::{encode_with_ffmpeg, export_gif};
 use sttpipe_demo::frame::FrameRenderer;
+use sttpipe_demo::leader::export_leader_gif;
 use sttpipe_demo::scenario::Timeline;
 
 const USAGE: &str = "\
 Usage: sttpipe-demo <scenario.json> <output.gif> [--width N] [--height N]
+       sttpipe-demo --leader <output.gif>
 
 Renders a scripted demo and encodes it as a GIF with ffmpeg.
+With --leader it renders the leader palette growing out of the overlay pill.
 
 Options:
+  --leader     render the leader palette demo instead of a scenario
   --width N    override the scenario canvas width
   --height N   override the scenario canvas height
   -h, --help   show this help
@@ -30,6 +34,7 @@ struct Options {
 enum Command {
     Help,
     Run(Options),
+    Leader(PathBuf),
 }
 
 fn main() {
@@ -60,6 +65,11 @@ fn run() -> Result<(), String> {
             println!("wrote {} ({frame_count} frames)", options.output.display());
             Ok(())
         }
+        Command::Leader(output) => {
+            export_leader_gif(&output, &encode_with_ffmpeg)?;
+            println!("wrote {}", output.display());
+            Ok(())
+        }
     }
 }
 
@@ -71,10 +81,12 @@ where
     let mut positional = Vec::new();
     let mut width = None;
     let mut height = None;
+    let mut leader = false;
 
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
+            "--leader" => leader = true,
             "--width" => {
                 width = Some(parse_dimension(&mut args, "--width")?);
             }
@@ -86,6 +98,15 @@ where
             }
             _ => positional.push(PathBuf::from(argument)),
         }
+    }
+
+    if leader {
+        if positional.len() != 1 {
+            return Err(format!(
+                "--leader takes only the output GIF path\n\n{USAGE}"
+            ));
+        }
+        return Ok(Command::Leader(positional.remove(0)));
     }
 
     if positional.len() < 2 {

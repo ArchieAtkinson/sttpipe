@@ -1,4 +1,5 @@
 use crate::cli::daemon::{dispatch_request, DaemonActions, DaemonQueries};
+use crate::cli::keybinds::keybinds_reply;
 use crate::cli::overlay_process::{start_overlay, stop_overlay};
 use serde_json::{Map, Value};
 use std::fs;
@@ -28,7 +29,7 @@ use sttpipe_toolkit::plugin::host::{
     NiriProvider, NoneProvider, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
     WtypeBackend, ZellijBackend,
 };
-use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
+use sttpipe_toolkit::plugin::loader::{load_plugins, KeybindNode, LoadedPlugin};
 use sttpipe_toolkit::plugin::transform::LuaTransformer;
 use sttpipe_toolkit::server::{BroadcastSink, Broadcaster, Server};
 use sttpipe_toolkit::stream::{CoreSink, Event, Transformer};
@@ -113,6 +114,34 @@ pub(crate) fn build_plugins(loaded: Vec<LoadedPlugin>, services: &PluginServices
     (transformers, formatters, consumers)
 }
 
+pub(crate) fn collect_keybinds(loaded: &[LoadedPlugin]) -> Vec<(String, Vec<KeybindNode>)> {
+    let mut collected: Vec<(String, Vec<KeybindNode>)> = Vec::new();
+    for plugin in loaded {
+        let Some(binds) = &plugin.keybinds else {
+            continue;
+        };
+        if binds.is_empty() {
+            continue;
+        }
+        // A dual-role plugin is loaded once per role with the same declaration.
+        if collected.iter().any(|(name, _)| name == &plugin.name) {
+            continue;
+        }
+        collected.push((plugin.name.clone(), binds.clone()));
+    }
+    collected
+}
+
+pub(crate) fn answer_request<F>(keybinds: &Value, request: Value, fallback: F) -> Value
+where
+    F: FnOnce(Value) -> Value,
+{
+    if request.get("cmd").and_then(Value::as_str) == Some("keybinds") {
+        return keybinds.clone();
+    }
+    fallback(request)
+}
+
 #[cfg(not(target_os = "macos"))]
 struct BinaryCapture(PwRecordCapture);
 
@@ -173,6 +202,7 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
             display_hub.publish_display(&change.key, change.item.as_ref());
         }
     }));
+    let keybinds = keybinds_reply(&collect_keybinds(&loaded));
     let context_provider = build_context_provider(config);
     let input_service = build_input_service(&config.wtype_bin, &config.input);
     for line in startup_diagnostics(
@@ -258,8 +288,11 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
     }
 
     let handler_daemon = Arc::clone(&daemon);
-    let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> =
-        Arc::new(move |request| dispatch_request(&handler_daemon, request));
+    let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> = Arc::new(move |request| {
+        answer_request(&keybinds, request, |request| {
+            dispatch_request(&handler_daemon, request)
+        })
+    });
     let socket_path = config.socket_path.clone();
     let server = match Server::bind_with_broadcaster(&socket_path, handler, Arc::clone(&hub)) {
         Ok(server) => Arc::new(server),

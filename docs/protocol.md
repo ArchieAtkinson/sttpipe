@@ -20,7 +20,14 @@ There are two error reply shapes. Protocol-level failures (malformed JSON, unkno
 | `session-toggle` | `{"cmd":"session-toggle"}` | Status reply. |
 | `tag` | `{"cmd":"tag","tag":"<name>"}` | Status reply. An empty tag is rejected with `ok:false` and `tag must not be empty`; it leaves any active session and the current tag unchanged. |
 | `command` | `{"cmd":"command","name":"<name>","args":{...}}` | Status reply. `name` is required and non-empty; `args` is optional (`null` means `{}`, other non-objects are rejected). Toolkit commands are `session-toggle`, `tag` (`args.name`), `output_mode` (`args.mode`) and `draft.*`; other names go to plugins. |
+| `keybinds` | `{"cmd":"keybinds"}` | `{"ok":true,"plugins":[{"plugin":"<name>","binds":[<node>...]}]}`: each plugin's declared keybind nodes, in load order. Plugins with no keybinds are omitted. Nodes use `{key, label?, command?, trigger?, args?, children?}`; see [api.md](api.md#keybind-declarations). |
 | `subscribe` | `{"cmd":"subscribe","topics":["events","tokens","output","display"]}` | `{"ok":true,"topics":[...]}` acknowledgement, then stream messages. |
+
+Example `keybinds` reply:
+
+```json
+{"ok":true,"plugins":[{"plugin":"markdown","binds":[{"key":"m","label":"marker","command":"marker"},{"key":"p","label":"paragraph","children":[{"key":"e","label":"end paragraph","command":"end-paragraph"}]}]}]}
+```
 
 `draft.*` commands are `draft.accept`, `draft.discard`, `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all` and `draft.undo`; the delete commands take an optional positive `count`. Direct socket/CLI `session-toggle` is synchronous and waits for session-start event actions before replying. Plugin-triggered `session-toggle` actions use the daemon control queue (start asynchronous, stop synchronous), described in [api.md](api.md).
 

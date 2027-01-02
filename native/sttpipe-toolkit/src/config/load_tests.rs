@@ -146,6 +146,7 @@ fn defaults_without_config_file() {
         ]
     );
     assert_eq!(config.hook_timeout_ms, 2000);
+    assert_eq!(config.leader_timeout_ms, 2000);
     assert!(config.hooks.is_empty());
 }
 
@@ -330,6 +331,7 @@ fn plugin_defaults() {
         ]
     );
     assert_eq!(config.hook_timeout_ms, 2000);
+    assert_eq!(config.leader_timeout_ms, 2000);
     assert!(config.hooks.is_empty());
     let view = config.config_view(&env);
     assert_eq!(
@@ -363,6 +365,7 @@ fn plugin_and_hook_overrides() {
              plugins = [\"commands\", \"cleanup\"]\n\
              editor = \"myeditor\"\n\
              hook_timeout_ms = 500\n\
+             leader_timeout_ms = 750\n\
              [hooks]\n\
              segment_final = [\"~/bin/notify\"]\n\
              marker = [\"~/bin/mark --flag\"]\n",
@@ -374,6 +377,7 @@ fn plugin_and_hook_overrides() {
         vec!["commands".to_string(), "cleanup".to_string()]
     );
     assert_eq!(config.hook_timeout_ms, 500);
+    assert_eq!(config.leader_timeout_ms, 750);
     let mut expected = BTreeMap::new();
     expected.insert(
         "segment_final".to_string(),
@@ -523,6 +527,7 @@ fn config_view_has_all_contract_fields() {
         "plugin_dir",
         "plugins",
         "hook_timeout_ms",
+        "leader_timeout_ms",
         "hooks",
         "commands",
         "plugin_config",
@@ -541,6 +546,7 @@ fn config_view_has_all_contract_fields() {
     assert_eq!(view["player_cmd"], json!([EXPECTED_PLAYER_CMD]));
     assert_eq!(view["stt_stream_mode"], json!("cache_aware"));
     assert_eq!(view["output_mode"], json!("stream"));
+    assert_eq!(view["leader_timeout_ms"], json!(2000));
 }
 
 #[test]

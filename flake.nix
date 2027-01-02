@@ -41,7 +41,13 @@
             pkgs.cmake
             pkgs.ninja
             pkgs.pkg-config
+            pkgs.makeWrapper
           ];
+          # `sttpipe leader` dlopens libxkbcommon at runtime; put it on the
+          # wrapper's LD_LIBRARY_PATH rather than linking it at build time.
+          postInstall = ''
+            wrapProgram $out/bin/sttpipe --prefix LD_LIBRARY_PATH ${pkgs.libxkbcommon}/lib
+          '';
           # Keep these tools on PATH for the STT worker's build script, but stop
           # Nix's ninja setup hook from replacing the Rust build/install/check phases.
           dontUseNinjaBuild = true;

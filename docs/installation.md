@@ -33,7 +33,8 @@ Import the module and enable the service:
 
 | Requirement | Needed for |
 |---|---|
-| A Wayland compositor with `wlr-layer-shell` | The overlay. |
+| A Wayland compositor with `wlr-layer-shell` | The overlay and the `sttpipe leader` palette. |
+| `libxkbcommon` (`libxkbcommon.so.0`) | `sttpipe leader` key handling. The Nix package wraps `sttpipe` with it; on non-Nix installs provide the system package. |
 | PipeWire (`pw-record`, `pw-play`) on `PATH` | Recording and cue tones. Enable it separately. |
 | `wtype` | Typing. The module adds it to `home.packages`. |
 | STT model files | Transcription. |
