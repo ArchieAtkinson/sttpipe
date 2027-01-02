@@ -302,6 +302,62 @@ fn same_tag_command_does_not_hold_following_text() {
 }
 
 #[test]
+fn guard_then_block_word_emits_block_command() {
+    let cases = [
+        ("bullet", "bullet"),
+        ("bullets", "bullet"),
+        ("numbered", "numbered"),
+        ("quote", "quote"),
+        ("quotation", "quote"),
+        ("heading", "heading"),
+        ("header", "heading"),
+    ];
+    for (spoken, name) in cases {
+        let dir = temp_dir(spoken);
+        let mut parser = transformer(&dir, json!({}));
+        assert!(feed(&mut parser, "vex ", 0).tokens.is_empty());
+        let done = feed(&mut parser, &format!("{spoken}."), 0);
+        assert!(done.tokens.is_empty(), "phrase {spoken}");
+        assert_eq!(
+            done.actions,
+            vec![Action::Command {
+                name: name.to_string(),
+                args: empty_args(),
+            }],
+            "phrase {spoken}"
+        );
+    }
+}
+
+#[test]
+fn block_command_holds_following_text_even_on_same_tag() {
+    let dir = temp_dir("block-same-tag");
+    let mut parser = transformer(&dir, json!({}));
+    let bullet = |text: &str| {
+        let mut token = tok(text, 0);
+        token.tag = Some(Tag::new("bullet"));
+        token
+    };
+
+    assert!(parser.feed(bullet("vex ")).unwrap().tokens.is_empty());
+    let command = parser.feed(bullet("bullet.")).unwrap();
+    assert_eq!(
+        command.actions,
+        vec![Action::Command {
+            name: "bullet".to_string(),
+            args: empty_args(),
+        }]
+    );
+    // Unlike a same-tag switch, following words are held for the next segment.
+    assert!(parser.feed(bullet("next ")).unwrap().tokens.is_empty());
+
+    let mut next_tag = tok("More ", 1);
+    next_tag.tag = Some(Tag::new("bullet"));
+    let released = parser.feed(next_tag).unwrap();
+    assert_eq!(texts(&released), vec!["next ", "More "]);
+}
+
+#[test]
 fn punctuation_only_tokens_inside_a_match_are_dropped_with_the_command() {
     let dir = temp_dir("inside-punctuation");
     let mut parser = transformer(&dir, json!({}));

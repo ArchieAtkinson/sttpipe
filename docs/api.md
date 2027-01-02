@@ -90,7 +90,7 @@ By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silen
 | Plugin | What it does |
 |---|---|
 | `dictation` | Sets the starting tag to `prose` (session start, unless a tag was explicitly chosen while idle) and restores it after stop or an idle error; defines the `end-paragraph` command (paragraph boundary, continue in `prose`). |
-| `markdown` | Formats `thought` as `*body*` (escaping `*`) and `comment` as `<!-- body -->` (escaping `--` as `- -`); defines the `marker` command. |
+| `markdown` | Formats `thought` as `*body*` (escaping `*`), `comment` as `<!-- body -->` (escaping `--` as `- -`), and the block tags `bullet` (`- `), `numbered` (`1. `), `quote` (`> ` per line) and `heading` (`## `); defines the `marker` command and the block commands `bullet`, `numbered`, `quote` and `heading`. |
 | `helix` | Types output through the `typing` service (which wraps `wtype`), coalescing consecutive text into one invocation; handles markers and jumplist saves. |
 | `hooks` | Runs configured subprocesses for configured events (see [Hooks](#hooks)). |
 | `cues` | Plays generated cue tones for tags, markers, paragraph breaks and errors. |
@@ -128,7 +128,7 @@ Commands are named operations with a JSON object argument map. Control arrives f
 
 Every rejected built-in command (`tag`, `output_mode`, `draft.*`) emits a `command_error` event with `{ name, message }` in addition to its failure reply, so clients and the bundled `cues` plugin can react. Rejections never change session or mode state.
 
-Every other command name is a plugin command. It emits a `command` lifecycle event with `{ name, args }` at the current sample, emits an output command op (visible to socket `output` subscribers), and is delivered to consumer `on_command(name, args)` handlers that accept it (per their `commands` declaration). An unknown name still emits the event/op; with no handler it does nothing else. Bundled plugin commands include `marker` (`markdown`), `end-paragraph` (`dictation`), `jumplist` and `type_marker` (`helix`) and `cue` (`cues`, plays `args.name` as a tone); the `cues` plugin receives every plugin command and plays a cue for names mapped in `plugin_config.cues.command_cues`.
+Every other command name is a plugin command. It emits a `command` lifecycle event with `{ name, args }` at the current sample, emits an output command op (visible to socket `output` subscribers), and is delivered to consumer `on_command(name, args)` handlers that accept it (per their `commands` declaration). An unknown name still emits the event/op; with no handler it does nothing else. Bundled plugin commands include `marker` (`markdown`), `bullet`, `numbered`, `quote` and `heading` (`markdown`), `end-paragraph` (`dictation`), `jumplist` and `type_marker` (`helix`) and `cue` (`cues`, plays `args.name` as a tone); the `cues` plugin receives every plugin command and plays a cue for names mapped in `plugin_config.cues.command_cues`.
 
 The `trigger` action is different: it runs a toolkit session command directly (`tag`, `session-toggle`, `output_mode` or `draft.*`) without a `command` event/op. An empty `tag` name, an unknown `trigger` command or a rejected command (for example `output_mode` while recording) is logged and ignored.
 

@@ -73,7 +73,7 @@ overlay: build
 cmd *args: build
     {{bin}} {{args}}
 
-# Tag the current dictation mode: just tag prose|comment|thought.
+# Tag the current dictation mode: just tag prose|comment|thought|bullet|numbered|quote|heading.
 tag name: build
     {{bin}} tag {{name}}
 

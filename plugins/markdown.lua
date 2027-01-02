@@ -33,8 +33,32 @@ local function format_comment(body, final_)
   return "<!-- " .. escaped
 end
 
+-- Block tags wrap a segment as a markdown list item, quote or heading. They
+-- emit a line prefix with no closing delimiter, so the open (non-final) and
+-- final forms are identical.
+local BLOCK_TAGS = {
+  bullet = true,
+  numbered = true,
+  quote = true,
+  heading = true,
+}
+
+local function format_block(tag, body)
+  if tag == "quote" then
+    return "> " .. body:gsub("\n", "\n> ")
+  end
+  if tag == "bullet" then
+    return "- " .. body:gsub("\n", "\n  ")
+  end
+  if tag == "numbered" then
+    return "1. " .. body:gsub("\n", "\n   ")
+  end
+  -- A heading has to stay on a single line.
+  return "## " .. body:gsub("\n", " ")
+end
+
 local function format(tag, raw, final_)
-  if tag ~= "comment" and tag ~= "thought" then
+  if tag ~= "comment" and tag ~= "thought" and not BLOCK_TAGS[tag] then
     return nil
   end
   local body = trim(raw)
@@ -44,7 +68,10 @@ local function format(tag, raw, final_)
   if tag == "thought" then
     return format_thought(body, final_)
   end
-  return format_comment(body, final_)
+  if tag == "comment" then
+    return format_comment(body, final_)
+  end
+  return format_block(tag, body)
 end
 
 local markers_path = config.markers_path
@@ -160,7 +187,34 @@ local function on_event(event)
   end
 end
 
+-- Block commands start a new segment carrying the tag so each item, quote or
+-- heading lands on its own line. While idle they just set the tag.
+local function block_command(name)
+  if stopping then
+    return true
+  end
+  if state == "recording" then
+    return {
+      {
+        op = "boundary",
+        paragraph_end = true,
+        next_tag = name,
+      },
+    }
+  end
+  return {
+    {
+      op = "trigger",
+      command = "tag",
+      args = { name = name },
+    },
+  }
+end
+
 local function on_command(name, args)
+  if BLOCK_TAGS[name] then
+    return block_command(name)
+  end
   if name ~= "marker" then
     return false
   end
@@ -195,7 +249,7 @@ local function on_command(name, args)
 end
 
 return {
-  commands = { "marker" },
+  commands = { "marker", "bullet", "numbered", "quote", "heading" },
   format = format,
   on_event = on_event,
   on_command = on_command,
