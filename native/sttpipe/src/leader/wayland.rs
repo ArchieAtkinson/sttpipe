@@ -37,6 +37,7 @@ use xkbcommon_dl::{
 
 use crate::leader::keys::canonical_key_name;
 use crate::leader::model::{action_request, LeaderAction, LeaderKeymap};
+use crate::leader::{check_reply_ok, DISPATCH_TIMEOUT};
 
 struct XkbKeyboard {
     handle: &'static XkbCommon,
@@ -140,9 +141,10 @@ struct App {
     _layer_shell: LayerShell,
     compositor: wl_compositor::WlCompositor,
     output_state: OutputState,
+    surface_output: Option<wl_output::WlOutput>,
     pool: SlotPool,
     surface: wl_surface::WlSurface,
-    layer: LayerSurface,
+    layer: Option<LayerSurface>,
     fonts: OverlayFonts,
     sections: Vec<LeaderSection>,
     layout: LeaderLayout,
@@ -165,38 +167,65 @@ struct App {
 
 impl App {
     fn current_output_size(&self) -> (i32, i32) {
-        resolve_output_size(
-            None,
-            self.output_state
-                .outputs()
-                .filter_map(|output| self.output_state.info(&output))
-                .filter_map(|info| info.logical_size)
-                .find(|(width, height)| *width > 0 && *height > 0),
-        )
+        let entered = self
+            .surface_output
+            .as_ref()
+            .and_then(|output| self.output_state.info(output))
+            .and_then(|info| info.logical_size);
+        let fallback = self
+            .output_state
+            .outputs()
+            .filter_map(|output| self.output_state.info(&output))
+            .filter_map(|info| info.logical_size)
+            .find(|(width, height)| *width > 0 && *height > 0);
+        resolve_output_size(entered, fallback)
     }
 
     fn output_scale(&self) -> u32 {
-        self.output_state
+        let entered = self
+            .surface_output
+            .as_ref()
+            .and_then(|output| self.output_state.info(output))
+            .map(|info| info.scale_factor.max(1) as u32);
+        let fallback = self
+            .output_state
             .outputs()
             .filter_map(|output| self.output_state.info(&output))
             .map(|info| info.scale_factor.max(1) as u32)
             .max()
-            .unwrap_or(1)
+            .unwrap_or(1);
+        entered
+            .unwrap_or(fallback)
             .clamp(1, sttpipe_overlay::MAX_BUFFER_SCALE)
     }
 
     fn apply_layer_layout(&self, qh: &QueueHandle<Self>) {
-        self.layer.set_anchor(Anchor::TOP | Anchor::LEFT);
-        self.layer.set_size(self.width, self.height);
-        self.layer
-            .set_margin(self.layout.surface_pos.1, 0, 0, self.layout.surface_pos.0);
-        self.layer.set_exclusive_zone(0);
-        self.layer
-            .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        let Some(layer) = self.layer.as_ref() else {
+            return;
+        };
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        layer.set_size(self.width, self.height);
+        layer.set_margin(self.layout.surface_pos.1, 0, 0, self.layout.surface_pos.0);
+        layer.set_exclusive_zone(0);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         let region = self.compositor.create_region(qh, ());
         region.add(0, 0, self.width as i32, self.height as i32);
-        self.layer.set_input_region(Some(&region));
+        layer.set_input_region(Some(&region));
         region.destroy();
+    }
+
+    /// Releases the layer surface and keyboard grab so the compositor can
+    /// dismiss the palette before we block on the daemon dispatch reply.
+    fn teardown(&mut self, conn: &Connection) {
+        if let Some(keyboard) = self.keyboard.take() {
+            if keyboard.version() >= 3 {
+                keyboard.release();
+            }
+        }
+        self.xkb = None;
+        self.layer = None;
+        self.surface.destroy();
+        let _ = conn.flush();
     }
 
     fn sync_layout(&mut self, qh: &QueueHandle<Self>) -> bool {
@@ -350,9 +379,10 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         _layer_shell: layer_shell,
         compositor,
         output_state,
+        surface_output: None,
         pool,
         surface,
-        layer,
+        layer: Some(layer),
         fonts,
         sections,
         layout,
@@ -374,7 +404,7 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
     };
     app.sync_layout(&qh);
     app.apply_layer_layout(&qh);
-    app.layer.wl_surface().commit();
+    app.surface.commit();
 
     loop {
         event_queue
@@ -419,8 +449,13 @@ pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> R
         }
     }
 
-    if let Some((command, fields)) = app.pending_action.take() {
-        send_command(&app.socket_path, &command, app.timeout, fields)?;
+    let pending_action = app.pending_action.take();
+    let socket_path = app.socket_path.clone();
+    app.teardown(&conn);
+    drop(app);
+    if let Some((command, fields)) = pending_action {
+        let reply = send_command(&socket_path, &command, DISPATCH_TIMEOUT, fields)?;
+        check_reply_ok(&reply, "command failed")?;
     }
     Ok(())
 }
@@ -451,13 +486,30 @@ impl Dispatch<wl_compositor::WlCompositor, GlobalData> for App {
 
 impl Dispatch<wl_surface::WlSurface, ()> for App {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &wl_surface::WlSurface,
-        _event: wl_surface::Event,
+        event: wl_surface::Event,
         _data: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_surface::Event::Enter { output }
+                if state.surface_output.as_ref() != Some(&output) =>
+            {
+                state.surface_output = Some(output);
+                state.sync_layout(qh);
+                state.needs_redraw = true;
+            }
+            wl_surface::Event::Leave { output }
+                if state.surface_output.as_ref() == Some(&output) =>
+            {
+                state.surface_output = None;
+                state.sync_layout(qh);
+                state.needs_redraw = true;
+            }
+            _ => {}
+        }
     }
 }
 
