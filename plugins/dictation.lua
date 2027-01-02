@@ -76,6 +76,13 @@ end
 
 return {
   commands = { "end-paragraph" },
+  keybinds = {
+    { key = "enter", label = "end paragraph", command = "end-paragraph" },
+    { key = "s", label = "session toggle", trigger = "session-toggle" },
+    { key = "1", label = "prose", trigger = "tag", args = { name = "prose" } },
+    { key = "2", label = "comment", trigger = "tag", args = { name = "comment" } },
+    { key = "3", label = "thought", trigger = "tag", args = { name = "thought" } },
+  },
   on_event = on_event,
   on_command = on_command,
 }

@@ -92,3 +92,43 @@ fn empty_plugin_list_loads_no_plugins() {
     let loaded = load_plugins(&config.config_view(&env), log).unwrap();
     assert!(loaded.is_empty());
 }
+
+#[test]
+fn default_plugins_declare_the_expected_keybind_keys_without_collisions() {
+    let root = temp_dir("keybinds");
+    let env = Env::from_pairs(&[
+        ("HOME", &root.join("home").to_string_lossy()),
+        ("XDG_RUNTIME_DIR", &root.join("run").to_string_lossy()),
+        ("XDG_STATE_HOME", &root.join("state").to_string_lossy()),
+        ("XDG_CACHE_HOME", &root.join("cache").to_string_lossy()),
+    ]);
+    let config = load_config(Some(&root.join("missing.toml")), &env).unwrap();
+    let (log, logs) = capture_logs();
+    let loaded = load_plugins(&config.config_view(&env), log).unwrap();
+
+    // A plugin with several roles is loaded once per role under the same name;
+    // keep the first declaration per plugin (as collect_keybinds does).
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for plugin in &loaded {
+        if !seen.insert(plugin.name.as_str()) {
+            continue;
+        }
+        if let Some(binds) = plugin.keybinds.as_ref() {
+            keys.extend(binds.iter().map(|node| node.key.clone()));
+        }
+    }
+    keys.sort();
+
+    assert_eq!(
+        keys,
+        vec!["1", "2", "3", "b", "enter", "h", "j", "m", "n", "q", "s", "t"]
+    );
+    let unique: std::collections::BTreeSet<&String> = keys.iter().collect();
+    assert_eq!(unique.len(), keys.len(), "duplicate keys: {keys:?}");
+    assert!(
+        logs.lock().unwrap().is_empty(),
+        "logs: {:?}",
+        logs.lock().unwrap()
+    );
+}

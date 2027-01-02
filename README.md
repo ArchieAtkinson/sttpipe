@@ -95,6 +95,8 @@ Mod+Space { spawn "/path/to/sttpipe" "leader"; }
 
 The palette grabs the keyboard, opens its own layer surface, queries the daemon, and exits after dispatching the chosen bind, pressing `Escape`, or going idle for `leader_timeout_ms` (default 2000; typing resets the timer). v1 shows one navigation level: group nodes with children are displayed as submenus but are not walked into. Plugins declare their binds with the `keybinds` table described in [docs/api.md](docs/api.md#keybind-declarations).
 
+The bundled plugins ship a default palette: `dictation` binds `enter` (end paragraph), `s` (session toggle) and `1`/`2`/`3` (prose, comment and thought tags); `markdown` binds `m`, `b`, `n`, `q`, `h` (marker, bullet, numbered, quote, heading); `helix` binds `j` and `t` (jumplist, type marker). Add or override binds in `plugin_dir` copies of those plugins.
+
 ### Draft mode
 
 With `sttpipe output-mode draft` (or `output_mode = "draft"` in config), tokens still pass through transformers, tags and boundaries while you speak, but formatted output is held in a draft buffer. The overlay grows a draft card showing finalized text, corrected committed text and the tentative tail. `draft.accept` types the draft and clears it; stopping with `session-toggle` does the same. `draft.discard` drops it. `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all` (optional `count=N`) and `draft.undo` edit it from the end.
