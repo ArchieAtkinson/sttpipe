@@ -667,3 +667,87 @@ fn invalid_plugin_config_rejected() {
         assert_eq!(err.0, expected, "body: {body}");
     }
 }
+
+#[test]
+fn defaults_are_generic_and_wtype() {
+    let root = temp_dir("input-defaults");
+    let env = fixture(&root);
+    let config = load_config(Some(&root.join("missing.toml")), &env).unwrap();
+    assert_eq!(config.focus.provider, "none");
+    assert_eq!(config.focus.query, None);
+    assert_eq!(config.input.backend, "wtype");
+    assert_eq!(config.input.text, None);
+    assert_eq!(config.input.key, None);
+    assert!(config.routes.is_empty());
+}
+
+#[test]
+fn parses_focus_input_and_routes() {
+    let root = temp_dir("input-parse");
+    let env = fixture(&root);
+    let path = write_config(
+        &root,
+        "[focus]\n\
+         provider = \"niri\"\n\
+         [input]\n\
+         backend = \"zellij\"\n\
+         text = [\"my-send\", \"--\"]\n\
+         [[route]]\n\
+         when = { title = \"hx\" }\n\
+         backend = \"zellij\"\n\
+         session = \"dev\"\n",
+    );
+    let config = load_config(Some(&path), &env).unwrap();
+    assert_eq!(config.focus.provider, "niri");
+    assert_eq!(config.input.backend, "zellij");
+    assert_eq!(
+        config.input.text,
+        Some(vec!["my-send".to_string(), "--".to_string()])
+    );
+    assert_eq!(config.routes.len(), 1);
+    let route = &config.routes[0];
+    assert_eq!(route.when.get("title").map(String::as_str), Some("hx"));
+    assert_eq!(route.backend, "zellij");
+    assert_eq!(route.session.as_deref(), Some("dev"));
+    assert_eq!(route.pane, None);
+
+    let view = config.config_view(&env);
+    assert_eq!(view["focus"]["provider"], json!("niri"));
+    assert_eq!(view["input"]["backend"], json!("zellij"));
+    assert_eq!(view["routes"][0]["backend"], json!("zellij"));
+    assert_eq!(view["routes"][0]["session"], json!("dev"));
+}
+
+#[test]
+fn custom_provider_and_backend_names_are_accepted() {
+    let root = temp_dir("input-custom-names");
+    let env = fixture(&root);
+    let path = write_config(
+        &root,
+        "[focus]\nprovider = \"sway\"\n[input]\nbackend = \"tmux\"\n",
+    );
+    let config = load_config(Some(&path), &env).unwrap();
+    assert_eq!(config.focus.provider, "sway");
+    assert_eq!(config.input.backend, "tmux");
+}
+
+#[test]
+fn empty_provider_and_backend_are_rejected() {
+    let root = temp_dir("input-empty-names");
+    let env = fixture(&root);
+    let cases = [
+        (
+            "[focus]\nprovider = \"\"\n",
+            "focus.provider must not be empty",
+        ),
+        (
+            "[input]\nbackend = \"\"\n",
+            "input.backend must not be empty",
+        ),
+    ];
+    for (body, expected) in cases {
+        let path = write_config(&root, body);
+        let err = load_config(Some(&path), &env).unwrap_err();
+        assert_eq!(err.0, expected, "body: {body}");
+    }
+}

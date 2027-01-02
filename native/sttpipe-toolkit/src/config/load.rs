@@ -3,8 +3,8 @@ use super::env::xdg_dir;
 use super::env::{expand_tilde, Env};
 use super::paths::resolve_worker_bin;
 use super::{
-    CommandsConfig, Config, ConfigError, DEFAULT_MODEL_NAME, DEFAULT_OVERLAY_ITEMS,
-    DEFAULT_PLAYER_CMD, DEFAULT_PLUGINS, STREAM_MODES,
+    CommandsConfig, Config, ConfigError, FocusConfig, InputConfig, RouteConfig,
+    DEFAULT_MODEL_NAME, DEFAULT_OVERLAY_ITEMS, DEFAULT_PLAYER_CMD, DEFAULT_PLUGINS, STREAM_MODES,
 };
 use crate::dictation::OutputMode;
 use std::collections::BTreeMap;
@@ -162,6 +162,9 @@ pub(super) fn default_config(env: &Env) -> Config {
         hook_timeout_ms: 2000,
         hooks: BTreeMap::new(),
         commands: CommandsConfig::default(),
+        focus: FocusConfig::default(),
+        input: InputConfig::default(),
+        routes: Vec::new(),
         plugin_config: serde_json::Map::new(),
     }
 }
@@ -379,7 +382,93 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
     {
         config.overlay_items.push("draft".to_string());
     }
+    if let Some(value) = data.get("focus") {
+        let toml::Value::Table(table) = value else {
+            return Err(ConfigError("focus must be a table".to_string()));
+        };
+        for (key, value) in table {
+            match key.as_str() {
+                "provider" => config.focus.provider = non_empty_string(value, "focus.provider")?,
+                "query" => config.focus.query = Some(toml_string_list(value, "focus.query")?),
+                other => return Err(ConfigError(format!("unknown focus key: {other}"))),
+            }
+        }
+    }
+    if let Some(value) = data.get("input") {
+        let toml::Value::Table(table) = value else {
+            return Err(ConfigError("input must be a table".to_string()));
+        };
+        for (key, value) in table {
+            match key.as_str() {
+                "backend" => config.input.backend = non_empty_string(value, "input.backend")?,
+                "text" => config.input.text = Some(toml_string_list(value, "input.text")?),
+                "key" => config.input.key = Some(toml_string_list(value, "input.key")?),
+                other => return Err(ConfigError(format!("unknown input key: {other}"))),
+            }
+        }
+    }
+    if let Some(value) = data.get("route") {
+        let toml::Value::Array(items) = value else {
+            return Err(ConfigError("route must be an array of tables".to_string()));
+        };
+        let mut routes = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let toml::Value::Table(table) = item else {
+                return Err(ConfigError(format!("route[{index}] must be a table")));
+            };
+            let mut route = RouteConfig::default();
+            for (key, value) in table {
+                match key.as_str() {
+                    "when" => {
+                        let toml::Value::Table(when) = value else {
+                            return Err(ConfigError(format!("route[{index}].when must be a table")));
+                        };
+                        let mut matchers = BTreeMap::new();
+                        for (field, matcher) in when {
+                            let toml::Value::String(matcher) = matcher else {
+                                return Err(ConfigError(format!(
+                                    "route[{index}].when.{field} must be a string"
+                                )));
+                            };
+                            matchers.insert(field.clone(), matcher.clone());
+                        }
+                        route.when = matchers;
+                    }
+                    "backend" => route.backend = non_empty_string(value, "route.backend")?,
+                    "session" => route.session = Some(non_empty_string(value, "route.session")?),
+                    "pane" => route.pane = Some(non_empty_string(value, "route.pane")?),
+                    other => return Err(ConfigError(format!("unknown route key: {other}"))),
+                }
+            }
+            routes.push(route);
+        }
+        config.routes = routes;
+    }
     Ok(config)
+}
+
+fn non_empty_string(value: &toml::Value, label: &str) -> Result<String, ConfigError> {
+    let toml::Value::String(text) = value else {
+        return Err(ConfigError(format!("{label} must be a string")));
+    };
+    if text.is_empty() {
+        return Err(ConfigError(format!("{label} must not be empty")));
+    }
+    Ok(text.clone())
+}
+
+fn toml_string_list(value: &toml::Value, label: &str) -> Result<Vec<String>, ConfigError> {
+    let toml::Value::Array(items) = value else {
+        return Err(ConfigError(format!("{label} must be a list of strings")));
+    };
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        let toml::Value::String(text) = item else {
+            return Err(ConfigError(format!("{label} must be a list of strings")));
+        };
+        values.push(text.clone());
+    }
+    Ok(values)
 }
 
 #[cfg(test)]

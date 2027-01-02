@@ -30,6 +30,52 @@ pub struct CommandsConfig {
     pub phrases: BTreeMap<String, Vec<String>>,
 }
 
+/// Focus/context provider selection. `provider` is a preset name
+/// (`none`, `niri`, `command`) or any name a plugin registers at load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusConfig {
+    pub provider: String,
+    pub query: Option<Vec<String>>,
+}
+
+impl Default for FocusConfig {
+    fn default() -> Self {
+        Self {
+            provider: "none".to_string(),
+            query: None,
+        }
+    }
+}
+
+/// Default input backend selection. `backend` is a preset name
+/// (`wtype`, `zellij`, `command`) or any name a plugin registers at load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputConfig {
+    pub backend: String,
+    pub text: Option<Vec<String>>,
+    pub key: Option<Vec<String>>,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            backend: "wtype".to_string(),
+            text: None,
+            key: None,
+        }
+    }
+}
+
+/// One context-to-backend route. `when` maps a context field name to a
+/// regex; every entry must match for the route to apply.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RouteConfig {
+    pub when: BTreeMap<String, String>,
+    pub backend: String,
+    pub session: Option<String>,
+    pub pane: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub socket_path: PathBuf,
@@ -57,6 +103,9 @@ pub struct Config {
     pub hook_timeout_ms: i64,
     pub hooks: BTreeMap<String, Vec<String>>,
     pub commands: CommandsConfig,
+    pub focus: FocusConfig,
+    pub input: InputConfig,
+    pub routes: Vec<RouteConfig>,
     pub plugin_config: serde_json::Map<String, JsonValue>,
 }
 
@@ -91,6 +140,42 @@ impl Config {
                 .collect();
             commands.insert("phrases".to_string(), JsonValue::Object(phrases));
         }
+        let focus = {
+            let mut map = serde_json::Map::new();
+            map.insert("provider".to_string(), serde_json::json!(self.focus.provider));
+            if let Some(query) = &self.focus.query {
+                map.insert("query".to_string(), serde_json::json!(query));
+            }
+            JsonValue::Object(map)
+        };
+        let input = {
+            let mut map = serde_json::Map::new();
+            map.insert("backend".to_string(), serde_json::json!(self.input.backend));
+            if let Some(text) = &self.input.text {
+                map.insert("text".to_string(), serde_json::json!(text));
+            }
+            if let Some(key) = &self.input.key {
+                map.insert("key".to_string(), serde_json::json!(key));
+            }
+            JsonValue::Object(map)
+        };
+        let routes: Vec<JsonValue> = self
+            .routes
+            .iter()
+            .map(|route| {
+                let when: serde_json::Map<String, JsonValue> = route
+                    .when
+                    .iter()
+                    .map(|(field, matcher)| (field.clone(), serde_json::json!(matcher)))
+                    .collect();
+                serde_json::json!({
+                    "when": JsonValue::Object(when),
+                    "backend": route.backend,
+                    "session": route.session,
+                    "pane": route.pane,
+                })
+            })
+            .collect();
         serde_json::json!({
             "state_dir": state_dir(env).to_string_lossy().into_owned(),
             "socket_path": self.socket_path.to_string_lossy().into_owned(),
@@ -118,6 +203,9 @@ impl Config {
             "hook_timeout_ms": self.hook_timeout_ms,
             "hooks": hooks,
             "commands": commands,
+            "focus": focus,
+            "input": input,
+            "routes": routes,
             "plugin_config": self.plugin_config,
         })
     }
