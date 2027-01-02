@@ -1,14 +1,17 @@
-use crate::draft::{DraftRender, DRAFT_FONT_PX, DRAFT_LINE_HEIGHT, DRAFT_PADDING_TOP};
+use crate::draft::{
+    DraftRender, CURSOR_HEIGHT, CURSOR_RADIUS, CURSOR_WIDTH, DRAFT_FONT_PX, DRAFT_LINE_HEIGHT,
+    DRAFT_PADDING_TOP,
+};
 use crate::draw::items::{animated_row_offset, draw_dot, draw_inline_row, palette};
-use crate::draw::shapes::{draw_panel_frame, draw_shadow, draw_top_fade};
+use crate::draw::shapes::{draw_panel_frame, draw_shadow, draw_top_fade, fill_rounded};
 use crate::draw::text::{draw_text_clipped, OverlayFonts};
 use crate::layout::{DraftPlacement, OverlayLayout, DRAFT_MAX_WIDTH, ROW_HEIGHT};
 use crate::metrics::{
     inline_row_width, inline_state_slot_center, text_baseline, text_width, DOT_DIAMETER,
-    SIDE_PADDING,
+    SIDE_PADDING, TEXT_COLOR,
 };
 use crate::model::PanelModel;
-use tiny_skia::Pixmap;
+use tiny_skia::{Color, Pixmap};
 
 const PILL_RADIUS: f32 = ROW_HEIGHT as f32 / 2.0;
 const CARD_RADIUS: f32 = 16.0;
@@ -74,6 +77,8 @@ pub fn render_overlay(
                 (card_width - 2.0).max(0.0),
                 (card_height - 2.0).max(0.0),
             );
+            let mut cursor_x = card_x + SIDE_PADDING;
+            let mut cursor_line = 0_usize;
             for (index, line) in draft.layout.lines.iter().enumerate() {
                 let center_y =
                     card_y + DRAFT_PADDING_TOP + (index as f32 + 0.5) * DRAFT_LINE_HEIGHT;
@@ -94,6 +99,23 @@ pub fn render_overlay(
                     );
                     x += text_width(&fonts.draft, &span.text, DRAFT_FONT_PX);
                 }
+                cursor_x = x;
+                cursor_line = index;
+            }
+            if draft.cursor_visible && draft.text_alpha > 0.0 {
+                let center_y =
+                    card_y + DRAFT_PADDING_TOP + (cursor_line as f32 + 0.5) * DRAFT_LINE_HEIGHT;
+                let alpha = (255.0 * draft.text_alpha).round() as u8;
+                fill_rounded(
+                    pixmap,
+                    cursor_x,
+                    center_y - CURSOR_HEIGHT / 2.0,
+                    CURSOR_WIDTH,
+                    CURSOR_HEIGHT,
+                    CURSOR_RADIUS,
+                    Color::from_rgba8(TEXT_COLOR.0, TEXT_COLOR.1, TEXT_COLOR.2, alpha),
+                    scale,
+                );
             }
             if draft.layout.clipped && card_height > 4.0 {
                 draw_top_fade(
