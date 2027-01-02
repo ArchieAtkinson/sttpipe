@@ -20,7 +20,7 @@ Import the module and enable the service:
     enable = true;
     overlay.enable = true; # default
     settings = {
-      model_path = "~/.local/share/com.pais.handy/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf";
+      model_path = "~/.config/sttpipe/models/nemotron-speech-streaming-en-0.6b-Q8_0.gguf";
       output_mode = "stream";
     };
   };
@@ -29,14 +29,23 @@ Import the module and enable the service:
 
 `settings` is written to `~/.config/sttpipe/config.toml`. The module does not download models; place the GGUF file yourself and point `model_path` at it (or use the default path in the README). When `settings` is omitted or `null`, the module leaves `config.toml` unmanaged.
 
-## Runtime requirements and services
+## Requirements
 
-- A Wayland compositor with `wlr-layer-shell` support for the overlay.
-- PipeWire (`pw-record`, `pw-play`) on `PATH`; enable it separately.
-- `wtype`, which the module adds to `home.packages`.
-- The STT model files referenced by your configuration.
+| Requirement | Needed for |
+|---|---|
+| A Wayland compositor with `wlr-layer-shell` | The overlay. |
+| PipeWire (`pw-record`, `pw-play`) on `PATH` | Recording and cue tones. Enable it separately. |
+| `wtype` | Typing. The module adds it to `home.packages`. |
+| STT model files | Transcription. |
 
-The module creates two systemd user services bound to `graphical-session.target`: `sttpipe.service` runs `sttpipe serve`, and `sttpipe-overlay.service` runs `sttpipe overlay` when `overlay.enable` is true. The overlay is ordered after the daemon but does not require it, and shows `OFF` while the daemon starts.
+## Services
+
+| Service | Runs |
+|---|---|
+| `sttpipe.service` | `sttpipe serve` |
+| `sttpipe-overlay.service` | `sttpipe overlay`, when `overlay.enable` is true |
+
+Both services bind to `graphical-session.target`. The overlay is ordered after the daemon but does not require it, and shows `OFF` while the daemon starts.
 
 ```sh
 systemctl --user status sttpipe sttpipe-overlay
@@ -44,11 +53,11 @@ journalctl --user -u sttpipe -f
 systemctl --user restart sttpipe.service sttpipe-overlay.service
 ```
 
-Both units need the graphical session environment (`WAYLAND_DISPLAY`) because the daemon invokes `wtype`. Configuration is read at startup, so restart both units after editing `settings` or an unmanaged `config.toml`.
+Both units need the graphical session environment (`WAYLAND_DISPLAY`) because the daemon invokes `wtype`. Restart both units after editing `settings` or an unmanaged `config.toml`.
 
 ## Niri fallback
 
-On compositors that do not start `graphical-session.target`, or where `WAYLAND_DISPLAY` is missing from the systemd user manager environment, import the environment and start the units from the compositor:
+On compositors that do not start `graphical-session.target`, or where `WAYLAND_DISPLAY` is missing from the systemd user manager, import the environment and start the units from the compositor:
 
 ```sh
 systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP && systemctl --user start sttpipe.service sttpipe-overlay.service
@@ -60,4 +69,4 @@ In Niri's `config.kdl`:
 spawn-at-startup "sh" "-c" "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP && systemctl --user start sttpipe.service sttpipe-overlay.service"
 ```
 
-This is only a fallback for setups without a usable `graphical-session.target`; the default is normal Home Manager systemd user integration.
+This is only a fallback for setups without a usable `graphical-session.target`.

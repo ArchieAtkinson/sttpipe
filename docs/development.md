@@ -10,6 +10,27 @@ Set `STTPIPE_BIN` to test another build. Install the test-only Python dependenci
 
 The worker lives in `native/sttpipe-worker/`. Its protocol is newline-delimited JSON: commands `begin`, `audio` (base64 f32le), `end`, `cancel`, `shutdown`; events `ready`, `update(committed, tentative)`, `final`, `error`.
 
+## Build from source
+
+```sh
+cargo build --release -p sttpipe --manifest-path native/Cargo.toml
+cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml
+# optional Vulkan backend:
+# cargo build --release -p sttpipe-worker --manifest-path native/Cargo.toml --features vulkan
+```
+
+The Nix dev shell (`nix develop` or direnv) provides CMake, libclang, Zig and Vulkan headers for optional worker backends. Dev binaries land in `native/target/release/`; `just build`, `just worker` and `just worker-vulkan` wrap these commands, and `just build-static-musl` builds the static release binaries.
+
+`sttpipe` finds the worker on `PATH`, beside its own executable, or at `native/target/release/sttpipe-worker`. Set `stt_worker_bin` to override. At startup the worker should log `worker model ready: ... (backend=..., arch=...)`.
+
+## More developer docs
+
+- [architecture.md](architecture.md): code layout, crates and data flow.
+- [api.md](api.md): Lua plugin API reference.
+- [protocol.md](protocol.md): Unix socket protocol.
+- [design.md](design.md): design principles.
+- [demos/README.md](demos/README.md): how the rendered GIFs are made.
+
 ## Releases
 
 Pushing a tag `vX.Y.Z` matching `[workspace.package] version` in `native/Cargo.toml` publishes a GitHub Release with the static musl tarball and `SHA256SUMS`.

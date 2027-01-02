@@ -92,14 +92,14 @@ By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silen
 
 | Plugin | What it does |
 |---|---|
-| `dictation` | Sets the starting tag to `prose` (session start, unless a tag was explicitly chosen while idle) and restores it after stop or an idle error; defines the `end-paragraph` command (paragraph boundary, continue in `prose`). |
-| `markdown` | Formats `thought` as `*body*` (escaping `*`), `comment` as `<!-- body -->` (escaping `--` as `- -`), and the block tags `bullet` (`- `), `numbered` (`1. `), `quote` (`> ` per line) and `heading` (`## `); defines the `marker` command and the block commands `bullet`, `numbered`, `quote` and `heading`. |
-| `helix` | Types output through the `typing` service (which wraps `wtype`), coalescing consecutive text into one invocation; handles markers and jumplist saves. |
-| `hooks` | Runs configured subprocesses for configured events (see [Hooks](#hooks)). |
-| `cues` | Plays generated cue tones for tags, markers, paragraph breaks and errors. |
-| `silence` | Watches the gap between committed tokens via the `speech` service's last-activity sample, emits generic `silence_start` / `silence_tick` / `silence_end` events and publishes the `silence.speaking` speech light (see [Silence](#silence)). |
-| `commands` (opt-in) | Transformer that recognises deterministic spoken commands; see [README](../README.md#spoken-commands). |
-| `pause` (opt-in) | Consumer of silence events that performs one configured action per silence stretch; see [README](../README.md#pause). |
+| [`dictation`](plugins/dictation.md) | Sets the starting tag to `prose` (session start, unless a tag was explicitly chosen while idle) and restores it after stop or an idle error; defines the `end-paragraph` command (paragraph boundary, continue in `prose`). |
+| [`markdown`](plugins/markdown.md) | Formats `thought` as `*body*` (escaping `*`), `comment` as `<!-- body -->` (escaping `--` as `- -`), and the block tags `bullet` (`- `), `numbered` (`1. `), `quote` (`> ` per line) and `heading` (`## `); defines the `marker` command and the block commands `bullet`, `numbered`, `quote` and `heading`. |
+| [`helix`](plugins/helix.md) | Types output through the `typing` service (which wraps `wtype`), coalescing consecutive text into one invocation; handles markers and jumplist saves. |
+| [`hooks`](plugins/hooks.md) | Runs configured subprocesses for configured events (see [Hooks](#hooks)). |
+| [`cues`](plugins/cues.md) | Plays generated cue tones for tags, markers, paragraph breaks and errors. |
+| [`silence`](plugins/silence.md) | Watches the gap between committed tokens via the `speech` service's last-activity sample, emits generic `silence_start` / `silence_tick` / `silence_end` events and publishes the `silence.speaking` speech light (see [Silence](#silence)). |
+| [`commands`](plugins/commands.md) (opt-in) | Transformer that recognises deterministic spoken commands; see [commands](plugins/commands.md). |
+| [`pause`](plugins/pause.md) (opt-in) | Consumer of silence events that performs one configured action per silence stretch; see [pause](plugins/pause.md). |
 
 ### Display items
 
