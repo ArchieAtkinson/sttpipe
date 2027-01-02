@@ -289,6 +289,52 @@ impl ZellijBackend {
         None
     }
 
+    /// Last resort when the title doesn't identify a session: the unique live
+    /// session whose focused pane matches the route's `match`.
+    fn scan_sessions(&self, target: &JsonValue, live: &[String]) -> Option<String> {
+        let matcher = target.get("match").and_then(JsonValue::as_str)?;
+        let alternatives: Vec<&str> = matcher.split('|').filter(|part| !part.is_empty()).collect();
+        if alternatives.is_empty() {
+            return None;
+        }
+        let mut matched_sessions = Vec::new();
+        for session in live {
+            let mut argv = self.base_argv(session);
+            for arg in ["action", "list-panes", "--json", "--all"] {
+                argv.push(arg.to_string());
+            }
+            let result = run_process_cancellable(&argv, &RunOptions::default(), None);
+            let Ok(panes) = serde_json::from_str::<JsonValue>(&result.stdout) else {
+                continue;
+            };
+            let Some(pane) = panes.as_array().and_then(|panes| {
+                panes.iter().find(|pane| {
+                    pane.get("is_focused").and_then(JsonValue::as_bool) == Some(true)
+                        && pane.get("is_plugin").and_then(JsonValue::as_bool) == Some(false)
+                        && pane.get("is_selectable").and_then(JsonValue::as_bool) == Some(true)
+                })
+            }) else {
+                continue;
+            };
+            let title = pane.get("title").and_then(JsonValue::as_str).unwrap_or("");
+            let command = pane
+                .get("pane_command")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if alternatives
+                .iter()
+                .any(|alternative| title.contains(alternative) || command.contains(alternative))
+            {
+                matched_sessions.push(session.clone());
+            }
+        }
+        if matched_sessions.len() == 1 {
+            matched_sessions.pop()
+        } else {
+            None
+        }
+    }
+
     fn clear_cache(&self) {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -310,13 +356,16 @@ impl ZellijBackend {
             return Ok(cached);
         }
         let live = self.live_sessions()?;
-        let chosen = self.session_from_title(target, &live).or_else(|| {
-            if live.len() == 1 {
-                Some(live[0].clone())
-            } else {
-                None
-            }
-        });
+        let chosen = self
+            .session_from_title(target, &live)
+            .or_else(|| {
+                if live.len() == 1 {
+                    Some(live[0].clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.scan_sessions(target, &live));
         match chosen {
             Some(session) => {
                 *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());

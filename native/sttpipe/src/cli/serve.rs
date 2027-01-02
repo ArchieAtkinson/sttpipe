@@ -385,16 +385,25 @@ pub(crate) fn startup_diagnostics(
                     .map(str::trim)
                     .filter(|leading| sessions.iter().any(|session| session == leading))
                     .map(str::to_string);
-                let chosen = pinned.or(from_title).or_else(|| {
-                    if sessions.len() == 1 {
-                        Some(sessions[0].clone())
-                    } else {
-                        None
-                    }
-                });
+                let single = if sessions.len() == 1 {
+                    Some(sessions[0].clone())
+                } else {
+                    None
+                };
+                let (chosen, basis) = if let Some(session) = pinned {
+                    (Some(session), "pinned")
+                } else if let Some(session) = from_title {
+                    (Some(session), "window title")
+                } else if let Some(session) = single {
+                    (Some(session), "single live session")
+                } else if let Some(session) = diagnostic_scan_sessions(&sessions, routes) {
+                    (Some(session), "focused pane match")
+                } else {
+                    (None, "")
+                };
                 match chosen {
                     Some(session) => {
-                        lines.push(format!("detect: zellij session = {session}"));
+                        lines.push(format!("detect: zellij session = {session} ({basis})"));
                         probe_zellij_panes(&session, routes, &mut lines);
                     }
                     None if sessions.is_empty() => {
@@ -412,6 +421,63 @@ pub(crate) fn startup_diagnostics(
     }
 
     lines
+}
+
+fn diagnostic_scan_sessions(sessions: &[String], routes: &[RouteConfig]) -> Option<String> {
+    let alternatives: Vec<&str> = routes
+        .iter()
+        .filter_map(|route| route.match_.as_deref())
+        .flat_map(|matcher| matcher.split('|'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    if alternatives.is_empty() {
+        return None;
+    }
+    let mut matched = Vec::new();
+    for session in sessions {
+        let argv = vec![
+            "zellij".to_string(),
+            "--session".to_string(),
+            session.clone(),
+            "action".to_string(),
+            "list-panes".to_string(),
+            "--json".to_string(),
+            "--all".to_string(),
+        ];
+        let Some(out) = probe_output(&argv) else {
+            continue;
+        };
+        let Ok(panes) = serde_json::from_str::<serde_json::Value>(&out) else {
+            continue;
+        };
+        let Some(pane) = panes.as_array().and_then(|panes| {
+            panes.iter().find(|pane| {
+                pane.get("is_focused").and_then(serde_json::Value::as_bool) == Some(true)
+                    && pane.get("is_plugin").and_then(serde_json::Value::as_bool) == Some(false)
+            })
+        }) else {
+            continue;
+        };
+        let title = pane
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let command = pane
+            .get("pane_command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if alternatives
+            .iter()
+            .any(|alternative| title.contains(alternative) || command.contains(alternative))
+        {
+            matched.push(session.clone());
+        }
+    }
+    if matched.len() == 1 {
+        matched.pop()
+    } else {
+        None
+    }
 }
 
 fn probe_zellij_panes(session: &str, routes: &[RouteConfig], lines: &mut Vec<String>) {

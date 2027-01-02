@@ -831,3 +831,46 @@ fn zellij_auto_errors_when_title_has_no_session() {
     );
     assert!(std::fs::read_to_string(&log).unwrap_or_default().is_empty());
 }
+
+#[test]
+fn zellij_scan_finds_unique_matching_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("zellij-scan");
+    let script = dir.join("zellij.sh");
+    let log = dir.join("zellij.log");
+    let body = format!(
+        r#"#!/bin/sh
+log='{log}'
+case "$*" in
+  *list-sessions*) printf '%s\n' dev other ;;
+  *list-panes*)
+    case "$*" in
+      *"--session dev "*) printf '%s' '[{{"id":1,"is_plugin":false,"is_focused":true,"is_selectable":true,"title":"bash","pane_command":"bash"}}]' ;;
+      *) printf '%s' '[{{"id":2,"is_plugin":false,"is_focused":true,"is_selectable":true,"title":"hx","pane_command":"hx"}}]' ;;
+    esac ;;
+  *) printf '%s\n' "$*" >> "$log" ;;
+esac
+"#,
+        log = log.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&script.to_string_lossy()));
+    let ok: bool = host
+        .lua()
+        .load(
+            r#"return require("sttpipe").input.text({ backend = "zellij", match = "hx|helix", context = { title = "unrelated" } }, "hi").ok"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        recorded.contains("--session other action paste"),
+        "recorded: {recorded:?}"
+    );
+}

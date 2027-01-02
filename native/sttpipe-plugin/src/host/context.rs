@@ -88,7 +88,9 @@ impl NiriProvider {
     pub fn new(program: String) -> Self {
         let cache = Arc::new(Mutex::new(json!({ "kind": "generic" })));
         let provider = Self { program, cache };
-        *provider.cache.lock().unwrap_or_else(|e| e.into_inner()) = provider.query_focused();
+        if let Some(snapshot) = provider.query_focused() {
+            *provider.cache.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        }
         provider.spawn_event_watcher();
         provider
     }
@@ -102,16 +104,26 @@ impl NiriProvider {
         ]
     }
 
-    fn query_focused(&self) -> JsonValue {
+    /// Queries the focused window. `None` means the query itself failed (niri
+    /// absent, timed out, or unparseable output) and the caller must keep its
+    /// last good snapshot rather than clobber it with a generic context.
+    fn query_focused(&self) -> Option<JsonValue> {
         let options = RunOptions {
             stdin: None,
             timeout_ms: Some(1000),
             env: None,
         };
         let result = run_process_cancellable(&self.focused_argv(), &options, None);
+        if result.error.is_some()
+            || result.timed_out
+            || (result.code.is_some() && result.code != Some(0))
+        {
+            return None;
+        }
         match serde_json::from_str::<JsonValue>(&result.stdout) {
-            Ok(value @ JsonValue::Object(_)) => niri_context(&value),
-            _ => json!({ "kind": "generic" }),
+            Ok(JsonValue::Null) => Some(json!({ "kind": "generic" })),
+            Ok(value @ JsonValue::Object(_)) => Some(niri_context(&value)),
+            _ => None,
         }
     }
 
@@ -152,8 +164,9 @@ impl NiriProvider {
                     // niri sends many event types; only window/workspace changes
                     // move focus, so only then re-query the focused window.
                     if line.contains("Window") || line.contains("Workspace") {
-                        let snapshot = self.query_focused();
-                        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+                        if let Some(snapshot) = self.query_focused() {
+                            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+                        }
                     }
                 }
                 Err(_) => break,
