@@ -997,3 +997,39 @@ fn zellij_title_token_does_not_pick_the_wrong_session() {
         "must not paste into a guessed session"
     );
 }
+
+#[test]
+fn zellij_live_sessions_ignore_ansi_colour() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("zellij-ansi");
+    let script = dir.join("zellij.sh");
+    let log = dir.join("zellij.log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *list-sessions*) printf '\\033[32;1mempty\\033[m\\n\\033[32;1msystem\\033[m\\n' ;;\n  *list-panes*) printf '%s' '[{{\"id\":2,\"is_plugin\":false,\"is_focused\":true,\"is_selectable\":true,\"title\":\"hx\",\"pane_command\":\"hx\"}}]' ;;\n  *) printf '%s\\n' \"$*\" >> {} ;;\nesac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&script.to_string_lossy()));
+    let ok: bool = host
+        .lua()
+        .load(
+            r#"return require("sttpipe").input.text({ backend = "zellij", context = { title = "empty | x" } }, "hi").ok"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        recorded.contains("--session empty action paste"),
+        "recorded: {recorded:?}"
+    );
+    assert!(!recorded.contains('\u{1b}'), "escapes leaked: {recorded:?}");
+}

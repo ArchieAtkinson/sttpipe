@@ -201,6 +201,27 @@ fn sanitize_text(text: &str) -> String {
     text.replace("\u{1b}[200~", "").replace("\u{1b}[201~", "")
 }
 
+/// Removes ANSI CSI escape sequences (`ESC [ … final-byte`) so colourised CLI
+/// output parses as plain text. Zellij colourises `list-sessions` even when
+/// stdout is a pipe, so session names must be stripped before comparison.
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Runs one backend command, mapping failure onto a human-readable error.
 fn run_input(argv: Vec<String>) -> Result<(), String> {
     if argv.is_empty() {
@@ -258,10 +279,10 @@ impl ZellijBackend {
         Ok(result
             .stdout
             .lines()
+            .map(strip_ansi)
             .filter(|line| !line.contains("EXITED"))
-            .filter_map(|line| line.split_whitespace().next())
+            .filter_map(|line| line.split_whitespace().next().map(str::to_string))
             .filter(|name| !name.is_empty())
-            .map(str::to_string)
             .collect())
     }
 
