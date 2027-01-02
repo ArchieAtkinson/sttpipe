@@ -2,7 +2,7 @@ use super::jobs::{result_to_lua, Job, RunOptions};
 use super::process::{command_argv, run_process_cancellable};
 use super::shared::HostShared;
 use super::KvStore;
-use super::{resolve, ContextProvider, InputBackend, API_VERSION, ROLE_CONSUMER};
+use super::{resolve_guarded, ContextProvider, InputBackend, API_VERSION, ROLE_CONSUMER};
 use mlua::{Lua, LuaSerdeExt, Table, Value};
 use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
@@ -451,7 +451,13 @@ pub(super) fn build_module(
         "target",
         lua.create_function(move |lua, ()| -> mlua::Result<Value> {
             let context = target_shared.context().map_err(mlua::Error::RuntimeError)?;
-            let resolved = resolve(&routes, &default_backend, &context);
+            let accept = |descriptor: &JsonValue| -> bool {
+                match target_shared.input_service() {
+                    Some(service) => service.pane_matches(descriptor) != Some(false),
+                    None => true,
+                }
+            };
+            let resolved = resolve_guarded(&routes, &default_backend, &context, &accept);
             json_to_lua(lua, &resolved)
         })?,
     )?;

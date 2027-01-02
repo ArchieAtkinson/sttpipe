@@ -9,35 +9,57 @@
 use serde_json::Value as JsonValue;
 
 pub fn resolve(routes: &[JsonValue], default_backend: &str, context: &JsonValue) -> JsonValue {
+    resolve_guarded(routes, default_backend, context, &|_| true)
+}
+
+/// Like [`resolve`], but `accept` may veto a matched route: a route is used only
+/// when `accept` returns `true` for its descriptor, otherwise resolution moves
+/// on to the next route (or the default backend). This is how a pane `match`
+/// guard takes part in selection rather than only failing at send time.
+pub fn resolve_guarded(
+    routes: &[JsonValue],
+    default_backend: &str,
+    context: &JsonValue,
+    accept: &dyn Fn(&JsonValue) -> bool,
+) -> JsonValue {
     for route in routes {
-        if route_matches(route, context) {
-            let backend = route
-                .get("backend")
-                .and_then(JsonValue::as_str)
-                .unwrap_or(default_backend);
-            let mut descriptor = serde_json::Map::new();
-            descriptor.insert(
-                "backend".to_string(),
-                JsonValue::String(backend.to_string()),
-            );
-            descriptor.insert("kind".to_string(), JsonValue::String("target".to_string()));
-            descriptor.insert("context".to_string(), context.clone());
-            if let Some(session) = route.get("session").and_then(JsonValue::as_str) {
-                descriptor.insert(
-                    "session".to_string(),
-                    JsonValue::String(session.to_string()),
-                );
-            }
-            if let Some(pane) = route.get("pane").and_then(JsonValue::as_str) {
-                descriptor.insert("pane".to_string(), JsonValue::String(pane.to_string()));
-            }
-            if let Some(matcher) = route.get("match").and_then(JsonValue::as_str) {
-                descriptor.insert("match".to_string(), JsonValue::String(matcher.to_string()));
-            }
-            return JsonValue::Object(descriptor);
+        if !route_matches(route, context) {
+            continue;
         }
+        let descriptor = descriptor_for(route, default_backend, context);
+        if !accept(&descriptor) {
+            continue;
+        }
+        return descriptor;
     }
     serde_json::json!({ "backend": default_backend, "kind": "generic" })
+}
+
+fn descriptor_for(route: &JsonValue, default_backend: &str, context: &JsonValue) -> JsonValue {
+    let backend = route
+        .get("backend")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(default_backend);
+    let mut descriptor = serde_json::Map::new();
+    descriptor.insert(
+        "backend".to_string(),
+        JsonValue::String(backend.to_string()),
+    );
+    descriptor.insert("kind".to_string(), JsonValue::String("target".to_string()));
+    descriptor.insert("context".to_string(), context.clone());
+    if let Some(session) = route.get("session").and_then(JsonValue::as_str) {
+        descriptor.insert(
+            "session".to_string(),
+            JsonValue::String(session.to_string()),
+        );
+    }
+    if let Some(pane) = route.get("pane").and_then(JsonValue::as_str) {
+        descriptor.insert("pane".to_string(), JsonValue::String(pane.to_string()));
+    }
+    if let Some(matcher) = route.get("match").and_then(JsonValue::as_str) {
+        descriptor.insert("match".to_string(), JsonValue::String(matcher.to_string()));
+    }
+    JsonValue::Object(descriptor)
 }
 
 fn route_matches(route: &JsonValue, context: &JsonValue) -> bool {
@@ -82,5 +104,33 @@ mod tests {
         let target = resolve(&routes, "wtype", &json!({ "title": "firefox" }));
         assert_eq!(target["backend"], json!("wtype"));
         assert_eq!(target["kind"], json!("generic"));
+    }
+
+    #[test]
+    fn guard_rejection_falls_through_to_the_default_backend() {
+        let routes = vec![json!({
+            "when": { "app_id": "dev.zellij.Zellij" },
+            "backend": "zellij",
+            "match": "hx|helix"
+        })];
+        let context = json!({ "app_id": "dev.zellij.Zellij" });
+        let target = resolve_guarded(&routes, "wtype", &context, &|_| false);
+        assert_eq!(target["backend"], json!("wtype"));
+        assert_eq!(target["kind"], json!("generic"));
+    }
+
+    #[test]
+    fn guard_acceptance_keeps_the_route() {
+        let routes = vec![json!({
+            "when": { "app_id": "dev.zellij.Zellij" },
+            "backend": "zellij",
+            "match": "hx|helix"
+        })];
+        let context = json!({ "app_id": "dev.zellij.Zellij" });
+        let target = resolve_guarded(&routes, "wtype", &context, &|descriptor| {
+            descriptor["match"] == json!("hx|helix")
+        });
+        assert_eq!(target["backend"], json!("zellij"));
+        assert_eq!(target["kind"], json!("target"));
     }
 }

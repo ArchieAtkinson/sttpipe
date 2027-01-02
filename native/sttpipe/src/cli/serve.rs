@@ -402,7 +402,7 @@ pub(crate) fn startup_diagnostics(
                 match chosen {
                     Some(session) => {
                         lines.push(format!("detect: zellij session = {session} ({basis})"));
-                        probe_zellij_panes(&session, routes, &mut lines);
+                        probe_zellij_panes(&session, routes, window_pane_part(context), &mut lines);
                     }
                     None if sessions.is_empty() => {
                         lines.push("warn: no zellij session is running".to_string());
@@ -436,33 +436,10 @@ fn diagnostic_scan_sessions(
         return None;
     }
     let window_title = context.get("title").and_then(serde_json::Value::as_str);
+    let pane_part = window_pane_part(context);
     let mut matched: Vec<(String, String)> = Vec::new();
     for session in sessions {
-        let argv = vec![
-            "zellij".to_string(),
-            "--session".to_string(),
-            session.clone(),
-            "action".to_string(),
-            "list-panes".to_string(),
-            "--json".to_string(),
-            "--all".to_string(),
-        ];
-        let Some(out) = probe_output(&argv) else {
-            continue;
-        };
-        let Ok(panes) = serde_json::from_str::<serde_json::Value>(&out) else {
-            continue;
-        };
-        let Some(pane) = panes.as_array().and_then(|panes| {
-            panes.iter().find(|pane| {
-                pane.get("is_focused").and_then(serde_json::Value::as_bool) == Some(true)
-                    && pane.get("is_plugin").and_then(serde_json::Value::as_bool) == Some(false)
-                    && pane
-                        .get("is_selectable")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-            })
-        }) else {
+        let Some(pane) = focused_pane_of(session, pane_part) else {
             continue;
         };
         let title = pane
@@ -508,30 +485,13 @@ fn diagnostic_scan_sessions(
     None
 }
 
-fn probe_zellij_panes(session: &str, routes: &[RouteConfig], lines: &mut Vec<String>) {
-    let argv = vec![
-        "zellij".to_string(),
-        "--session".to_string(),
-        session.to_string(),
-        "action".to_string(),
-        "list-panes".to_string(),
-        "--json".to_string(),
-        "--all".to_string(),
-    ];
-    let Some(out) = probe_output(&argv) else {
-        lines.push("warn: `zellij ... list-panes` failed".to_string());
-        return;
-    };
-    let Ok(panes) = serde_json::from_str::<serde_json::Value>(&out) else {
-        lines.push("warn: could not parse `zellij list-panes` output".to_string());
-        return;
-    };
-    let Some(pane) = panes.as_array().and_then(|panes| {
-        panes.iter().find(|pane| {
-            pane.get("is_focused").and_then(serde_json::Value::as_bool) == Some(true)
-                && pane.get("is_plugin").and_then(serde_json::Value::as_bool) == Some(false)
-        })
-    }) else {
+fn probe_zellij_panes(
+    session: &str,
+    routes: &[RouteConfig],
+    pane_part: Option<&str>,
+    lines: &mut Vec<String>,
+) {
+    let Some(pane) = focused_pane_of(session, pane_part) else {
         lines.push("warn: no focused zellij pane".to_string());
         return;
     };
@@ -563,6 +523,95 @@ fn probe_zellij_panes(session: &str, routes: &[RouteConfig], lines: &mut Vec<Str
             ));
         }
     }
+}
+
+/// The client's focused pane of a session. Prefers the compositor's window
+/// title (`"<session> | <pane title>"`) — Zellij's per-pane `is_focused` is
+/// `true` for the focused pane of every tab and layer, so it cannot name the
+/// client's pane. Then `list-clients`, then the first focused, selectable,
+/// non-plugin pane.
+fn focused_pane_of(session: &str, pane_part: Option<&str>) -> Option<serde_json::Value> {
+    let argv = vec![
+        "zellij".to_string(),
+        "--session".to_string(),
+        session.to_string(),
+        "action".to_string(),
+        "list-panes".to_string(),
+        "--json".to_string(),
+        "--all".to_string(),
+    ];
+    let panes: serde_json::Value = serde_json::from_str(&probe_output(&argv)?).ok()?;
+    let panes = panes.as_array()?;
+    let candidates = || {
+        panes.iter().filter(|pane| {
+            pane.get("is_plugin").and_then(serde_json::Value::as_bool) == Some(false)
+        })
+    };
+    if let Some(pane_part) = pane_part {
+        if let Some(pane) = candidates().find(|pane| {
+            let title = pane
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            !title.is_empty()
+                && (title == pane_part || pane_part.contains(title) || title.contains(pane_part))
+        }) {
+            return Some(pane.clone());
+        }
+    }
+    if let Some(id) = probe_client_pane_id(session) {
+        if let Some(pane) =
+            candidates().find(|pane| pane.get("id").and_then(serde_json::Value::as_u64) == Some(id))
+        {
+            return Some(pane.clone());
+        }
+    }
+    candidates()
+        .find(|pane| {
+            pane.get("is_focused").and_then(serde_json::Value::as_bool) == Some(true)
+                && pane
+                    .get("is_selectable")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+        })
+        .cloned()
+}
+
+/// The pane title the compositor reports, from a Zellij window title of the
+/// form `"<session> | <pane title>"`. `None` when the title is empty.
+fn window_pane_part(context: &serde_json::Value) -> Option<&str> {
+    let title = context.get("title").and_then(serde_json::Value::as_str)?;
+    let part = title
+        .split_once(" | ")
+        .map(|(_, rest)| rest)
+        .unwrap_or(title)
+        .trim();
+    (!part.is_empty()).then_some(part)
+}
+
+fn probe_client_pane_id(session: &str) -> Option<u64> {
+    let argv = vec![
+        "zellij".to_string(),
+        "--session".to_string(),
+        session.to_string(),
+        "action".to_string(),
+        "list-clients".to_string(),
+    ];
+    let out = probe_output(&argv)?;
+    for line in out.lines() {
+        // "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND"
+        let Some(field) = line.split_whitespace().nth(1) else {
+            continue;
+        };
+        if let Some(id) = strip_ansi(field)
+            .strip_prefix("terminal_")
+            .and_then(|id| id.parse::<u64>().ok())
+        {
+            return Some(id);
+        }
+    }
+    None
 }
 
 fn probe_output(argv: &[String]) -> Option<String> {

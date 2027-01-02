@@ -552,7 +552,7 @@ fn fake_zellij(dir: &Path, sessions: &str, panes: &str) -> (String, PathBuf) {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n  *list-sessions*) printf '%s\\n' {sessions} ;;\n  *list-panes*) cat {} ;;\n  *) printf '%s\\n' \"$*\" >> {} ;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n  *list-sessions*) printf '%s\\n' {sessions} ;;\n  *list-panes*) cat {} ;;\n  *list-clients*) ;; \n  *) printf '%s\\n' \"$*\" >> {} ;;\nesac\n",
             panes_file.display(),
             log.display()
         ),
@@ -789,6 +789,67 @@ fn zellij_match_accepts_a_helix_pane() {
     assert!(std::fs::read_to_string(&log)
         .unwrap()
         .contains("action paste"));
+}
+
+#[test]
+fn target_falls_back_to_wtype_when_the_route_pane_does_not_match() {
+    let dir = temp_dir("target-pane-fallback");
+    let panes = "[{\"id\":2,\"is_plugin\":false,\"is_focused\":true,\"is_selectable\":true,\"title\":\"bash\",\"pane_command\":\"bash\"}]";
+    let (program, _log) = fake_zellij(&dir, "dev", panes);
+    let mut config = config_for(&dir);
+    config["input"] = json!({ "backend": "wtype" });
+    config["routes"] = json!([{
+        "when": { "app_id": "dev.zellij.Zellij" },
+        "backend": "zellij",
+        "match": "hx|helix"
+    }]);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config, logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let backend: String = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                vb.context.register("t", { snapshot = function()
+                    return { app_id = "dev.zellij.Zellij", title = "dev | bash" }
+                end })
+                return vb.target().backend
+                "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(backend, "wtype");
+}
+
+#[test]
+fn target_uses_zellij_when_the_route_pane_matches() {
+    let dir = temp_dir("target-pane-match");
+    let (program, _log) = fake_zellij(&dir, "dev", ONE_PANE);
+    let mut config = config_for(&dir);
+    config["input"] = json!({ "backend": "wtype" });
+    config["routes"] = json!([{
+        "when": { "app_id": "dev.zellij.Zellij" },
+        "backend": "zellij",
+        "match": "hx|helix"
+    }]);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config, logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let backend: String = host
+        .lua()
+        .load(
+            r#"
+                local vb = require("sttpipe")
+                vb.context.register("t", { snapshot = function()
+                    return { app_id = "dev.zellij.Zellij", title = "dev | hx" }
+                end })
+                return vb.target().backend
+                "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(backend, "zellij");
 }
 
 #[test]
@@ -1032,4 +1093,102 @@ fn zellij_live_sessions_ignore_ansi_colour() {
         "recorded: {recorded:?}"
     );
     assert!(!recorded.contains('\u{1b}'), "escapes leaked: {recorded:?}");
+}
+
+/// A Zellij whose `list-panes` reports two `is_focused` panes (one per tab):
+/// pane 1 runs fish, pane 2 runs helix. `list-clients` says the attached client
+/// is on pane 1, so the client pane must win over raw `is_focused`.
+fn two_pane_zellij(dir: &Path) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("zellij.sh");
+    let log = dir.join("zellij.log");
+    let panes = "[{\"id\":1,\"is_plugin\":false,\"is_focused\":true,\"is_selectable\":true,\"title\":\"~/empty - fish\",\"pane_command\":\"fish\",\"tab_id\":0},{\"id\":2,\"is_plugin\":false,\"is_focused\":true,\"is_selectable\":true,\"title\":\"~/notes/prose: hx free-dolly.md - hx\",\"pane_command\":\"hx\",\"tab_id\":1}]";
+    let body = format!(
+        "#!/bin/sh\ncase \"$*\" in\n  *list-sessions*) printf '%s\\n' dev ;;\n  *list-panes*) printf '%s' '{panes}' ;;\n  *list-clients*) printf 'CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\\n1 terminal_1 fish\\n' ;;\n  *) printf '%s\\n' \"$*\" >> {} ;;\nesac\n",
+        log.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    (script.to_string_lossy().into_owned(), log)
+}
+
+#[test]
+fn zellij_targets_the_client_pane_not_the_first_is_focused_pane() {
+    let dir = temp_dir("zellij-client-pane");
+    let (program, log) = two_pane_zellij(&dir);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let ok: bool = host
+        .lua()
+        .load(r#"return require("sttpipe").input.text({ backend = "zellij" }, "hi").ok"#)
+        .eval()
+        .unwrap();
+    assert!(ok);
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        recorded.contains("--pane-id terminal_1"),
+        "client pane must win over raw is_focused: {recorded:?}"
+    );
+}
+
+#[test]
+fn zellij_match_does_not_lock_onto_another_tabs_helix_pane() {
+    let dir = temp_dir("zellij-no-lock");
+    let (program, log) = two_pane_zellij(&dir);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let (ok, err): (bool, Option<String>) = host
+        .lua()
+        .load(
+            r#"local r = require("sttpipe").input.text({ backend = "zellij", match = "hx|helix" }, "x") return r.ok, r.error"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(!ok, "must not paste into the non-helix client pane");
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("does not match")),
+        "err: {err:?}"
+    );
+    assert!(
+        std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
+        "no paste should happen"
+    );
+}
+
+#[test]
+fn zellij_focused_pane_follows_the_window_title_over_is_focused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("zellij-window-title");
+    let script = dir.join("zellij.sh");
+    // Two panes both report `is_focused`, and `list-clients` points at the
+    // helix pane; only the compositor's window title names the fish pane, which
+    // must win.
+    let panes = "[{\"id\":1,\"is_plugin\":false,\"is_focused\":true,\"is_selectable\":true,\"title\":\"~/empty - fish\",\"pane_command\":\"fish\",\"tab_id\":0},{\"id\":2,\"is_plugin\":false,\"is_focused\":true,\"is_selectable\":true,\"title\":\"~/notes/prose: hx free-dolly.md - hx\",\"pane_command\":\"hx\",\"tab_id\":1}]";
+    let body = format!(
+        "#!/bin/sh\ncase \"$*\" in\n  *list-sessions*) printf '%s\\n' dev ;;\n  *list-panes*) printf '%s' '{panes}' ;;\n  *list-clients*) printf 'CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\\n1 terminal_2 hx\\n' ;;\n  *) printf '%s\\n' \"$*\" >> {} ;;\nesac\n",
+        dir.join("zellij.log").display()
+    );
+    std::fs::write(&script, body).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&script.to_string_lossy()));
+    let (ok, err): (bool, Option<String>) = host
+        .lua()
+        .load(
+            r#"local r = require("sttpipe").input.text({ backend = "zellij", match = "hx|helix", context = { title = "dev | ~/empty - fish" } }, "x") return r.ok, r.error"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(!ok, "the window title names the fish pane, not helix");
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("does not match")),
+        "err: {err:?}"
+    );
 }

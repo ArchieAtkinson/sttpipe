@@ -16,6 +16,13 @@ pub trait InputBackend: Send + Sync {
     fn text(&self, target: &JsonValue, text: &str) -> Result<(), String>;
     /// Sends one key (with optional modifiers) to `target`.
     fn key(&self, target: &JsonValue, name: &str, mods: &[String]) -> Result<(), String>;
+    /// Whether the target's focused pane satisfies its `match` guard, when the
+    /// backend can tell. `None` (the default) means "no opinion": the route
+    /// resolver keeps the route. `Some(false)` lets a route decline selection so
+    /// resolution falls through to the next route or the default backend.
+    fn pane_matches(&self, _target: &JsonValue) -> Option<bool> {
+        None
+    }
 }
 
 /// Registry of input backends plus the backend used when a target names none.
@@ -84,6 +91,12 @@ impl InputService {
         let backend = self.backend_for(target)?;
         let owned = target.cloned().unwrap_or(JsonValue::Null);
         backend.key(&owned, name, mods)
+    }
+
+    /// Asks the target's backend whether its focused pane satisfies the target's
+    /// `match` guard. `None` means the backend has no opinion.
+    pub fn pane_matches(&self, target: &JsonValue) -> Option<bool> {
+        self.backend_for(Some(target)).ok()?.pane_matches(target)
     }
 }
 
@@ -166,6 +179,21 @@ impl InputBackend for CommandBackend {
         argv.push(name.to_string());
         run_input(argv)
     }
+}
+
+/// The pane title the compositor reports, taken from a Zellij window title of
+/// the form `"<session> | <pane title>"`. `None` when the title is empty.
+fn window_pane_part(target: &JsonValue) -> Option<&str> {
+    let title = target
+        .get("context")
+        .and_then(|context| context.get("title"))
+        .and_then(JsonValue::as_str)?;
+    let part = title
+        .split_once(" | ")
+        .map(|(_, rest)| rest)
+        .unwrap_or(title)
+        .trim();
+    (!part.is_empty()).then_some(part)
 }
 
 /// When the target carries a `match`, the focused pane must look like the
@@ -329,7 +357,7 @@ impl ZellijBackend {
             .and_then(JsonValue::as_str);
         let mut candidates: Vec<(String, String)> = Vec::new();
         for session in live {
-            let Some(pane) = self.focused_pane(session) else {
+            let Some(pane) = self.focused_pane(session, target) else {
                 continue;
             };
             let title = pane.get("title").and_then(JsonValue::as_str).unwrap_or("");
@@ -372,20 +400,77 @@ impl ZellijBackend {
         None
     }
 
-    /// The focused, selectable, non-plugin pane of a session, if any.
-    fn focused_pane(&self, session: &str) -> Option<JsonValue> {
+    /// The pane the attached client is actually focused on, from
+    /// `zellij action list-clients`. Zellij's per-pane `is_focused` is `true`
+    /// for the focused pane of *each* tab and layer, so it cannot name the
+    /// client's pane; `list-clients` can.
+    fn client_pane_id(&self, session: &str) -> Option<u64> {
+        let argv = vec![
+            self.program.clone(),
+            "--session".to_string(),
+            session.to_string(),
+            "action".to_string(),
+            "list-clients".to_string(),
+        ];
+        let result = run_process_cancellable(&argv, &RunOptions::default(), None);
+        for line in result.stdout.lines() {
+            // "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND"
+            let Some(field) = line.split_whitespace().nth(1) else {
+                continue;
+            };
+            if let Some(id) = strip_ansi(field)
+                .strip_prefix("terminal_")
+                .and_then(|id| id.parse::<u64>().ok())
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// The focused, non-plugin pane of a session. Zellij's per-pane
+    /// `is_focused` is `true` for the focused pane of *every* tab and layer, so
+    /// it cannot name the client's pane; prefer the compositor's window title
+    /// (`"<session> | <pane title>"`), then the client's pane (`list-clients`),
+    /// and fall back to the first focused, selectable pane.
+    fn focused_pane(&self, session: &str, target: &JsonValue) -> Option<JsonValue> {
         let mut argv = self.base_argv(session);
         for arg in ["action", "list-panes", "--json", "--all"] {
             argv.push(arg.to_string());
         }
         let result = run_process_cancellable(&argv, &RunOptions::default(), None);
         let panes: JsonValue = serde_json::from_str(&result.stdout).ok()?;
-        panes
-            .as_array()?
-            .iter()
+        let panes = panes.as_array()?;
+        let candidates = || {
+            panes
+                .iter()
+                .filter(|pane| pane.get("is_plugin").and_then(JsonValue::as_bool) == Some(false))
+        };
+        if let Some(pane_part) = window_pane_part(target) {
+            if let Some(pane) = candidates().find(|pane| {
+                let title = pane
+                    .get("title")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .trim();
+                !title.is_empty()
+                    && (title == pane_part
+                        || pane_part.contains(title)
+                        || title.contains(pane_part))
+            }) {
+                return Some(pane.clone());
+            }
+        }
+        if let Some(id) = self.client_pane_id(session) {
+            if let Some(pane) =
+                candidates().find(|pane| pane.get("id").and_then(JsonValue::as_u64) == Some(id))
+            {
+                return Some(pane.clone());
+            }
+        }
+        candidates()
             .find(|pane| {
                 pane.get("is_focused").and_then(JsonValue::as_bool) == Some(true)
-                    && pane.get("is_plugin").and_then(JsonValue::as_bool) == Some(false)
                     && pane.get("is_selectable").and_then(JsonValue::as_bool) == Some(true)
             })
             .cloned()
@@ -457,24 +542,10 @@ impl ZellijBackend {
         {
             return Ok(pane.to_string());
         }
-        let mut argv = self.base_argv(session);
-        for arg in ["action", "list-panes", "--json", "--all"] {
-            argv.push(arg.to_string());
-        }
-        let result = run_process_cancellable(&argv, &RunOptions::default(), None);
-        let panes: JsonValue = serde_json::from_str(&result.stdout)
-            .map_err(|error| format!("zellij list-panes: {error}"))?;
-        let pane = panes
-            .as_array()
-            .and_then(|panes| {
-                panes.iter().find(|pane| {
-                    pane.get("is_focused").and_then(JsonValue::as_bool) == Some(true)
-                        && pane.get("is_plugin").and_then(JsonValue::as_bool) == Some(false)
-                        && pane.get("is_selectable").and_then(JsonValue::as_bool) == Some(true)
-                })
-            })
+        let pane = self
+            .focused_pane(session, target)
             .ok_or_else(|| "no focused zellij pane".to_string())?;
-        check_pane_match(target, pane)?;
+        check_pane_match(target, &pane)?;
         let id = pane
             .get("id")
             .and_then(JsonValue::as_u64)
@@ -523,6 +594,13 @@ impl InputBackend for ZellijBackend {
             self.clear_cache();
         }
         result
+    }
+
+    fn pane_matches(&self, target: &JsonValue) -> Option<bool> {
+        target.get("match").and_then(JsonValue::as_str)?;
+        let session = self.resolve_session(target).ok()?;
+        let pane = self.focused_pane(&session, target)?;
+        Some(check_pane_match(target, &pane).is_ok())
     }
 }
 
