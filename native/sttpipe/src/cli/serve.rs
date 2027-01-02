@@ -12,7 +12,9 @@ use sttpipe_core::capture::Capture;
 #[cfg(not(target_os = "macos"))]
 use sttpipe_core::capture::{AudioFrame, PwRecordCapture};
 use sttpipe_core::stt::SttProcess;
-use sttpipe_toolkit::config::{resolve_worker_bin, state_dir, Config, Env, InputConfig};
+use sttpipe_toolkit::config::{
+    resolve_worker_bin, state_dir, Config, Env, InputConfig, RouteConfig,
+};
 use sttpipe_toolkit::dictation::Daemon;
 use sttpipe_toolkit::display::DisplayStore;
 use sttpipe_toolkit::formatting::{Formatter, FormatterChain};
@@ -162,6 +164,16 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
     }));
     let context_provider = build_context_provider(config);
     let input_service = build_input_service(&config.wtype_bin, &config.input);
+    for line in startup_diagnostics(
+        &config.focus.provider,
+        config.focus.query.as_ref(),
+        &config.input.backend,
+        &input_service.names(),
+        &config.routes,
+        &context_provider.snapshot(),
+    ) {
+        log(&line);
+    }
     let (transformers, formatters, consumers) = build_plugins(
         loaded,
         actions.clone(),
@@ -305,4 +317,158 @@ pub(crate) fn build_input_service(wtype_bin: &str, input: &InputConfig) -> Arc<I
     )));
     service.register(Arc::new(ZellijBackend::new("zellij".to_string(), None)));
     Arc::new(service)
+}
+
+/// Startup diagnostics: the resolved focus/input/route configuration plus a
+/// one-shot probe of focus and Zellij detection, so a misconfiguration is
+/// visible in the daemon log instead of only surfacing on the first op.
+pub(crate) fn startup_diagnostics(
+    focus_provider: &str,
+    focus_query: Option<&Vec<String>>,
+    input_backend: &str,
+    input_names: &[String],
+    routes: &[RouteConfig],
+    context: &serde_json::Value,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!("config: focus provider = {focus_provider}"));
+    if let Some(query) = focus_query {
+        lines.push(format!("config: focus query = {query:?}"));
+    }
+    lines.push(format!(
+        "config: input default backend = {input_backend} (registered: {})",
+        input_names.join(", ")
+    ));
+    lines.push(format!("config: {} route(s)", routes.len()));
+    for (index, route) in routes.iter().enumerate() {
+        lines.push(format!(
+            "config: route[{index}] when={:?} backend={} session={:?} pane={:?} match={:?}",
+            route.when, route.backend, route.session, route.pane, route.match_
+        ));
+    }
+
+    lines.push(format!("detect: context = {context}"));
+    let has_app = context
+        .get("app_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|app| !app.is_empty());
+    if focus_provider != "none" && !has_app {
+        lines.push(format!(
+            "warn: focus provider {focus_provider:?} returned no focused window (compositor not running, or its query command is not on PATH?)"
+        ));
+    }
+
+    let uses_zellij =
+        input_backend == "zellij" || routes.iter().any(|route| route.backend == "zellij");
+    if uses_zellij {
+        match probe_output(&[
+            "zellij".to_string(),
+            "list-sessions".to_string(),
+            "-s".to_string(),
+        ]) {
+            Some(out) => {
+                let sessions: Vec<String> = out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                lines.push(format!("detect: zellij sessions = {sessions:?}"));
+                let pinned = routes.iter().find_map(|route| route.session.clone());
+                let chosen = pinned.or_else(|| {
+                    if sessions.len() == 1 {
+                        Some(sessions[0].clone())
+                    } else {
+                        None
+                    }
+                });
+                match chosen {
+                    Some(session) => {
+                        lines.push(format!("detect: zellij session = {session}"));
+                        probe_zellij_panes(&session, routes, &mut lines);
+                    }
+                    None if sessions.is_empty() => {
+                        lines.push("warn: no zellij session is running".to_string());
+                    }
+                    None => lines.push(
+                        "warn: several zellij sessions; pin `session` on the route".to_string(),
+                    ),
+                }
+            }
+            None => {
+                lines.push("warn: `zellij list-sessions` failed (is zellij installed?)".to_string())
+            }
+        }
+    }
+
+    lines
+}
+
+fn probe_zellij_panes(session: &str, routes: &[RouteConfig], lines: &mut Vec<String>) {
+    let argv = vec![
+        "zellij".to_string(),
+        "--session".to_string(),
+        session.to_string(),
+        "action".to_string(),
+        "list-panes".to_string(),
+        "--json".to_string(),
+        "--all".to_string(),
+    ];
+    let Some(out) = probe_output(&argv) else {
+        lines.push("warn: `zellij ... list-panes` failed".to_string());
+        return;
+    };
+    let Ok(panes) = serde_json::from_str::<serde_json::Value>(&out) else {
+        lines.push("warn: could not parse `zellij list-panes` output".to_string());
+        return;
+    };
+    let Some(pane) = panes.as_array().and_then(|panes| {
+        panes.iter().find(|pane| {
+            pane.get("is_focused").and_then(serde_json::Value::as_bool) == Some(true)
+                && pane.get("is_plugin").and_then(serde_json::Value::as_bool) == Some(false)
+        })
+    }) else {
+        lines.push("warn: no focused zellij pane".to_string());
+        return;
+    };
+    let title = pane
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let command = pane
+        .get("pane_command")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let id = pane
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .map(|id| format!("terminal_{id}"))
+        .unwrap_or_default();
+    lines.push(format!(
+        "detect: focused zellij pane = {id} title={title:?} command={command:?}"
+    ));
+    for (index, route) in routes.iter().enumerate() {
+        if let Some(matcher) = &route.match_ {
+            let matched = matcher
+                .split('|')
+                .filter(|part| !part.is_empty())
+                .any(|alternative| title.contains(alternative) || command.contains(alternative));
+            lines.push(format!(
+                "detect: route[{index}] match {matcher:?} -> {}",
+                if matched { "ok" } else { "no match" }
+            ));
+        }
+    }
+}
+
+fn probe_output(argv: &[String]) -> Option<String> {
+    let (program, args) = argv.split_first()?;
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }

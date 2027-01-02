@@ -1,6 +1,7 @@
 # Troubleshooting
 
 - **Daemon status.** `sttpipe serve` logs to stderr; `sttpipe status` prints state and tag over the socket. Check `socket_path` and that `serve` is running.
+- **Startup diagnostics.** On `serve`, sttpipe logs the resolved `focus` provider and query, the default `input` backend and the registered backends, every `[[route]]`, and a one-shot detection probe: the current context snapshot, the Zellij sessions, the focused pane's `title`/`pane_command`, and each route's `match` result (`ok`/`no match`). Confirm config loaded and detection works there before diagnosing any single session.
 - **Worker or model errors.** Look for `worker model ready: ...` at startup. A wrong model path or GGUF conversion causes a worker error and an error event/tone.
 - **No text is typed.** Check that `helix` is in `plugins`, `wtype` is available (`wtype_bin`), Helix is focused in insert mode, and `output_mode` is not `"draft"` (switch back with `sttpipe output-mode stream`). A `wtype` failure ends the session with a plugin error.
 - **Routed targets (focus/context).** With `[focus] provider = "niri"` and a matching `[[route]]`, committed text is pasted into the target pane instead of typed with `wtype`. If nothing is pasted, check that `niri msg --json focused-window` reports the expected window, that a route's `when` matcher matches a context field, and that the chosen `backend` is registered. `focus.provider = "none"` (and no routes) reproduces the pre-existing `wtype` behaviour.

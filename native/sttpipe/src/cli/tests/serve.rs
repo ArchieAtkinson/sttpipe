@@ -226,3 +226,29 @@ fn input_service_registers_all_builtin_backends() {
         );
     }
 }
+
+#[test]
+fn startup_diagnostics_reports_config_and_context() {
+    use sttpipe_toolkit::config::RouteConfig;
+    let routes = vec![RouteConfig {
+        when: [("app_id".to_string(), "foot".to_string())]
+            .into_iter()
+            .collect(),
+        backend: "zellij".to_string(),
+        session: Some("dev".to_string()),
+        pane: None,
+        match_: Some("hx|helix".to_string()),
+    }];
+    let lines = crate::cli::serve::startup_diagnostics(
+        "niri",
+        None,
+        "wtype",
+        &["wtype".to_string(), "zellij".to_string()],
+        &routes,
+        &serde_json::json!({ "kind": "generic" }),
+    );
+    let text = lines.join("\n");
+    assert!(text.contains("focus provider = niri"), "{text}");
+    assert!(text.contains("route[0]"), "{text}");
+    assert!(text.contains("returned no focused window"), "{text}");
+}
