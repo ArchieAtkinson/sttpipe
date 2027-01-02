@@ -2,8 +2,8 @@ use crate::draw::shapes::draw_panel_frame;
 use crate::draw::text::{draw_text_clipped, OverlayFonts};
 use crate::layout::ROW_HEIGHT;
 use crate::leader::{
-    key_column_width, LeaderLayout, LeaderSection, KEY_LABEL_GAP, PALETTE_PADDING, PALETTE_RADIUS,
-    SUBMENU_MARKER,
+    key_column_width, row_label_text, LeaderLayout, LeaderSection, KEY_LABEL_GAP, PALETTE_PADDING,
+    PALETTE_RADIUS,
 };
 use crate::metrics::{text_baseline, LABEL_FONT_PX, MUTED_TEXT_COLOR, TEXT_COLOR};
 use tiny_skia::Pixmap;
@@ -62,11 +62,7 @@ pub fn render_leader(
                 scale,
                 Some(clip),
             );
-            let label = if row.submenu {
-                format!("{}{}", row.label, SUBMENU_MARKER)
-            } else {
-                row.label.clone()
-            };
+            let label = row_label_text(row);
             draw_text_clipped(
                 pixmap,
                 &fonts.ui,

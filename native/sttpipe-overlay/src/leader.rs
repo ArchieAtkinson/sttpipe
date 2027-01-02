@@ -25,11 +25,21 @@ pub struct LeaderLayout {
     pub surface_pos: (i32, i32),
 }
 
-/// Coarse text advance estimate used for layout sizing, since the layout is
-/// computed without font access. Matches the renderer's font closely enough
-/// for panel bounds; the renderer clips text to the panel.
+/// Conservative text advance estimate used for layout sizing, since the
+/// layout is computed without font access. Wider than the real Inter advance
+/// for every character class so glyphs are not clipped at the panel edge.
+fn char_advance_em(ch: char) -> f32 {
+    match ch {
+        ' ' => 0.35,
+        'm' | 'w' | 'M' | 'W' => 1.1,
+        ch if ch.is_ascii_lowercase() => 0.8,
+        ch if ch.is_ascii_uppercase() || ch.is_ascii_digit() => 0.9,
+        _ => 1.0,
+    }
+}
+
 pub(crate) fn estimated_text_width(text: &str, px: f32) -> f32 {
-    text.chars().count() as f32 * px * 0.62
+    text.chars().map(char_advance_em).sum::<f32>() * px
 }
 
 pub(crate) fn key_column_width(sections: &[LeaderSection]) -> f32 {
@@ -40,7 +50,7 @@ pub(crate) fn key_column_width(sections: &[LeaderSection]) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
-fn row_label_text(row: &LeaderRow) -> String {
+pub(crate) fn row_label_text(row: &LeaderRow) -> String {
     if row.submenu {
         format!("{}{}", row.label, SUBMENU_MARKER)
     } else {
@@ -189,6 +199,40 @@ mod tests {
         assert_eq!(
             layout.surface_pos.0,
             (output.0 - layout.surface_size.0 as i32) / 2
+        );
+    }
+
+    #[test]
+    fn width_estimate_is_never_narrower_than_real_font_width() {
+        let fonts = crate::draw::OverlayFonts::load().unwrap();
+        let samples = [
+            "file",
+            "git",
+            "a much longer label",
+            "WWWWWWWWWW",
+            "THE QUICK BROWN FOX",
+            "Leader Keys 123",
+            "key: value",
+            "▸",
+            "file ▸",
+            "mwmwmw",
+            "iIl1.,:;",
+            "UPPER lower 09",
+        ];
+        for text in samples {
+            let estimated = estimated_text_width(text, LABEL_FONT_PX);
+            let real = crate::metrics::text_width(&fonts.ui, text, LABEL_FONT_PX);
+            assert!(
+                estimated >= real,
+                "estimate {estimated} narrower than real {real} for {text:?}"
+            );
+        }
+        let wide_key = "W";
+        let estimated_key = estimated_text_width(wide_key, LABEL_FONT_PX);
+        let real_key = crate::metrics::text_width(&fonts.ui, wide_key, LABEL_FONT_PX);
+        assert!(
+            estimated_key >= real_key,
+            "wide key estimate {estimated_key} narrower than real {real_key}"
         );
     }
 }
