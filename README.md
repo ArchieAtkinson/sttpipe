@@ -130,7 +130,7 @@ The plugin API, action and event names, display items and failure rules are in [
 
 ## Install
 
-Runtime requirements: Linux on Wayland with a compositor that supports `wlr-layer-shell` (for example Niri), PipeWire (`pw-record`, `pw-play`), and `wtype`. The default plugins type into Helix in a terminal; no Helix config changes are needed. The overlay also needs layer-shell.
+Runtime requirements: Linux on Wayland with a compositor that supports `wlr-layer-shell` (for example Niri), PipeWire (`pw-record`, `pw-play`), and `wtype`. The default plugins type into Helix in a terminal; no Helix config changes are needed. A repo-local [`.helix/config.toml`](.helix/config.toml) additionally provides optional leader-key commands (`Space v …`) for driving tags, markdown blocks, markers and dictation by hand from inside Helix. The overlay also needs layer-shell.
 
 ### Model
 

@@ -1,0 +1,27 @@
+# Project-local Helix config for sttpipe dictation.
+#
+# These bindings live under Helix's leader key (Space) then `v` ("voice"), and
+# drive the sttpipe daemon through its CLI. They are a convenience for driving
+# tags, block markup and dictation by hand from inside Helix; the routed
+# bracketed-paste path needs no keybinds at all.
+#
+# Requirements: `sttpipe` on PATH and the daemon running (`sttpipe serve`).
+# The submenu merges with Helix's built-in Space menu, so the default pickers
+# (`Space f`, `Space b`, `Space /`, …) keep working.
+
+[keys.normal.space.v]
+# --- dictation plugin ---
+s = ":sh sttpipe session-toggle"          # start / stop dictation
+e = ":sh sttpipe command end-paragraph"   # end the paragraph, continue in prose
+p = ":sh sttpipe tag prose"               # plain body text (default)
+# --- tags ---
+c = ":sh sttpipe tag comment"             # <!-- ... -->
+t = ":sh sttpipe tag thought"             # *...*
+# --- markdown plugin block commands ---
+b = ":sh sttpipe command bullet"          # - item
+n = ":sh sttpipe command numbered"        # 1. item
+q = ":sh sttpipe command quote"           # > line
+h = ":sh sttpipe command heading"         # ## heading
+# --- marker / jumplist ---
+m = ":sh sttpipe command marker"          # insert next [Mn] and log the segment
+j = ":sh sttpipe command jumplist"        # save the jumplist position
