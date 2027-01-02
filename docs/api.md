@@ -86,7 +86,7 @@ Every node must have exactly one of `command`, `trigger` or `children`. Duplicat
 
 ### Capability requirements
 
-A plugin table may include `requires = { "name", ... }`, a contiguous list of non-empty capability names. Each name must be a host feature flag (`status`, `timeline`, `send`, `role`, `display`, `tick`, `token`, `tentative`, `events`, `requires`) or a daemon service (`kv`, `clipboard`, `notify`, `timer`, `speech`, `typing`). Every name is checked at load against the capability set the daemon advertises: an unknown name fails plugin loading (the plugin is logged and skipped), so a capability from a newer or older daemon fails loudly instead of running inert. The daemon wires every service above, so a `requires` entry names a real capability in normal operation. A missing `requires` means no requirement.
+A plugin table may include `requires = { "name", ... }`, a contiguous list of non-empty capability names. Each name must be a host feature flag (`status`, `timeline`, `send`, `role`, `display`, `tick`, `token`, `tentative`, `events`, `requires`, `keybinds`) or a daemon service (`kv`, `clipboard`, `notify`, `timer`, `speech`, `typing`). Every name is checked at load against the capability set the daemon advertises: an unknown name fails plugin loading (the plugin is logged and skipped), so a capability from a newer or older daemon fails loudly instead of running inert. The daemon wires every service above, so a `requires` entry names a real capability in normal operation. A missing `requires` means no requirement.
 
 ### Plugin settings
 

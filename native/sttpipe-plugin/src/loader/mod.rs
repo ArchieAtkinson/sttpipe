@@ -575,6 +575,27 @@ mod tests {
     }
 
     #[test]
+    fn keybinds_requires_capability_is_accepted() {
+        let dir = temp_dir("requires-keybinds");
+        let (log, logs) = capture_logs();
+        write_plugin(
+            &dir,
+            "leader",
+            r#"
+            return {
+              requires = { "keybinds" },
+              keybinds = { { key = "m", command = "marker" } },
+              on_event = function() end,
+            }
+            "#,
+        );
+        let loaded = load_plugins(&config_for(&dir, &["leader"]), log).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "leader");
+        assert!(logs.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn unknown_requires_fails_loading_and_is_skipped() {
         let dir = temp_dir("requires-unknown");
         let (log, logs) = capture_logs();
