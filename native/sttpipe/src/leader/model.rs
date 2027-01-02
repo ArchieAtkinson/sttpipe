@@ -7,8 +7,14 @@ use crate::leader::keys::canonical_key_name;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaderAction {
-    Command { name: String, args: Map<String, Value> },
-    Trigger { name: String, args: Map<String, Value> },
+    Command {
+        name: String,
+        args: Map<String, Value>,
+    },
+    Trigger {
+        name: String,
+        args: Map<String, Value>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,31 +82,28 @@ pub fn parse_keymap(reply: &Value) -> LeaderKeymap {
                 continue;
             }
 
-            let (label_default, action) = if let Some(command) =
-                node.get("command").and_then(Value::as_str)
-            {
-                (
-                    command.to_string(),
-                    LeaderAction::Command {
-                        name: command.to_string(),
-                        args: node_args(node),
-                    },
-                )
-            } else if let Some(trigger) = node.get("trigger").and_then(Value::as_str) {
-                (
-                    trigger.to_string(),
-                    LeaderAction::Trigger {
-                        name: trigger.to_string(),
-                        args: node_args(node),
-                    },
-                )
-            } else {
-                continue;
-            };
+            let (label_default, action) =
+                if let Some(command) = node.get("command").and_then(Value::as_str) {
+                    (
+                        command.to_string(),
+                        LeaderAction::Command {
+                            name: command.to_string(),
+                            args: node_args(node),
+                        },
+                    )
+                } else if let Some(trigger) = node.get("trigger").and_then(Value::as_str) {
+                    (
+                        trigger.to_string(),
+                        LeaderAction::Trigger {
+                            name: trigger.to_string(),
+                            args: node_args(node),
+                        },
+                    )
+                } else {
+                    continue;
+                };
 
-            let label = declared_label
-                .map(str::to_string)
-                .unwrap_or(label_default);
+            let label = declared_label.map(str::to_string).unwrap_or(label_default);
             let duplicate = !seen_keys.insert(key.clone());
             rows.push(LeaderRow {
                 key: key.clone(),
