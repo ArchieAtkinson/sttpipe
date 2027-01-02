@@ -9,7 +9,7 @@ Normative contract for Lua plugins, plugin-emitted events, plugin settings, disp
 | Name | Contract |
 |---|---|
 | `api_version` | Integer contract version (`2`). |
-| `features` | Table of capability flags: `status`, `timeline`, `send`, `role`, `display`, `tick`, `token`, `tentative`, `events` and `requires` are all `true`. |
+| `features` | Table of capability flags: `status`, `timeline`, `send`, `role`, `display`, `tick`, `token`, `tentative`, `events`, `requires` and `keybinds` are all `true`. |
 | `role` | Read-only role name of the current VM: `"formatter"`, `"transformer"` or `"consumer"`; `nil` only for unsplit test loaders. Set before callbacks run. |
 | `config` | Read-only deep proxy of the configuration JSON view, including `plugin_config`, `plugins`, `hooks` and `commands`. |
 | `json.encode` / `json.decode` | JSON conversion; JSON `null` becomes `nil` in Lua and `nil` table fields are omitted on encode. |
@@ -68,6 +68,21 @@ A plugin table may include `commands = { "name", ... }`, a contiguous list of no
 ### Event declarations
 
 A plugin table may include `events = { "name", ... }`, a contiguous list of non-empty event names. It applies to consumer dispatch: a consumer that declares `events` receives only those event names in `on_event`; a consumer without a declaration receives every event. Malformed declarations fail plugin loading (the plugin is logged and skipped).
+
+### Keybind declarations
+
+A plugin table may include `keybinds = { ... }`, a contiguous list of node tables. The host exposes the declarations through the `keybinds` socket query, and the `sttpipe leader` client renders and dispatches them. Malformed declarations fail plugin loading (the plugin is logged and skipped).
+
+| Field | Contract |
+|---|---|
+| `key` | Required non-empty string. The leader matches canonical lowercase ASCII letters/digits and `enter`, `space` and `tab` (`Return` normalises to `enter`); `escape` is reserved and cannot be bound. Other key names are ignored by the leader. |
+| `label` | Optional string. Defaults to the command or trigger name for a leaf, or the key for a group. |
+| `command` | Non-empty plugin command name. Mutually exclusive with `trigger` and `children`. |
+| `trigger` | Non-empty toolkit command name (`session-toggle`, `tag`, `output_mode` or `draft.*`), run directly without a plugin `command` event. Mutually exclusive with `command` and `children`. |
+| `children` | Contiguous list of child node tables (a group/submenu). Mutually exclusive with `command` and `trigger`. |
+| `args` | Optional JSON-serializable Lua table passed with `command` or `trigger`. |
+
+Every node must have exactly one of `command`, `trigger` or `children`. Duplicate keys within one node list fail loading. When different plugins declare the same key, the leader keeps the first binding and logs the duplicate.
 
 ### Capability requirements
 

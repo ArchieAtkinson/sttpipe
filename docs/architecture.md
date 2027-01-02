@@ -61,7 +61,7 @@ Everything else is plugin policy: formatting wrappers, the default `prose` tag a
 - **Daemon services:** capabilities every plugin can call by name without depending on another plugin — `kv` (namespaced, persisted state), `clipboard`, `notify`, `timer`, `speech` and `typing`. Plugins cooperate through events, commands and the shared `kv` namespace, never by plugin identity.
 - **Bundled plugin configuration:** `plugins`, `plugin_dir`, top-level `[hooks]` and `[commands]`, and per-plugin `[plugin_config.<plugin>]` sections.
 - **Socket protocol v2:** Unix socket control/query requests and `subscribe` streams for events, tokens and output ops. See [protocol.md](protocol.md).
-- **CLI and overlay:** `serve [--overlay]`, `overlay`, `session-toggle`, `tag <name>`, `command <name> [key=value ...]`, `status`, plus `overlay_items`.
+- **CLI and overlay:** `serve [--overlay]`, `overlay`, `leader`, `session-toggle`, `tag <name>`, `command <name> [key=value ...]`, `status`, plus `overlay_items`. The leader opens its own short-lived layer surface, queries `keybinds`, dispatches one bind and exits, independent of the persistent overlay.
 
 ## Constraints and non-goals
 

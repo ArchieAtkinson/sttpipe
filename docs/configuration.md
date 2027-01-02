@@ -35,6 +35,7 @@ For Parakeet Unified, set `stt_stream_mode = "buffered"` and `model_path = "~/.l
 | `plugin_dir` | `$XDG_CONFIG_HOME/sttpipe/plugins` | User plugin override directory. |
 | `plugins` | `["dictation", "markdown", "helix", "hooks", "cues", "silence"]` | Ordered plugin list; `plugins = []` disables all. |
 | `hook_timeout_ms` | `2000` | Timeout for each hook command. |
+| `leader_timeout_ms` | `2000` | Timeout for the `sttpipe leader` keybinds query and dispatched command, and idle timeout for the leader palette (reset on each key). |
 | `hooks` | `{}` | Event name to list of command strings. |
 | `commands` | `{}` | Optional `guard` and `phrases` overrides for `commands`. |
 | `plugin_config` | `{}` | Per-plugin settings; sections for unloaded plugins are ignored. |

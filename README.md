@@ -85,6 +85,16 @@ sttpipe overlay           # standalone panel
 
 The overlay is a small always-on-top panel at the top centre of the output. It has no keyboard focus, pointer input passes through, and it shows `OFF` when the daemon is unreachable. Default items are `state` (recording dot plus `REC`/`IDLE`/`OFF`), `tag`, and `silence.speaking`, an activity light. Dictation works without it. If the overlay cannot start, `serve --overlay` logs it and dictation continues. Items are configured with `overlay_items`.
 
+### Leader key
+
+`sttpipe leader` opens a short-lived palette that lists the keybinds declared by loaded plugins, grouped by plugin, and runs the chosen bind. Bind it in your compositor like any other command; it is never required by the persistent overlay. For Niri:
+
+```kdl
+Mod+Space { spawn "/path/to/sttpipe" "leader"; }
+```
+
+The palette grabs the keyboard, opens its own layer surface, queries the daemon, and exits after dispatching the chosen bind, pressing `Escape`, or going idle for `leader_timeout_ms` (default 2000; typing resets the timer). v1 shows one navigation level: group nodes with children are displayed as submenus but are not walked into. Plugins declare their binds with the `keybinds` table described in [docs/api.md](docs/api.md#keybind-declarations).
+
 ### Draft mode
 
 With `sttpipe output-mode draft` (or `output_mode = "draft"` in config), tokens still pass through transformers, tags and boundaries while you speak, but formatted output is held in a draft buffer. The overlay grows a draft card showing finalized text, corrected committed text and the tentative tail. `draft.accept` types the draft and clears it; stopping with `session-toggle` does the same. `draft.discard` drops it. `draft.delete_word`, `draft.delete_sentence`, `draft.delete_char`, `draft.delete_paragraph`, `draft.delete_segment`, `draft.delete_all` (optional `count=N`) and `draft.undo` edit it from the end.
@@ -100,6 +110,7 @@ sttpipe [--config PATH] <command>
 
 serve [--overlay]                 # run the daemon
 overlay                           # run the standalone status panel
+leader                            # open the keybind leader palette and run one bind
 session-toggle                    # start capture / stop, finish the last segment, go idle
 tag <name>                        # set any non-empty tag
 output-mode <mode>                # switch output mode live: stream, segment or draft
