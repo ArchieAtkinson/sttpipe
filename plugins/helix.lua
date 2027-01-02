@@ -72,36 +72,63 @@ end
 -- for generic targets (which selects the default backend, `wtype`). The first
 -- failure is fatal: it is logged and raised with `vb.fail`, and every later
 -- batch is dropped.
+local function send_step(step, target)
+  local result
+  if step.kind == "key" then
+    result = vb.input.key(target, step.name, step.mods)
+  else
+    result = vb.input.text(target, step.text)
+  end
+  local ok = type(result) == "table" and result.ok == true
+  if not ok then
+    failed = true
+    local detail = type(result) == "table" and result.error or "input is not available"
+    local message = "input failed: " .. tostring(detail)
+    vb.log(message)
+    vb.fail(message)
+    return false
+  end
+  return true
+end
+
+-- Sends each step through the `input` service, sleeping `key_delay_ms` between
+-- invocations. `target` is the resolved target table for routed targets, or nil
+-- for generic targets (which selects the default backend, `wtype`).
+--
+-- Before the first text paste on a routed target, `Escape` then `i` guarantee
+-- insert mode: Helix pastes at the cursor in insert mode (the cursor advances,
+-- so chunks append in order), but pastes before the selection in normal mode
+-- (the cursor stays put, which reverses streamed chunks). `Escape` is a no-op
+-- in normal mode and leaves the cursor in place. The first failure is fatal: it
+-- is logged and raised with `vb.fail`, and every later batch is dropped.
 local function execute(steps, target)
   if failed then
     return false
   end
+  local routed = target ~= nil
   local pending = {}
   for _, step in ipairs(steps) do
     if step.kind == "key" or (step.text ~= nil and step.text ~= "") then
       table.insert(pending, step)
     end
   end
-  for index, step in ipairs(pending) do
-    if failed then
+  local ensured = false
+  local count = #pending
+  for index = 1, count do
+    local step = pending[index]
+    if routed and not ensured and step.kind ~= "key" then
+      ensured = true
+      if not send_step(key_step("Escape"), target) then
+        return false
+      end
+      if not send_step(key_step("i"), target) then
+        return false
+      end
+    end
+    if not send_step(step, target) then
       return false
     end
-    local result
-    if step.kind == "key" then
-      result = vb.input.key(target, step.name, step.mods)
-    else
-      result = vb.input.text(target, step.text)
-    end
-    local ok = type(result) == "table" and result.ok == true
-    if not ok then
-      failed = true
-      local detail = type(result) == "table" and result.error or "input is not available"
-      local message = "input failed: " .. tostring(detail)
-      vb.log(message)
-      vb.fail(message)
-      return false
-    end
-    if index < #pending then
+    if index < count then
       vb.sleep(delay_s)
     end
   end

@@ -493,5 +493,10 @@ fn helix_pastes_routed_target_as_one_paste() {
     });
     assert!(dispatcher.drain(Duration::from_secs(5)));
     dispatcher.close();
-    assert_eq!(fs::read_to_string(&log).unwrap().trim(), "-- hi~there");
+    let recorded = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        recorded.lines().collect::<Vec<_>>(),
+        vec!["key Escape", "key i", "-- hi~there"],
+        "recorded: {recorded:?}"
+    );
 }
