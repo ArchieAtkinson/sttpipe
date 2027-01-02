@@ -21,6 +21,7 @@ pub fn resolve(routes: &[JsonValue], default_backend: &str, context: &JsonValue)
                 JsonValue::String(backend.to_string()),
             );
             descriptor.insert("kind".to_string(), JsonValue::String("target".to_string()));
+            descriptor.insert("context".to_string(), context.clone());
             if let Some(session) = route.get("session").and_then(JsonValue::as_str) {
                 descriptor.insert(
                     "session".to_string(),

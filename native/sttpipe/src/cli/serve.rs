@@ -374,8 +374,18 @@ pub(crate) fn startup_diagnostics(
                     .map(str::to_string)
                     .collect();
                 lines.push(format!("detect: zellij sessions = {sessions:?}"));
-                let pinned = routes.iter().find_map(|route| route.session.clone());
-                let chosen = pinned.or_else(|| {
+                let pinned = routes
+                    .iter()
+                    .find_map(|route| route.session.clone())
+                    .filter(|session| session != "auto");
+                let from_title = context
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|title| title.split(" | ").next())
+                    .map(str::trim)
+                    .filter(|leading| sessions.iter().any(|session| session == leading))
+                    .map(str::to_string);
+                let chosen = pinned.or(from_title).or_else(|| {
                     if sessions.len() == 1 {
                         Some(sessions[0].clone())
                     } else {

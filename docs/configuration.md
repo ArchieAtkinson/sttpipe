@@ -19,7 +19,7 @@ For Parakeet Unified, set `stt_stream_mode = "buffered"` and `model_path = "~/.l
 | `key_delay_ms` | `25` | Delay between `wtype` steps. |
 | `focus` | `{ provider = "none" }` | Context provider: `none`, `niri`, `command` (with `query = [...]`), or a registered plugin name. |
 | `input` | `{ backend = "wtype" }` | Default input backend: `wtype`, `zellij`, `command` (with `text`/`key` command lists), or a registered plugin name. |
-| `route` | `[]` | Array of `{ when = { field = "substring" }, backend, session?, pane? }` mapping the current context to an input backend. |
+| `route` | `[]` | Array of `{ when = { field = "substring" }, backend, session?, pane?, match? }` mapping the current context to an input backend. `session` defaults to `"auto"`: the leading segment of the Zellij window title (`"<session> | …"`), else the single live session. |
 | `player_cmd` | `["pw-play"]` | Command prefix for cue tones. |
 | `cue_dir` | `$XDG_CACHE_HOME/sttpipe/cues` | Generated WAV cache for cues. |
 | `markers_path` | `$XDG_STATE_HOME/sttpipe/markers.md` | Marker log written by `markdown`. |

@@ -6,7 +6,7 @@
 use super::{run_process_cancellable, RunOptions};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// A destination for text and key input.
 pub trait InputBackend: Send + Sync {
@@ -229,11 +229,16 @@ fn run_input(argv: Vec<String>) -> Result<(), String> {
 pub struct ZellijBackend {
     program: String,
     session: Option<String>,
+    cache: Mutex<Option<String>>,
 }
 
 impl ZellijBackend {
     pub fn new(program: String, session: Option<String>) -> Self {
-        Self { program, session }
+        Self {
+            program,
+            session,
+            cache: Mutex::new(None),
+        }
     }
 
     fn base_argv(&self, session: &str) -> Vec<String> {
@@ -244,35 +249,83 @@ impl ZellijBackend {
         ]
     }
 
+    fn live_sessions(&self) -> Result<Vec<String>, String> {
+        let argv = vec![self.program.clone(), "list-sessions".to_string()];
+        let result = run_process_cancellable(&argv, &RunOptions::default(), None);
+        Ok(result
+            .stdout
+            .lines()
+            .filter(|line| !line.contains("EXITED"))
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Zellij sets the outer window title to `"<session> | <pane title>"`; the
+    /// leading segment before the first `" | "` is the session name. Falls back
+    /// to a live session name appearing as a standalone token in the title.
+    fn session_from_title(&self, target: &JsonValue, live: &[String]) -> Option<String> {
+        let title = target
+            .get("context")
+            .and_then(|context| context.get("title"))
+            .and_then(JsonValue::as_str)?;
+        if let Some(leading) = title.split(" | ").next().map(str::trim) {
+            if live.iter().any(|session| session == leading) {
+                return Some(leading.to_string());
+            }
+        }
+        let mut matches: Vec<&String> = live
+            .iter()
+            .filter(|session| {
+                title
+                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '-' || ch == '_'))
+                    .any(|token| token == session.as_str())
+            })
+            .collect();
+        if matches.len() == 1 {
+            return matches.pop().cloned();
+        }
+        None
+    }
+
+    fn clear_cache(&self) {
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn resolve_session(&self, target: &JsonValue) -> Result<String, String> {
         if let Some(session) = target
             .get("session")
             .and_then(JsonValue::as_str)
-            .filter(|session| !session.is_empty())
+            .filter(|session| !session.is_empty() && *session != "auto")
         {
             return Ok(session.to_string());
         }
         if let Some(session) = &self.session {
-            return Ok(session.clone());
+            if session != "auto" {
+                return Ok(session.clone());
+            }
         }
-        let argv = vec![
-            self.program.clone(),
-            "list-sessions".to_string(),
-            "-s".to_string(),
-        ];
-        let result = run_process_cancellable(&argv, &RunOptions::default(), None);
-        let sessions: Vec<&str> = result
-            .stdout
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
-        match sessions.as_slice() {
-            [only] => Ok(only.to_string()),
-            [] => Err("no zellij session found".to_string()),
-            many => Err(format!(
-                "zellij session required: {} sessions exist",
-                many.len()
+        if let Some(cached) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(cached);
+        }
+        let live = self.live_sessions()?;
+        let chosen = self.session_from_title(target, &live).or_else(|| {
+            if live.len() == 1 {
+                Some(live[0].clone())
+            } else {
+                None
+            }
+        });
+        match chosen {
+            Some(session) => {
+                *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
+                Ok(session)
+            }
+            None if live.is_empty() => Err("no zellij session found".to_string()),
+            None => Err(format!(
+                "could not determine zellij session from the focused window title ({} sessions live); set `session` on the route",
+                live.len()
             )),
         }
     }
@@ -317,28 +370,40 @@ impl InputBackend for ZellijBackend {
     }
 
     fn text(&self, target: &JsonValue, text: &str) -> Result<(), String> {
-        let session = self.resolve_session(target)?;
-        let pane = self.resolve_pane(&session, target)?;
-        let mut argv = self.base_argv(&session);
-        for arg in ["action", "paste", "--pane-id"] {
-            argv.push(arg.to_string());
+        let result = (|| {
+            let session = self.resolve_session(target)?;
+            let pane = self.resolve_pane(&session, target)?;
+            let mut argv = self.base_argv(&session);
+            for arg in ["action", "paste", "--pane-id"] {
+                argv.push(arg.to_string());
+            }
+            argv.push(pane);
+            argv.push("--".to_string());
+            argv.push(sanitize_text(text));
+            run_input(argv)
+        })();
+        if result.is_err() {
+            self.clear_cache();
         }
-        argv.push(pane);
-        argv.push("--".to_string());
-        argv.push(sanitize_text(text));
-        run_input(argv)
+        result
     }
 
     fn key(&self, target: &JsonValue, name: &str, mods: &[String]) -> Result<(), String> {
-        let session = self.resolve_session(target)?;
-        let pane = self.resolve_pane(&session, target)?;
-        let mut argv = self.base_argv(&session);
-        for arg in ["action", "send-keys", "--pane-id"] {
-            argv.push(arg.to_string());
+        let result = (|| {
+            let session = self.resolve_session(target)?;
+            let pane = self.resolve_pane(&session, target)?;
+            let mut argv = self.base_argv(&session);
+            for arg in ["action", "send-keys", "--pane-id"] {
+                argv.push(arg.to_string());
+            }
+            argv.push(pane);
+            argv.push(zellij_key(name, mods));
+            run_input(argv)
+        })();
+        if result.is_err() {
+            self.clear_cache();
         }
-        argv.push(pane);
-        argv.push(zellij_key(name, mods));
-        run_input(argv)
+        result
     }
 }
 

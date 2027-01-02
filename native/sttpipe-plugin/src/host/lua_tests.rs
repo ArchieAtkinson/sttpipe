@@ -790,3 +790,44 @@ fn zellij_match_accepts_a_helix_pane() {
         .unwrap()
         .contains("action paste"));
 }
+
+#[test]
+fn zellij_auto_resolves_session_from_window_title() {
+    let dir = temp_dir("zellij-auto-title");
+    let (program, log) = fake_zellij(&dir, "\"dev\" \"other\"", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let ok: bool = host
+        .lua()
+        .load(
+            r#"return require("sttpipe").input.text({ backend = "zellij", context = { title = "dev | hx main.rs" } }, "hi").ok"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert!(recorded.contains("--session dev"), "recorded: {recorded:?}");
+}
+
+#[test]
+fn zellij_auto_errors_when_title_has_no_session() {
+    let dir = temp_dir("zellij-auto-nomatch");
+    let (program, log) = fake_zellij(&dir, "\"dev\" \"other\"", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let (ok, err): (bool, Option<String>) = host
+        .lua()
+        .load(
+            r#"local r = require("sttpipe").input.text({ backend = "zellij", context = { title = "unrelated title" } }, "hi") return r.ok, r.error"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(!ok);
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("session")),
+        "err: {err:?}"
+    );
+    assert!(std::fs::read_to_string(&log).unwrap_or_default().is_empty());
+}
