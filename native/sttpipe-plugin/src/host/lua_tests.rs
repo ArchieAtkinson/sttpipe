@@ -247,6 +247,19 @@ fn host_module_exposes_version_features_and_role() {
 }
 
 #[test]
+fn host_module_exposes_keybinds_feature() {
+    let dir = temp_dir("keybinds-feature");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    let keybinds: bool = host
+        .lua()
+        .load(r#"return require("sttpipe").features.keybinds == true"#)
+        .eval()
+        .unwrap();
+    assert!(keybinds);
+}
+
+#[test]
 fn host_display_publish_validates_and_namespaces_items() {
     let dir = temp_dir("display");
     let (log, _) = capture_logs();

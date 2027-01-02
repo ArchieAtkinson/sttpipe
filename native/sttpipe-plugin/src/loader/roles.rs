@@ -1,3 +1,4 @@
+use super::keybinds::KeybindNode;
 use crate::host::{LuaHost, ROLE_CONSUMER, ROLE_FORMATTER, ROLE_TRANSFORMER};
 use mlua::{Table, Value};
 
@@ -15,6 +16,7 @@ pub struct LoadedPlugin {
     pub commands: Option<Vec<String>>,
     pub events: Option<Vec<String>>,
     pub requires: Option<Vec<String>>,
+    pub keybinds: Option<Vec<KeybindNode>>,
     pub host: LuaHost,
 }
 

@@ -1,7 +1,9 @@
+mod keybinds;
 mod roles;
 mod source;
 mod validate;
 
+pub use keybinds::{parse_keybinds, KeybindAction, KeybindNode};
 pub use roles::{LoadedPlugin, PluginRoles};
 pub use source::{embedded_source, resolve_source};
 
@@ -36,6 +38,7 @@ struct EvaluatedPlugin {
     commands: Option<Vec<String>>,
     events: Option<Vec<String>>,
     requires: Option<Vec<String>>,
+    keybinds: Option<Vec<KeybindNode>>,
 }
 
 fn evaluate_plugin(
@@ -55,6 +58,7 @@ fn evaluate_plugin(
     let events = parse_events(&table).map_err(LoadError::Plugin)?;
     let requires = parse_requires(&table).map_err(LoadError::Plugin)?;
     validate_requires(requires.as_deref())?;
+    let keybinds = parse_keybinds(&table).map_err(LoadError::Plugin)?;
     Ok(EvaluatedPlugin {
         host,
         table,
@@ -62,6 +66,7 @@ fn evaluate_plugin(
         commands,
         events,
         requires,
+        keybinds,
     })
 }
 
@@ -102,6 +107,7 @@ pub fn load_plugin(config: &JsonValue, name: &str, log: LogFn) -> Result<LoadedP
         commands: evaluated.commands,
         events: evaluated.events,
         requires: evaluated.requires,
+        keybinds: evaluated.keybinds,
         host: evaluated.host,
     })
 }
@@ -193,6 +199,7 @@ pub fn load_plugins(config: &JsonValue, log: LogFn) -> Result<Vec<LoadedPlugin>,
                 commands: first.commands,
                 events: first.events,
                 requires: first.requires,
+                keybinds: first.keybinds,
                 host: first.host,
             });
             continue;
@@ -239,6 +246,7 @@ pub fn load_plugins(config: &JsonValue, log: LogFn) -> Result<Vec<LoadedPlugin>,
                 commands: evaluated.commands,
                 events: evaluated.events,
                 requires: evaluated.requires,
+                keybinds: evaluated.keybinds,
                 host: evaluated.host,
             });
         }
@@ -609,6 +617,32 @@ mod tests {
     }
 
     #[test]
+    fn malformed_keybinds_declaration_fails_loading_and_is_skipped() {
+        let dir = temp_dir("keybinds-malformed");
+        let (log, logs) = capture_logs();
+        write_plugin(
+            &dir,
+            "badkeybinds",
+            r#"
+            return {
+              keybinds = {
+                { key = "m", command = "a" },
+                { key = "m", command = "b" },
+              },
+              on_command = function() end,
+            }
+            "#,
+        );
+        let loaded = load_plugins(&config_for(&dir, &["badkeybinds"]), log).unwrap();
+        assert!(loaded.is_empty());
+        let logs = logs.lock().unwrap();
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("plugin badkeybinds failed:")
+                && line.contains("duplicate key")));
+    }
+
+    #[test]
     fn v2_contract_fixture_loads() {
         let dir = temp_dir("v2-contract");
         let (log, _) = capture_logs();
@@ -621,6 +655,12 @@ mod tests {
               commands = { "contract-cmd" },
               events = { "session_start", "kv_change" },
               requires = { "kv", "tentative", "display" },
+              keybinds = {
+                { key = "k", label = "contract", command = "contract-cmd" },
+                { key = "p", label = "paragraph", children = {
+                    { key = "e", label = "end paragraph", command = "end-paragraph" },
+                } },
+              },
               validate = function(config)
                 assert(vb.api_version == 2)
                 assert(vb.features.tentative == true)
@@ -660,6 +700,10 @@ mod tests {
                 ])
             );
             assert_eq!(plugin.commands, Some(vec!["contract-cmd".to_string()]));
+            let keybinds = plugin.keybinds.as_ref().unwrap();
+            assert_eq!(keybinds.len(), 2);
+            assert_eq!(keybinds[0].key, "k");
+            assert_eq!(keybinds[1].children.as_ref().unwrap().len(), 1);
         }
     }
 }

@@ -32,6 +32,7 @@ pub(super) fn build_module(
     features.set("tentative", true)?;
     features.set("events", true)?;
     features.set("requires", true)?;
+    features.set("keybinds", true)?;
     module.set("features", features)?;
     module.set("config", Value::Table(config_table.clone()))?;
 
