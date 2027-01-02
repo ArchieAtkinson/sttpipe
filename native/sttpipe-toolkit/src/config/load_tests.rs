@@ -66,16 +66,15 @@ fn expected_model_path(root: &Path) -> PathBuf {
         root.join("home")
             .join("Library")
             .join("Application Support")
-            .join("com.pais.handy")
+            .join("sttpipe")
             .join("models")
             .join(DEFAULT_MODEL_NAME)
     }
     #[cfg(not(target_os = "macos"))]
     {
         root.join("home")
-            .join(".local")
-            .join("share")
-            .join("com.pais.handy")
+            .join(".config")
+            .join("sttpipe")
             .join("models")
             .join(DEFAULT_MODEL_NAME)
     }

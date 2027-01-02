@@ -89,7 +89,6 @@ const DEFAULT_WTYPE_BIN: &str = "wtype";
 struct PlatformDirs {
     state_home: PathBuf,
     cache_home: PathBuf,
-    data_home: PathBuf,
     config_home: PathBuf,
 }
 
@@ -98,7 +97,6 @@ fn platform_dirs(env: &Env, home: &Path) -> PlatformDirs {
     PlatformDirs {
         state_home: xdg_dir(env, "XDG_STATE_HOME", home.join(".local").join("state")),
         cache_home: xdg_dir(env, "XDG_CACHE_HOME", home.join(".cache")),
-        data_home: xdg_dir(env, "XDG_DATA_HOME", home.join(".local").join("share")),
         config_home: xdg_dir(env, "XDG_CONFIG_HOME", home.join(".config")),
     }
 }
@@ -109,7 +107,6 @@ fn platform_dirs(_env: &Env, home: &Path) -> PlatformDirs {
     PlatformDirs {
         state_home: app_support.clone(),
         cache_home: home.join("Library").join("Caches"),
-        data_home: app_support.clone(),
         config_home: app_support,
     }
 }
@@ -127,7 +124,6 @@ pub(super) fn default_config(env: &Env) -> Config {
     let PlatformDirs {
         state_home,
         cache_home,
-        data_home,
         config_home,
     } = platform_dirs(env, &home);
     Config {
@@ -140,10 +136,7 @@ pub(super) fn default_config(env: &Env) -> Config {
         capture_bin: "pw-record".to_string(),
         capture_target: None,
         stt_worker_bin: resolve_worker_bin("sttpipe-worker"),
-        model_path: data_home
-            .join("com.pais.handy")
-            .join("models")
-            .join(DEFAULT_MODEL_NAME),
+        model_path: config_home.join("sttpipe").join("models").join(DEFAULT_MODEL_NAME),
         stt_stream_mode: "cache_aware".to_string(),
         stt_att_right: 6,
         stt_feed_ms: 160,
