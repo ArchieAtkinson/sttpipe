@@ -1,0 +1,570 @@
+use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::raw::c_char;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value};
+use smithay_client_toolkit::delegate_layer;
+use smithay_client_toolkit::delegate_output;
+use smithay_client_toolkit::delegate_shm;
+use smithay_client_toolkit::globals::GlobalData;
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::client::globals::{registry_queue_init, GlobalListContents};
+use smithay_client_toolkit::reexports::client::protocol::{
+    wl_compositor, wl_keyboard, wl_output, wl_region, wl_registry, wl_seat, wl_shm, wl_surface,
+};
+use smithay_client_toolkit::reexports::client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use sttpipe_overlay::draw::{render_leader, OverlayFonts};
+use sttpipe_overlay::layout::resolve_output_size;
+use sttpipe_overlay::{layout_leader, LeaderLayout, LeaderSection};
+use sttpipe_protocol::client::send_command;
+use sttpipe_toolkit::config::Config;
+use tiny_skia::Pixmap;
+use xkbcommon_dl::{
+    xkb_context, xkb_context_flags, xkb_key_direction, xkb_keymap, xkb_keymap_compile_flags,
+    xkb_keymap_format, xkb_state, xkbcommon_option, XkbCommon,
+};
+
+use crate::leader::keys::canonical_key_name;
+use crate::leader::model::{action_request, LeaderAction, LeaderKeymap};
+
+struct XkbKeyboard {
+    handle: &'static XkbCommon,
+    context: *mut xkb_context,
+    keymap: *mut xkb_keymap,
+    state: *mut xkb_state,
+}
+
+impl XkbKeyboard {
+    fn new(text: &[u8]) -> Result<Self, String> {
+        let handle = xkbcommon_option().ok_or_else(|| {
+            "libxkbcommon is unavailable (runtime library could not be loaded)".to_string()
+        })?;
+        let mut bytes = text;
+        while bytes.last() == Some(&0) {
+            bytes = &bytes[..bytes.len() - 1];
+        }
+        if bytes.is_empty() {
+            return Err("compositor sent an empty keymap".to_string());
+        }
+        unsafe {
+            let context = (handle.xkb_context_new)(xkb_context_flags::XKB_CONTEXT_NO_FLAGS);
+            if context.is_null() {
+                return Err("failed to create xkbcommon context".to_string());
+            }
+            let keymap = (handle.xkb_keymap_new_from_buffer)(
+                context,
+                bytes.as_ptr() as *const c_char,
+                bytes.len(),
+                xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
+                xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
+            );
+            if keymap.is_null() {
+                (handle.xkb_context_unref)(context);
+                return Err("failed to compile compositor keymap".to_string());
+            }
+            let state = (handle.xkb_state_new)(keymap);
+            if state.is_null() {
+                (handle.xkb_keymap_unref)(keymap);
+                (handle.xkb_context_unref)(context);
+                return Err("failed to create xkbcommon state".to_string());
+            }
+            Ok(Self {
+                handle,
+                context,
+                keymap,
+                state,
+            })
+        }
+    }
+
+    fn update_modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        unsafe {
+            (self.handle.xkb_state_update_mask)(
+                self.state, depressed, latched, locked, 0, 0, group,
+            );
+        }
+    }
+
+    fn key_name(&mut self, evdev_key: u32) -> Option<String> {
+        let keycode = evdev_key + 8;
+        unsafe {
+            (self.handle.xkb_state_update_key)(
+                self.state,
+                keycode,
+                xkb_key_direction::XKB_KEY_DOWN,
+            );
+            let sym = (self.handle.xkb_state_key_get_one_sym)(self.state, keycode);
+            if sym == 0 {
+                return None;
+            }
+            let mut buffer = [0 as c_char; 64];
+            let len = (self.handle.xkb_keysym_get_name)(sym, buffer.as_mut_ptr(), buffer.len());
+            if len <= 0 {
+                return None;
+            }
+            let name = CStr::from_ptr(buffer.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
+        }
+    }
+}
+
+impl Drop for XkbKeyboard {
+    fn drop(&mut self) {
+        unsafe {
+            (self.handle.xkb_state_unref)(self.state);
+            (self.handle.xkb_keymap_unref)(self.keymap);
+            (self.handle.xkb_context_unref)(self.context);
+        }
+    }
+}
+
+struct App {
+    shm: Shm,
+    _layer_shell: LayerShell,
+    output_state: OutputState,
+    pool: SlotPool,
+    surface: wl_surface::WlSurface,
+    _layer: LayerSurface,
+    fonts: OverlayFonts,
+    sections: Vec<LeaderSection>,
+    layout: LeaderLayout,
+    actions: BTreeMap<String, LeaderAction>,
+    socket_path: PathBuf,
+    timeout: Duration,
+    scale: u32,
+    width: u32,
+    height: u32,
+    configured: bool,
+    needs_redraw: bool,
+    closed: bool,
+    error: Option<String>,
+    pending_action: Option<(String, Map<String, Value>)>,
+    _seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    xkb: Option<XkbKeyboard>,
+    deadline: Instant,
+}
+
+impl App {
+    fn handle_key(&mut self, key: u32) {
+        self.deadline = Instant::now() + self.timeout;
+        let name = match self.xkb.as_mut() {
+            Some(xkb) => xkb.key_name(key),
+            None => None,
+        };
+        let Some(name) = name else {
+            return;
+        };
+        if name.eq_ignore_ascii_case("escape") {
+            self.closed = true;
+            return;
+        }
+        let Some(key_name) = canonical_key_name(&name) else {
+            return;
+        };
+        if let Some(action) = self.actions.get(&key_name) {
+            self.pending_action = Some(action_request(action));
+            self.closed = true;
+        }
+    }
+
+    fn draw(&mut self) -> Result<(), String> {
+        let scale = self.scale.max(1);
+        if self.surface.version() >= 3 {
+            self.surface.set_buffer_scale(scale as i32);
+        }
+        let width = self.width.max(1) * scale;
+        let height = self.height.max(1) * scale;
+        let mut pixmap = Pixmap::new(width, height)
+            .ok_or_else(|| "failed to allocate leader pixmap".to_string())?;
+        render_leader(
+            &mut pixmap,
+            &self.fonts,
+            &self.sections,
+            &self.layout,
+            scale as f32,
+        );
+        let stride = (width * 4) as i32;
+        let (buffer, canvas) = self
+            .pool
+            .create_buffer(
+                width as i32,
+                height as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            )
+            .map_err(|error| format!("failed to allocate leader buffer: {error}"))?;
+        let source = pixmap.data();
+        let length = source.len().min(canvas.len());
+        let (source_chunks, _) = source[..length].as_chunks::<4>();
+        let (canvas_chunks, _) = canvas[..length].as_chunks_mut::<4>();
+        for (src, dst) in source_chunks.iter().zip(canvas_chunks.iter_mut()) {
+            if cfg!(target_endian = "little") {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            } else {
+                dst[0] = src[3];
+                dst[1] = src[0];
+                dst[2] = src[1];
+                dst[3] = src[2];
+            }
+        }
+        buffer
+            .attach_to(&self.surface)
+            .map_err(|error| format!("failed to attach leader buffer: {error}"))?;
+        self.surface.damage(0, 0, width as i32, height as i32);
+        self.surface.commit();
+        Ok(())
+    }
+}
+
+pub(super) fn run(config: &Config, keymap: LeaderKeymap, timeout: Duration) -> Result<(), String> {
+    let conn = Connection::connect_to_env()
+        .map_err(|error| format!("cannot connect to Wayland display: {error}"))?;
+    let (globals, mut event_queue) = registry_queue_init::<App>(&conn)
+        .map_err(|error| format!("failed to initialize Wayland registry: {error}"))?;
+    let qh = event_queue.handle();
+
+    let compositor: wl_compositor::WlCompositor = globals
+        .bind(&qh, 1..=4, GlobalData)
+        .map_err(|error| format!("Wayland compositor is unavailable: {error}"))?;
+    let shm = Shm::bind(&globals, &qh)
+        .map_err(|error| format!("Wayland shared memory is unavailable: {error}"))?;
+    let layer_shell = LayerShell::bind(&globals, &qh).map_err(|error| {
+        format!("Wayland layer shell (wlr-layer-shell) is unavailable: {error}")
+    })?;
+    let output_state = OutputState::new(&globals, &qh);
+    let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=8, GlobalData).ok();
+
+    let surface = compositor.create_surface(&qh, ());
+    let layer = layer_shell.create_layer_surface(
+        &qh,
+        surface.clone(),
+        Layer::Overlay,
+        Some("sttpipe-leader"),
+        None,
+    );
+    let fonts = OverlayFonts::load()?;
+
+    let output_size = resolve_output_size(
+        None,
+        output_state
+            .outputs()
+            .filter_map(|output| output_state.info(&output))
+            .filter_map(|info| info.logical_size)
+            .find(|(width, height)| *width > 0 && *height > 0),
+    );
+    let scale = output_state
+        .outputs()
+        .filter_map(|output| output_state.info(&output))
+        .map(|info| info.scale_factor.max(1) as u32)
+        .max()
+        .unwrap_or(1)
+        .clamp(1, sttpipe_overlay::MAX_BUFFER_SCALE);
+
+    let sections = keymap.sections;
+    let layout = layout_leader(&sections, output_size);
+    let width = layout.surface_size.0;
+    let height = layout.surface_size.1;
+
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+    layer.set_size(width, height);
+    layer.set_margin(layout.surface_pos.1, 0, 0, layout.surface_pos.0);
+    layer.set_exclusive_zone(0);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    let region = compositor.create_region(&qh, ());
+    region.add(0, 0, width as i32, height as i32);
+    layer.set_input_region(Some(&region));
+    region.destroy();
+    layer.wl_surface().commit();
+
+    let pool_bytes = (width as usize).max(1)
+        * (height as usize).max(1)
+        * 4
+        * scale as usize
+        * scale as usize
+        * 2;
+    let pool = SlotPool::new(pool_bytes, &shm)
+        .map_err(|error| format!("failed to allocate Wayland shared memory pool: {error}"))?;
+
+    let mut app = App {
+        shm,
+        _layer_shell: layer_shell,
+        output_state,
+        pool,
+        surface,
+        _layer: layer,
+        fonts,
+        sections,
+        layout,
+        actions: keymap.actions,
+        socket_path: config.socket_path.clone(),
+        timeout,
+        scale,
+        width,
+        height,
+        configured: false,
+        needs_redraw: false,
+        closed: false,
+        error: None,
+        pending_action: None,
+        _seat: seat,
+        keyboard: None,
+        xkb: None,
+        deadline: Instant::now() + timeout,
+    };
+
+    loop {
+        event_queue
+            .flush()
+            .map_err(|error| format!("Wayland flush failed: {error}"))?;
+        event_queue
+            .dispatch_pending(&mut app)
+            .map_err(|error| format!("Wayland dispatch failed: {error}"))?;
+        if let Some(error) = app.error.take() {
+            return Err(error);
+        }
+        if app.closed {
+            break;
+        }
+        if Instant::now() >= app.deadline {
+            break;
+        }
+        if app.configured && app.needs_redraw {
+            app.draw()?;
+            app.needs_redraw = false;
+        }
+
+        let remaining = app.deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+        if let Some(guard) = event_queue.prepare_read() {
+            let fd = guard.connection_fd().as_raw_fd();
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+            if ready > 0 && (pollfd.revents & libc::POLLIN) != 0 {
+                guard
+                    .read()
+                    .map_err(|error| format!("Wayland read failed: {error}"))?;
+            } else {
+                drop(guard);
+            }
+        } else if timeout_ms > 0 {
+            std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+        }
+    }
+
+    if let Some((command, fields)) = app.pending_action.take() {
+        send_command(&app.socket_path, &command, app.timeout, fields)?;
+    }
+    Ok(())
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_compositor::WlCompositor, GlobalData> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_compositor::WlCompositor,
+        _event: wl_compositor::Event,
+        _data: &GlobalData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_surface::WlSurface,
+        _event: wl_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_region::WlRegion, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_region::WlRegion,
+        _event: wl_region::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, GlobalData> for App {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _data: &GlobalData,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            let capabilities = wl_seat::Capability::from_bits_truncate(capabilities.into());
+            if capabilities.contains(wl_seat::Capability::Keyboard) {
+                if state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            } else if let Some(keyboard) = state.keyboard.take() {
+                if keyboard.version() >= 3 {
+                    keyboard.release();
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
+    fn event(
+        state: &mut Self,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if !matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
+                    state.error = Some("compositor keymap is not in xkb_v1 format".to_string());
+                    state.closed = true;
+                    return;
+                }
+                let mut file = std::fs::File::from(fd);
+                let mut text = Vec::with_capacity(size as usize);
+                let mut limited = (&mut file).take(size as u64);
+                if let Err(error) = limited.read_to_end(&mut text) {
+                    state.error = Some(format!("failed to read compositor keymap: {error}"));
+                    state.closed = true;
+                    return;
+                }
+                match XkbKeyboard::new(&text) {
+                    Ok(xkb) => state.xkb = Some(xkb),
+                    Err(error) => {
+                        state.error = Some(error);
+                        state.closed = true;
+                    }
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(xkb) = state.xkb.as_mut() {
+                    xkb.update_modifiers(mods_depressed, mods_latched, mods_locked, group);
+                }
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: key_state,
+                ..
+            } => {
+                if matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed)) {
+                    state.handle_key(key);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl LayerShellHandler for App {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
+        self.closed = true;
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _layer: &LayerSurface,
+        _configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        self.configured = true;
+        self.needs_redraw = true;
+    }
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+}
+
+delegate_shm!(App);
+delegate_layer!(App);
+delegate_output!(App);

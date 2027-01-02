@@ -42,6 +42,16 @@ fn invalid_arguments_return_clear_errors() {
 }
 
 #[test]
+fn leader_subcommand_parses() {
+    assert_eq!(
+        parse_args(&["leader".into()]).unwrap().command,
+        Command::Leader
+    );
+    let err = parse_args(&["leader".into(), "x".into()]).unwrap_err();
+    assert!(err.contains("invalid arguments for leader"), "{err}");
+}
+
+#[test]
 fn parse_global_config_and_simple_commands() {
     let parsed = parse_args(&[
         "--config=/tmp/a.toml".to_string(),

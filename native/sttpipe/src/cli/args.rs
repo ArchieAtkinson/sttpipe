@@ -7,6 +7,7 @@ pub enum Command {
         overlay: bool,
     },
     Overlay,
+    Leader,
     SessionToggle,
     Status,
     Tag(String),
@@ -61,6 +62,13 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 Command::Overlay
             } else {
                 return Err("invalid arguments for overlay".to_string());
+            }
+        }
+        "leader" => {
+            if rest.is_empty() {
+                Command::Leader
+            } else {
+                return Err("invalid arguments for leader".to_string());
             }
         }
         "session-toggle" => {

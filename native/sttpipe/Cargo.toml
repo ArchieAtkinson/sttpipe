@@ -27,6 +27,7 @@ tiny-skia = "0.11"
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
 wayland-client = { version = "0.31", default-features = false }
 wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "unstable"] }
+xkbcommon-dl = "0.4.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
