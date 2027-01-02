@@ -2,7 +2,7 @@ use super::jobs::{result_to_lua, Job, RunOptions};
 use super::process::{command_argv, run_process_cancellable};
 use super::shared::HostShared;
 use super::KvStore;
-use super::{ContextProvider, InputBackend, API_VERSION, ROLE_CONSUMER};
+use super::{resolve, ContextProvider, InputBackend, API_VERSION, ROLE_CONSUMER};
 use mlua::{Lua, LuaSerdeExt, Table, Value};
 use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
@@ -433,6 +433,34 @@ pub(super) fn build_module(
         )?,
     )?;
     module.set("typing", typing_table)?;
+
+    let routes: Vec<JsonValue> = config_table
+        .get::<Option<Value>>("routes")
+        .ok()
+        .flatten()
+        .and_then(|value| lua.from_value::<Vec<JsonValue>>(value).ok())
+        .unwrap_or_default();
+    let default_backend: String = config_table
+        .get::<Option<Value>>("input")
+        .ok()
+        .flatten()
+        .and_then(|value| lua.from_value::<JsonValue>(value).ok())
+        .and_then(|input| {
+            input
+                .get("backend")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "wtype".to_string());
+    let target_shared = shared.clone();
+    module.set(
+        "target",
+        lua.create_function(move |lua, ()| -> mlua::Result<Value> {
+            let context = target_shared.context().map_err(mlua::Error::RuntimeError)?;
+            let resolved = resolve(&routes, &default_backend, &context);
+            json_to_lua(lua, &resolved)
+        })?,
+    )?;
 
     let json_table = lua.create_table()?;
     json_table.set(

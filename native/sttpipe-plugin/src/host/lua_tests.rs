@@ -704,3 +704,17 @@ fn lua_input_backend_registers_and_sends() {
         .unwrap();
     assert_eq!(recorded, "true:hello:true");
 }
+
+#[test]
+fn target_defaults_to_generic_wtype() {
+    let dir = temp_dir("target-default");
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    let (backend, kind) = host
+        .lua()
+        .load(r#"local t = require("sttpipe").target() return t.backend, t.kind"#)
+        .eval::<(String, String)>()
+        .unwrap();
+    assert_eq!(backend, "wtype");
+    assert_eq!(kind, "generic");
+}
