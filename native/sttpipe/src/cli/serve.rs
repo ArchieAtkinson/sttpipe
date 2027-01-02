@@ -22,9 +22,9 @@ use sttpipe_toolkit::pipeline::TextPipeline;
 use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use sttpipe_toolkit::plugin::format::LuaFormatter;
 use sttpipe_toolkit::plugin::host::{
-    command_argv, CommandBackend, CommandProvider, ContextProviderRef, InputService, KvStore,
-    LogFn, NiriProvider, NoneProvider, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
-    WtypeBackend, ZellijBackend,
+    command_argv, strip_ansi, CommandBackend, CommandProvider, ContextProviderRef, InputService,
+    KvStore, LogFn, NiriProvider, NoneProvider, SessionFn, SpeechFn, StatusFn, TimelineFn,
+    TimerService, WtypeBackend, ZellijBackend,
 };
 use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use sttpipe_toolkit::plugin::transform::LuaTransformer;
@@ -37,6 +37,7 @@ type BuiltPlugins = (
     Vec<LuaConsumer>,
 );
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_plugins(
     loaded: Vec<LoadedPlugin>,
     actions: Arc<dyn ActionSink>,
@@ -562,27 +563,6 @@ fn probe_zellij_panes(session: &str, routes: &[RouteConfig], lines: &mut Vec<Str
             ));
         }
     }
-}
-
-/// Removes ANSI CSI escape sequences (`ESC [ … final-byte`) so colourised CLI
-/// output parses as plain text. Zellij colourises `list-sessions` even when
-/// stdout is a pipe, so session names must be stripped before comparison.
-fn strip_ansi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 fn probe_output(argv: &[String]) -> Option<String> {

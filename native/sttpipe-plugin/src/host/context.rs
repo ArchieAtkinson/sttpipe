@@ -141,7 +141,7 @@ impl NiriProvider {
     }
 
     fn watch_once(&self) {
-        let argv = vec![
+        let argv = [
             self.program.clone(),
             "msg".to_string(),
             "--json".to_string(),

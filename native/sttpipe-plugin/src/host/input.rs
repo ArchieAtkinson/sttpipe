@@ -204,7 +204,7 @@ fn sanitize_text(text: &str) -> String {
 /// Removes ANSI CSI escape sequences (`ESC [ … final-byte`) so colourised CLI
 /// output parses as plain text. Zellij colourises `list-sessions` even when
 /// stdout is a pipe, so session names must be stripped before comparison.
-fn strip_ansi(input: &str) -> String {
+pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
