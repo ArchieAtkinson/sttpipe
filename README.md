@@ -18,13 +18,15 @@ Start the daemon. It binds `$XDG_RUNTIME_DIR/sttpipe.sock` and preloads the work
 sttpipe serve
 ```
 
-Add compositor binds (shown here for Niri), adjusting the binary path. `session-toggle`, `tag` and the other commands below are CLI subcommands; `end-paragraph` and `marker` are plugin commands provided by the default `dictation` and `markdown` plugins:
+Add compositor binds (shown here for Niri), adjusting the binary path. `session-toggle`, `tag` and the other commands below are CLI subcommands; `end-paragraph` and `marker` are plugin commands provided by the default `dictation` plugin, and `bullet`, `numbered`, `quote` and `heading` are block commands provided by the default `markdown` plugin:
 
 ```kdl
 binds {
     Mod+1 { spawn "/path/to/sttpipe" "tag" "prose"; }
     Mod+2 { spawn "/path/to/sttpipe" "tag" "comment"; }
     Mod+3 { spawn "/path/to/sttpipe" "tag" "thought"; }
+    Mod+4 { spawn "/path/to/sttpipe" "command" "bullet"; }
+    Mod+5 { spawn "/path/to/sttpipe" "command" "quote"; }
     Mod+A { spawn "/path/to/sttpipe" "session-toggle"; }
     Mod+Return { spawn "/path/to/sttpipe" "command" "end-paragraph"; }
     Mod+M { spawn "/path/to/sttpipe" "command" "marker"; }
@@ -37,18 +39,31 @@ Press the talk key to start capture, speak, and press it again to stop. Committe
 
 ### Tags and formatting
 
-The `dictation` plugin starts with the `prose` tag. `sttpipe tag <name>` changes it, including while idle; an idle tag is kept for the next session, while a tag left over from a finished session resets to `prose`. The `markdown` plugin wraps `thought` and `comment`; other tags, including `prose`, are plain text. A paragraph can mix tags.
+The `dictation` plugin starts with the `prose` tag. `sttpipe tag <name>` changes it, including while idle; an idle tag is kept for the next session, while a tag left over from a finished session resets to `prose`. The `markdown` plugin wraps `thought` and `comment`, and turns `bullet`, `numbered`, `quote` and `heading` into block markup; other tags, including `prose`, are plain text. A paragraph can mix inline tags.
 
 | Tag | Formatted block | Inline segment | Paragraph-ending segment |
 |---|---|---|---|
 | prose | `body` | `body ` | `body⏎⏎` |
 | thought | `*body*` (`*` escaped) | `*body* ` | `*body*⏎⏎` |
 | comment | `<!-- body -->` (`--` → `- -`) | `<!-- body --> ` | `<!-- body -->⏎⏎` |
+| bullet | `- body` | — | `- body⏎⏎` |
+| numbered | `1. body` | — | `1. body⏎⏎` |
+| quote | `> body` (each line prefixed) | — | `> body⏎⏎` |
+| heading | `## body` | — | `## body⏎⏎` |
+
+`thought` and `comment` are inline: switching to them keeps the paragraph flowing, so you can annotate a sentence. The block tags are line-oriented — the `bullet`, `numbered`, `quote` and `heading` commands (spoken `vex bullet`, `vex quote`, …) each end the current segment and start a new line carrying the tag, so consecutive items form a real Markdown list, quote or heading. While idle, these commands just set the tag, and `sttpipe tag bullet` works the same as any other tag.
 
 For example:
 
 ```markdown
 I had an idea. *maybe move the opening.* <!-- check this fact. --> I'll continue.
+
+- first point
+- second point
+
+> a quoted line
+
+## A heading
 ```
 
 By default (`output_mode = "stream"`) only committed text is typed, as it arrives. `"segment"` types at segment end, and `"draft"` holds text until accepted.

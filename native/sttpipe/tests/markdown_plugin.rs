@@ -65,6 +65,15 @@ fn format_comment_and_thought() {
     assert_eq!(call("comment", "a--", false).unwrap(), "<!-- a- -");
     assert_eq!(call("comment", "a--b", true).unwrap(), "<!-- a- -b -->");
     assert_eq!(call("comment", "   ", true).unwrap(), "");
+    assert_eq!(call("bullet", "  item one  ", false).unwrap(), "- item one");
+    assert_eq!(call("bullet", "item", true).unwrap(), "- item");
+    assert_eq!(call("numbered", "item", true).unwrap(), "1. item");
+    assert_eq!(
+        call("quote", "line one\nline two", true).unwrap(),
+        "> line one\n> line two"
+    );
+    assert_eq!(call("heading", "Title", true).unwrap(), "## Title");
+    assert_eq!(call("bullet", "   ", true).unwrap(), "");
 }
 
 #[derive(Default)]
@@ -239,6 +248,41 @@ fn marker_ignored_while_stopping() {
     let actions = harness.command("marker");
     assert!(actions.is_empty(), "{actions:?}");
     assert!(!harness.markers_path.exists());
+}
+
+#[test]
+fn block_command_starts_new_segment_with_tag_while_recording() {
+    let dir = temp_dir("block-recording");
+    let harness = Harness::new(&dir);
+    harness.event("session_start", "recording", "prose", JsonMap::new());
+    assert!(harness.dispatcher.drain(Duration::from_secs(2)));
+
+    let actions = harness.command("bullet");
+    assert_eq!(
+        actions,
+        vec![Action::Boundary {
+            paragraph_end: true,
+            next_tag: Some("bullet".to_string()),
+            after: Vec::new(),
+        }]
+    );
+}
+
+#[test]
+fn block_command_sets_tag_while_idle() {
+    let dir = temp_dir("block-idle");
+    let harness = Harness::new(&dir);
+
+    let actions = harness.command("quote");
+    let mut args = JsonMap::new();
+    args.insert("name".to_string(), json!("quote"));
+    assert_eq!(
+        actions,
+        vec![Action::Trigger {
+            command: "tag".to_string(),
+            args,
+        }]
+    );
 }
 
 #[test]

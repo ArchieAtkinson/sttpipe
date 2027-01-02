@@ -74,7 +74,7 @@ The `commands` plugin is an opt-in transformer that recognises fixed spoken comm
 plugins = ["commands", "dictation", "markdown", "helix", "hooks", "cues", "silence"]
 ```
 
-Spoken phrases use the guard `vex` (case and surrounding punctuation ignored). The full default vocabulary is in `plugins/commands.lua`; common examples are `vex mark`, `vex blank`, `vex prose`, `vex comment`, `vex thought`, `vex scratch that`, `vex delete last sentence`, `vex delete paragraph`, `vex delete everything`, `vex send draft` and `vex discard draft`.
+Spoken phrases use the guard `vex` (case and surrounding punctuation ignored). The full default vocabulary is in `plugins/commands.lua`; common examples are `vex mark`, `vex blank`, `vex prose`, `vex comment`, `vex thought`, `vex bullet`, `vex numbered`, `vex quote`, `vex heading`, `vex scratch that`, `vex delete last sentence`, `vex delete paragraph`, `vex delete everything`, `vex send draft` and `vex discard draft`.
 
 The short one-syllable words are defaults; longer alternatives are aliases. The guard may appear anywhere; only `guard + phrase` is consumed. On a prefix mismatch the held tokens are released in order; segment end releases held tokens without triggering. Override `guard` and `phrases` under `[commands]`; phrases are lists of alternatives, unspecified keys keep their defaults, and ambiguous or empty lists and unknown keys abort startup.
 

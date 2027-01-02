@@ -9,6 +9,10 @@ local DEFAULT_PHRASES = {
   prose = { "norm", "text", "prose", "pros" },
   comment = { "note", "comment" },
   thought = { "thought", "think" },
+  bullet = { "bullet", "bullets" },
+  numbered = { "numbered" },
+  quote = { "quote", "quotation" },
+  heading = { "heading", "header" },
   delete_word = { "scratch that", "delete last word", "delete word" },
   delete_word2 = { "delete last two words", "delete two words" },
   delete_word3 = { "delete last three words", "delete three words" },
@@ -30,6 +34,10 @@ local ALLOWED_PHRASE_KEYS = {
   prose = true,
   comment = true,
   thought = true,
+  bullet = true,
+  numbered = true,
+  quote = true,
+  heading = true,
   delete_word = true,
   delete_word2 = true,
   delete_word3 = true,
@@ -43,6 +51,13 @@ local ALLOWED_PHRASE_KEYS = {
   accept_draft = true,
   discard_draft = true,
   undo_draft = true,
+}
+
+local BLOCK_COMMANDS = {
+  bullet = true,
+  numbered = true,
+  quote = true,
+  heading = true,
 }
 
 local DRAFT_COMMANDS = {
@@ -254,6 +269,9 @@ local function command_action(command)
   if command == "paragraph" then
     return { op = "command", name = "end-paragraph", args = {} }
   end
+  if BLOCK_COMMANDS[command] then
+    return { op = "command", name = command, args = {} }
+  end
   local draft = DRAFT_COMMANDS[command]
   if draft ~= nil then
     return { op = "command", name = draft.command, args = draft.args or {} }
@@ -311,6 +329,7 @@ local function handle_token(token, normalized)
     drop_punctuation_segment = segment
     local creates_boundary = command == "marker"
       or command == "paragraph"
+      or BLOCK_COMMANDS[command] == true
       or (DRAFT_COMMANDS[command] == nil and command ~= token.tag)
     if creates_boundary then
       after_command = { segment = segment, flushes = 0, tokens = {} }
