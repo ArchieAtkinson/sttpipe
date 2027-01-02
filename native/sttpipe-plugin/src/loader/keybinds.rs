@@ -1,6 +1,9 @@
 use mlua::{Table, Value};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::HashSet;
+use std::ffi::c_void;
+
+const MAX_KEYBIND_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeybindAction {
@@ -61,10 +64,19 @@ pub fn parse_keybinds(table: &Table) -> Result<Option<Vec<KeybindNode>>, String>
         Value::Table(list) => list,
         _ => return Err("keybinds must be a list of nodes".to_string()),
     };
-    Ok(Some(parse_keybind_list(list)?))
+    let mut visited = HashSet::new();
+    Ok(Some(parse_keybind_list(list, 0, &mut visited)?))
 }
 
-fn parse_keybind_list(list: Table) -> Result<Vec<KeybindNode>, String> {
+fn parse_keybind_list(
+    list: Table,
+    depth: usize,
+    visited: &mut HashSet<*const c_void>,
+) -> Result<Vec<KeybindNode>, String> {
+    let pointer = list.to_pointer();
+    if !visited.insert(pointer) {
+        return Err("keybinds contains a cyclic children table".to_string());
+    }
     let mut entries: Vec<(usize, Table)> = Vec::new();
     let mut length = 0usize;
     for pair in list.pairs::<Value, Value>() {
@@ -90,16 +102,26 @@ fn parse_keybind_list(list: Table) -> Result<Vec<KeybindNode>, String> {
     let mut nodes = Vec::with_capacity(length);
     let mut seen = HashSet::new();
     for (_, node) in entries {
-        let parsed = parse_keybind_node(&node)?;
+        let parsed = parse_keybind_node(&node, depth, visited)?;
         if !seen.insert(parsed.key.clone()) {
             return Err(format!("keybinds duplicate key: {}", parsed.key));
         }
         nodes.push(parsed);
     }
+    visited.remove(&pointer);
     Ok(nodes)
 }
 
-fn parse_keybind_node(node: &Table) -> Result<KeybindNode, String> {
+fn parse_keybind_node(
+    node: &Table,
+    depth: usize,
+    visited: &mut HashSet<*const c_void>,
+) -> Result<KeybindNode, String> {
+    if depth > MAX_KEYBIND_DEPTH {
+        return Err(format!(
+            "keybinds nesting exceeds maximum depth of {MAX_KEYBIND_DEPTH}"
+        ));
+    }
     let key = match node.get::<Value>("key").map_err(|e| e.to_string())? {
         Value::String(value) => {
             let key = value.to_str().map_err(|e| e.to_string())?.to_string();
@@ -146,12 +168,20 @@ fn parse_keybind_node(node: &Table) -> Result<KeybindNode, String> {
             children: None,
         });
     }
+    if !matches!(
+        node.get::<Value>("args").map_err(|e| e.to_string())?,
+        Value::Nil
+    ) {
+        return Err(format!(
+            "keybinds node {key} args are only allowed with command or trigger"
+        ));
+    }
     let Value::Table(list) = children else {
         return Err(format!(
             "keybinds node {key} children must be a list of nodes"
         ));
     };
-    let children = parse_keybind_list(list)?;
+    let children = parse_keybind_list(list, depth + 1, visited)?;
     Ok(KeybindNode {
         key,
         label,
@@ -178,9 +208,15 @@ fn parse_action_name(value: &Value, key: &str, field: &str) -> Result<String, St
 fn parse_args(node: &Table, key: &str) -> Result<Option<JsonValue>, String> {
     match node.get::<Value>("args").map_err(|e| e.to_string())? {
         Value::Nil => Ok(None),
-        value => serde_json::to_value(&value)
-            .map(Some)
-            .map_err(|e| format!("keybinds node {key} args must be JSON-serializable: {e}")),
+        Value::Table(table) => {
+            let value = serde_json::to_value(&table)
+                .map_err(|e| format!("keybinds node {key} args must be JSON-serializable: {e}"))?;
+            if !value.is_object() {
+                return Err(format!("keybinds node {key} args must be an object"));
+            }
+            Ok(Some(value))
+        }
+        _ => Err(format!("keybinds node {key} args must be an object")),
     }
 }
 
@@ -371,6 +407,102 @@ mod tests {
                     { "key": "e", "label": "end paragraph", "command": "end-paragraph" },
                 ],
             })
+        );
+    }
+
+    #[test]
+    fn args_must_be_an_object_and_not_allowed_on_groups() {
+        let lua = Lua::new();
+
+        let on_group = parse(
+            &lua,
+            r#"
+            return {
+              keybinds = {
+                { key = "p", children = {
+                    { key = "e", command = "end-paragraph" },
+                }, args = { target = "cursor" } },
+              },
+            }
+            "#,
+        );
+        assert!(
+            on_group.unwrap_err().contains("args"),
+            "args on a children node must fail"
+        );
+
+        let scalar = parse(
+            &lua,
+            r#"return { keybinds = { { key = "a", command = "x", args = "nope" } } }"#,
+        );
+        assert!(
+            scalar.unwrap_err().contains("args"),
+            "scalar args must fail"
+        );
+
+        let array = parse(
+            &lua,
+            r#"return { keybinds = { { key = "a", command = "x", args = { "one", "two" } } } }"#,
+        );
+        assert!(array.unwrap_err().contains("args"), "array args must fail");
+
+        let number = parse(
+            &lua,
+            r#"return { keybinds = { { key = "a", command = "x", args = 3 } } }"#,
+        );
+        assert!(
+            number.unwrap_err().contains("args"),
+            "numeric args must fail"
+        );
+
+        let empty = parse(
+            &lua,
+            r#"return { keybinds = { { key = "a", command = "x", args = {} } } }"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            empty[0].action,
+            Some(KeybindAction::Command {
+                name: "x".to_string(),
+                args: Some(json!({})),
+            })
+        );
+    }
+
+    #[test]
+    fn cyclic_children_table_fails_without_overflowing() {
+        let lua = Lua::new();
+        let result = parse(
+            &lua,
+            r#"
+            local node = { key = "a", children = {} }
+            node.children[1] = node
+            return { keybinds = { node } }
+            "#,
+        );
+        assert!(
+            result.unwrap_err().contains("cyclic"),
+            "self-referential children must fail"
+        );
+    }
+
+    #[test]
+    fn over_deep_children_nesting_fails() {
+        let lua = Lua::new();
+        let result = parse(
+            &lua,
+            r#"
+            local child = { key = "a", command = "x" }
+            for _ = 1, 20 do
+              child = { key = "a", children = { child } }
+            end
+            return { keybinds = { child } }
+            "#,
+        );
+        assert!(
+            result.unwrap_err().contains("depth"),
+            "too-deep nesting must fail"
         );
     }
 }

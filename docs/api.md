@@ -75,14 +75,14 @@ A plugin table may include `keybinds = { ... }`, a contiguous list of node table
 
 | Field | Contract |
 |---|---|
-| `key` | Required non-empty string. The leader matches canonical lowercase ASCII letters/digits and `enter`, `space` and `tab` (`Return` normalises to `enter`); `escape` is reserved and cannot be bound. Other key names are ignored by the leader. |
+| `key` | Required non-empty string. Declared key values are normalized by the leader: lowercase ASCII letters/digits and `enter`, `space` and `tab` are matched (`Return` normalizes to `enter`); `escape` is reserved and cannot be bound. Other key names are ignored by the leader. |
 | `label` | Optional string. Defaults to the command or trigger name for a leaf, or the key for a group. |
 | `command` | Non-empty plugin command name. Mutually exclusive with `trigger` and `children`. |
-| `trigger` | Non-empty toolkit command name (`session-toggle`, `tag`, `output_mode` or `draft.*`), run directly without a plugin `command` event. Mutually exclusive with `command` and `children`. |
-| `children` | Contiguous list of child node tables (a group/submenu). Mutually exclusive with `command` and `trigger`. |
-| `args` | Optional JSON-serializable Lua table passed with `command` or `trigger`. |
+| `trigger` | Non-empty trigger name. Toolkit triggers (`session-toggle`, `tag`, `output_mode` or `draft.*`) run directly without a plugin `command` event; a `trigger` not in the toolkit set is forwarded as a plugin `command`. Mutually exclusive with `command` and `children`. |
+| `children` | Contiguous list of child node tables (a group/submenu). Mutually exclusive with `command`, `trigger` and `args`. |
+| `args` | Optional Lua table that serializes to a JSON object, passed with `command` or `trigger`. Arrays, scalars and other non-object values are rejected, and `args` is not allowed on a group node. |
 
-Every node must have exactly one of `command`, `trigger` or `children`. Duplicate keys within one node list fail loading. When different plugins declare the same key, the leader keeps the first binding and logs the duplicate.
+Every node must have exactly one of `command`, `trigger` or `children`. Duplicate keys within one node list fail loading, as does `children` nested more than 16 levels deep or a cyclic `children` table. When different plugins declare the same key, the leader keeps the first binding and logs the duplicate.
 
 ### Capability requirements
 
