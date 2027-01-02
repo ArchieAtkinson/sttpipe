@@ -5,6 +5,13 @@ local config = vb.config
 local key_delay_ms = config.key_delay_ms or 25
 local delay_s = key_delay_ms / 1000
 
+-- `[plugin_config.helix] leave_mode = "normal" | "insert"` (default "insert").
+-- On a routed target the paste is forced into insert mode so chunks append in
+-- order; with "normal", Helix is returned to normal mode afterwards so the mode
+-- you started in is restored.
+local helix_config = (config.plugin_config or {}).helix or {}
+local leave_mode = helix_config.leave_mode or "insert"
+
 local failed = false
 
 local function key_step(name, mods)
@@ -130,6 +137,11 @@ local function execute(steps, target)
     end
     if index < count then
       vb.sleep(delay_s)
+    end
+  end
+  if ensured and leave_mode == "normal" then
+    if not send_step(key_step("Escape"), target) then
+      return false
     end
   end
   return true

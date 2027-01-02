@@ -500,3 +500,70 @@ fn helix_pastes_routed_target_as_one_paste() {
         "recorded: {recorded:?}"
     );
 }
+
+#[test]
+fn helix_leave_mode_normal_returns_to_normal() {
+    let dir = temp_dir("routed-normal");
+    let focus = dir.join("focus.sh");
+    fs::write(
+        &focus,
+        "#!/bin/sh\nprintf '{\"app_id\":\"foot\",\"title\":\"hx main.rs\"}'\n",
+    )
+    .unwrap();
+    let recorder = dir.join("rec.sh");
+    let log = dir.join("rec.log");
+    fs::write(
+        &recorder,
+        format!(
+            "#!/bin/sh\n{{ printf '%s' \"$*\" | tr '\\n' '~'; printf '\\n'; }} >> {}\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    for script in [&focus, &recorder] {
+        let mut perms = fs::metadata(script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(script, perms).unwrap();
+    }
+    let (logfn, _logs) = capture_logs();
+    let focus_s = focus.to_string_lossy().into_owned();
+    let recorder_s = recorder.to_string_lossy().into_owned();
+    let config = json!({
+        "plugin_dir": dir.to_string_lossy(),
+        "state_dir": dir.to_string_lossy(),
+        "plugins": ["helix"],
+        "plugin_config": { "helix": { "leave_mode": "normal" } },
+        "input": {
+            "backend": "command",
+            "text": [recorder_s, "--"],
+            "key": [recorder_s, "key"],
+        },
+        "focus": { "provider": "command", "query": [focus_s] },
+        "routes": [ { "when": { "title": "hx" }, "backend": "command" } ],
+    });
+    let plugin = load_plugin(&config, "helix", logfn.clone()).unwrap();
+    let service = InputService::new("command");
+    service.register(Arc::new(CommandBackend::new(
+        vec![recorder_s.clone(), "--".to_string()],
+        vec![recorder_s.clone(), "key".to_string()],
+    )));
+    plugin.host.set_input_service(Arc::new(service));
+    plugin
+        .host
+        .set_context_provider(Arc::new(CommandProvider::new(vec![focus_s])));
+    let consumer = LuaConsumer::from_plugin(plugin);
+    let sink = Arc::new(RecordingSink::default());
+    let dispatcher = Dispatcher::new(vec![consumer], sink, logfn);
+    dispatcher.output(OutputOp::Append {
+        segment: Some(0),
+        text: "hi".to_string(),
+    });
+    assert!(dispatcher.drain(Duration::from_secs(5)));
+    dispatcher.close();
+    let recorded = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        recorded.lines().collect::<Vec<_>>(),
+        vec!["key Escape", "key i", "-- hi", "key Escape"],
+        "recorded: {recorded:?}"
+    );
+}

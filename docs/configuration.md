@@ -48,6 +48,10 @@ For Parakeet Unified, set `stt_stream_mode = "buffered"` and `model_path = "~/.l
 
 Settings live under `[plugin_config.<plugin>]` and are validated by each loaded plugin. Unknown keys in a loaded plugin's section abort startup. The bundled sections are `cues` (`tones`, `tag_cues`, `command_cues`, `event_cues`), `silence` (`timeout_ms`, `tick_ms`) and `pause` (`pause_ms`, `action`, `tag`, `emit_marker`). `hooks` and `commands` are top-level tables, not `plugin_config` sections.
 
+## Helix output
+
+The `helix` plugin types committed text: generic targets (no matching `[[route]]`) go through the `wtype` path, while routed targets (for example a Zellij pane running Helix) receive a bracketed paste. On a routed target the paste is forced into insert mode before each batch so streamed chunks append in order. Set `[plugin_config.helix] leave_mode = "normal"` to send a trailing `Escape` and end the batch back in normal mode; the default `"insert"` leaves Helix in insert mode.
+
 ## Hooks
 
 The `hooks` plugin runs one-shot subprocesses for events listed under `[hooks]`. Any non-empty event name works, including lifecycle and generic plugin events:
