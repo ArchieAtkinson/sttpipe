@@ -17,6 +17,9 @@ For Parakeet Unified, set `stt_stream_mode = "buffered"` and `model_path = "~/.l
 | `socket_path` | `$XDG_RUNTIME_DIR/sttpipe.sock` (else `/tmp/sttpipe-<uid>.sock`) | Unix socket for CLI, overlay and other clients. Mode `0600`. |
 | `wtype_bin` | `wtype` | Used by `helix`. |
 | `key_delay_ms` | `25` | Delay between `wtype` steps. |
+| `focus` | `{ provider = "none" }` | Context provider: `none`, `niri`, `command` (with `query = [...]`), or a registered plugin name. |
+| `input` | `{ backend = "wtype" }` | Default input backend: `wtype`, `zellij`, `command` (with `text`/`key` command lists), or a registered plugin name. |
+| `route` | `[]` | Array of `{ when = { field = "substring" }, backend, session?, pane? }` mapping the current context to an input backend. |
 | `player_cmd` | `["pw-play"]` | Command prefix for cue tones. |
 | `cue_dir` | `$XDG_CACHE_HOME/sttpipe/cues` | Generated WAV cache for cues. |
 | `markers_path` | `$XDG_STATE_HOME/sttpipe/markers.md` | Marker log written by `markdown`. |

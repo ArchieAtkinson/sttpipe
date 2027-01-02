@@ -119,7 +119,7 @@ By default `plugins = ["dictation", "markdown", "helix", "hooks", "cues", "silen
 |---|---|
 | `dictation` | Sets the starting tag to `prose` and provides `command end-paragraph`. |
 | `markdown` | Formats `thought` and `comment` blocks and provides `command marker` plus the marker log. |
-| `helix` | Types committed text into the focused window via the `typing` service. |
+| `helix` | Types committed text: generic targets (no matching `[[route]]`) go through the `typing`/`wtype` path, while routed targets (for example a Zellij pane running Helix) receive a bracketed paste through the `input` service. |
 | `hooks` | Runs subprocesses for configured events. |
 | `cues` | Plays tones for tags, markers, paragraph breaks, errors and rejected commands. |
 | `silence` | Emits silence start/tick/end events (from the `speech` service) and the `silence.speaking` overlay light. |

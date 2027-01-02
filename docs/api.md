@@ -29,6 +29,9 @@ Normative contract for Lua plugins, plugin-emitted events, plugin settings, disp
 | `timer` | Service table: `after(ms, name, data?)` schedules a one-shot generic event `name` (with optional object `data`) after `ms` milliseconds and returns whether it was scheduled. The event is emitted through the daemon like any other generic event. |
 | `speech` | Service table: `speaking()` (true when a committed token arrived within the last second while recording), `last_activity_sample()`, `level()` (input level, `0..=1`) and `snapshot()` returning `{ speaking, recording, last_activity_sample, level }`. Available without the `silence` plugin. |
 | `typing` | Service table: `text(text)` types text and `key(name, mods?)` presses a key with modifiers, using the configured `wtype_bin`. Each returns `{ ok = <boolean>, error = <string\|nil> }`. Lets a new output target type without depending on the `helix` plugin. |
+| `context` | Service table: `snapshot()` returns the current context (`{ app_id, title, pid, kind }`; `kind` is `"generic"` without a provider), `provider()` returns the active provider name, and `register(name, { snapshot = fn })` installs a Lua-backed context provider. |
+| `input` | Service table: `text(target, text)` and `key(target, name, mods?)` send through the backend named by `target.backend` (or the default backend), returning `{ ok = <boolean>, error = <string\|nil> }`. `register(name, { text = fn, key = fn })` installs a Lua-backed backend. |
+| `target()` | Resolves the current context and `[[route]]` list into `{ backend, kind, session?, pane? }`. `kind` is `"target"` when a route matched (an editor-specific target a plugin owns) and `"generic"` otherwise. |
 | `send(role, message)` | Queue a JSON-serializable message to another role VM of the same plugin. Returns `true` when queued, `false` when the target inbox is full. Unknown role or non-serializable value raises a Lua error. |
 | `fail(message)` | Fatal plugin failure: stop capture/STT, go idle, emit an `error` event with source `plugin`, and keep serving commands. |
 
@@ -71,7 +74,7 @@ A plugin table may include `events = { "name", ... }`, a contiguous list of non-
 
 ### Capability requirements
 
-A plugin table may include `requires = { "name", ... }`, a contiguous list of non-empty capability names. Each name must be a host feature flag (`status`, `timeline`, `send`, `role`, `display`, `tick`, `token`, `tentative`, `events`, `requires`) or a daemon service (`kv`, `clipboard`, `notify`, `timer`, `speech`, `typing`). Every name is checked at load against the capability set the daemon advertises: an unknown name fails plugin loading (the plugin is logged and skipped), so a capability from a newer or older daemon fails loudly instead of running inert. The daemon wires every service above, so a `requires` entry names a real capability in normal operation. A missing `requires` means no requirement.
+A plugin table may include `requires = { "name", ... }`, a contiguous list of non-empty capability names. Each name must be a host feature flag (`status`, `timeline`, `send`, `role`, `display`, `tick`, `token`, `tentative`, `events`, `requires`) or a daemon service (`kv`, `clipboard`, `notify`, `timer`, `speech`, `typing`, `context`, `input`). Every name is checked at load against the capability set the daemon advertises: an unknown name fails plugin loading (the plugin is logged and skipped), so a capability from a newer or older daemon fails loudly instead of running inert. The daemon wires every service above, so a `requires` entry names a real capability in normal operation. A missing `requires` means no requirement.
 
 ### Plugin settings
 
