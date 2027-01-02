@@ -12,7 +12,7 @@ use sttpipe_core::capture::Capture;
 #[cfg(not(target_os = "macos"))]
 use sttpipe_core::capture::{AudioFrame, PwRecordCapture};
 use sttpipe_core::stt::SttProcess;
-use sttpipe_toolkit::config::{resolve_worker_bin, state_dir, Config, Env};
+use sttpipe_toolkit::config::{resolve_worker_bin, state_dir, Config, Env, InputConfig};
 use sttpipe_toolkit::dictation::Daemon;
 use sttpipe_toolkit::display::DisplayStore;
 use sttpipe_toolkit::formatting::{Formatter, FormatterChain};
@@ -161,7 +161,7 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
         }
     }));
     let context_provider = build_context_provider(config);
-    let input_service = build_input_service(config);
+    let input_service = build_input_service(&config.wtype_bin, &config.input);
     let (transformers, formatters, consumers) = build_plugins(
         loaded,
         actions.clone(),
@@ -293,19 +293,16 @@ fn build_context_provider(config: &Config) -> ContextProviderRef {
 }
 
 /// Builds the input service and registers the built-in `wtype` backend.
-fn build_input_service(config: &Config) -> Arc<InputService> {
-    let service = InputService::new(config.input.backend.clone());
-    let wtype_argv =
-        command_argv(&config.wtype_bin).unwrap_or_else(|_| vec![config.wtype_bin.clone()]);
+pub(crate) fn build_input_service(wtype_bin: &str, input: &InputConfig) -> Arc<InputService> {
+    let service = InputService::new(input.backend.clone());
+    let wtype_argv = command_argv(wtype_bin).unwrap_or_else(|_| vec![wtype_bin.to_string()]);
     service.register(Arc::new(WtypeBackend::new(wtype_argv)));
-    if config.input.backend == "command" {
-        service.register(Arc::new(CommandBackend::new(
-            config.input.text.clone().unwrap_or_default(),
-            config.input.key.clone().unwrap_or_default(),
-        )));
-    }
-    if config.input.backend == "zellij" {
-        service.register(Arc::new(ZellijBackend::new("zellij".to_string(), None)));
-    }
+    // Register every built-in backend regardless of the default: a route may
+    // select `zellij` or `command` while the default backend stays `wtype`.
+    service.register(Arc::new(CommandBackend::new(
+        input.text.clone().unwrap_or_default(),
+        input.key.clone().unwrap_or_default(),
+    )));
+    service.register(Arc::new(ZellijBackend::new("zellij".to_string(), None)));
     Arc::new(service)
 }

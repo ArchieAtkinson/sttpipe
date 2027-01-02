@@ -436,7 +436,7 @@ fn niri_provider_parses_focused_window() {
         .unwrap();
     assert_eq!(app_id, "foot");
     assert_eq!(title, "hx main.rs");
-    assert_eq!(kind, "terminal");
+    assert_eq!(kind, "app");
 }
 
 #[test]
@@ -628,7 +628,7 @@ fn zellij_multiline_text_is_one_paste() {
 }
 
 #[test]
-fn zellij_paste_marker_is_passed_through() {
+fn zellij_paste_marker_is_neutralized() {
     let dir = temp_dir("zellij-marker");
     let (program, log) = fake_zellij(&dir, "dev", ONE_PANE);
     let (logfn, _) = capture_logs();
@@ -640,7 +640,11 @@ fn zellij_paste_marker_is_passed_through() {
         .eval()
         .unwrap();
     let recorded = std::fs::read_to_string(&log).unwrap();
-    assert!(recorded.contains("\u{1b}[201~"));
+    assert!(
+        !recorded.contains('\u{1b}'),
+        "control bytes leaked: {recorded:?}"
+    );
+    assert!(recorded.contains("-- xy"), "recorded: {recorded:?}");
 }
 
 #[test]
@@ -743,4 +747,46 @@ fn target_uses_routes_and_context() {
     assert_eq!(backend, "zellij");
     assert_eq!(kind, "target");
     assert_eq!(session, "dev");
+}
+
+#[test]
+fn zellij_match_requires_the_focused_pane_to_match() {
+    let dir = temp_dir("zellij-match-fail");
+    let panes = "[{\"id\":2,\"is_plugin\":false,\"is_focused\":true,\"is_selectable\":true,\"title\":\"bash\",\"pane_command\":\"bash\"}]";
+    let (program, _log) = fake_zellij(&dir, "dev", panes);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let (ok, err): (bool, Option<String>) = host
+        .lua()
+        .load(
+            r#"local r = require("sttpipe").input.text({ backend = "zellij", match = "hx|helix" }, "x") return r.ok, r.error"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(!ok);
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("does not match")),
+        "err: {err:?}"
+    );
+}
+
+#[test]
+fn zellij_match_accepts_a_helix_pane() {
+    let dir = temp_dir("zellij-match-ok");
+    let (program, log) = fake_zellij(&dir, "dev", ONE_PANE);
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(zellij_service(&program));
+    let ok: bool = host
+        .lua()
+        .load(
+            r#"return require("sttpipe").input.text({ backend = "zellij", match = "hx|helix" }, "x").ok"#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+    assert!(std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("action paste"));
 }

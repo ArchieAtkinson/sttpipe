@@ -74,6 +74,7 @@ pub struct RouteConfig {
     pub backend: String,
     pub session: Option<String>,
     pub pane: Option<String>,
+    pub match_: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +177,7 @@ impl Config {
                     "backend": route.backend,
                     "session": route.session,
                     "pane": route.pane,
+                    "match": route.match_,
                 })
             })
             .collect();

@@ -207,3 +207,22 @@ fn dual_role_plugin_gets_separate_vms_and_both_roles_work() {
     dispatcher.close();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn input_service_registers_all_builtin_backends() {
+    use crate::cli::serve::build_input_service;
+    use sttpipe_toolkit::config::InputConfig;
+    let input = InputConfig {
+        backend: "wtype".to_string(),
+        text: None,
+        key: None,
+    };
+    let service = build_input_service("wtype", &input);
+    let names = service.names();
+    for expected in ["wtype", "command", "zellij"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "missing backend {expected}: {names:?}"
+        );
+    }
+}

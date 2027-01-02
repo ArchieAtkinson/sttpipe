@@ -439,6 +439,7 @@ pub fn load_config(path: Option<&Path>, env: &Env) -> Result<Config, ConfigError
                     "backend" => route.backend = non_empty_string(value, "route.backend")?,
                     "session" => route.session = Some(non_empty_string(value, "route.session")?),
                     "pane" => route.pane = Some(non_empty_string(value, "route.pane")?),
+                    "match" => route.match_ = Some(non_empty_string(value, "route.match")?),
                     other => return Err(ConfigError(format!("unknown route key: {other}"))),
                 }
             }

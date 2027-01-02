@@ -30,6 +30,9 @@ pub fn resolve(routes: &[JsonValue], default_backend: &str, context: &JsonValue)
             if let Some(pane) = route.get("pane").and_then(JsonValue::as_str) {
                 descriptor.insert("pane".to_string(), JsonValue::String(pane.to_string()));
             }
+            if let Some(matcher) = route.get("match").and_then(JsonValue::as_str) {
+                descriptor.insert("match".to_string(), JsonValue::String(matcher.to_string()));
+            }
             return JsonValue::Object(descriptor);
         }
     }

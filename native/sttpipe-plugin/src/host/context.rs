@@ -105,7 +105,7 @@ impl NiriProvider {
     fn query_focused(&self) -> JsonValue {
         let options = RunOptions {
             stdin: None,
-            timeout_ms: Some(2000),
+            timeout_ms: Some(1000),
             env: None,
         };
         let result = run_process_cancellable(&self.focused_argv(), &options, None);
@@ -147,11 +147,17 @@ impl NiriProvider {
             return;
         };
         for line in std::io::BufReader::new(stdout).lines() {
-            if line.is_err() {
-                break;
+            match line {
+                Ok(line) => {
+                    // niri sends many event types; only window/workspace changes
+                    // move focus, so only then re-query the focused window.
+                    if line.contains("Window") || line.contains("Workspace") {
+                        let snapshot = self.query_focused();
+                        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+                    }
+                }
+                Err(_) => break,
             }
-            let snapshot = self.query_focused();
-            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
         }
         let _ = child.wait();
     }
@@ -174,6 +180,6 @@ fn niri_context(value: &JsonValue) -> JsonValue {
         "app_id": app_id,
         "title": value.get("title").cloned().unwrap_or(JsonValue::Null),
         "pid": value.get("pid").cloned().unwrap_or(JsonValue::Null),
-        "kind": if has_app { "terminal" } else { "generic" },
+        "kind": if has_app { "app" } else { "generic" },
     })
 }

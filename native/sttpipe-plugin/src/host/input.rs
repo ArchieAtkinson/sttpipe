@@ -111,7 +111,7 @@ impl InputBackend for WtypeBackend {
     }
 
     fn text(&self, _target: &JsonValue, text: &str) -> Result<(), String> {
-        self.run(vec!["--".to_string(), text.to_string()])
+        self.run(vec!["--".to_string(), sanitize_text(text)])
     }
 
     fn key(&self, _target: &JsonValue, name: &str, mods: &[String]) -> Result<(), String> {
@@ -166,6 +166,39 @@ impl InputBackend for CommandBackend {
         argv.push(name.to_string());
         run_input(argv)
     }
+}
+
+/// When the target carries a `match`, the focused pane must look like the
+/// intended application: its `title` or `pane_command` must contain one of the
+/// `|`-separated alternatives. This is the "Helix is selected" guarantee: a
+/// route can paste only when the focused pane is actually the editor.
+fn check_pane_match(target: &JsonValue, pane: &JsonValue) -> Result<(), String> {
+    let Some(matcher) = target.get("match").and_then(JsonValue::as_str) else {
+        return Ok(());
+    };
+    let alternatives: Vec<&str> = matcher.split('|').filter(|part| !part.is_empty()).collect();
+    if alternatives.is_empty() {
+        return Ok(());
+    }
+    let haystack = [pane.get("title"), pane.get("pane_command")];
+    if alternatives.iter().any(|alternative| {
+        haystack
+            .iter()
+            .flatten()
+            .filter_map(|value| value.as_str())
+            .any(|value| value.contains(alternative))
+    }) {
+        Ok(())
+    } else {
+        Err(format!("focused zellij pane does not match {matcher:?}"))
+    }
+}
+
+/// Removes bracketed-paste delimiters from dictated text so an embedded
+/// `\x1b[201~` cannot terminate the paste early and let the remaining bytes
+/// through as ordinary terminal input.
+fn sanitize_text(text: &str) -> String {
+    text.replace("\u{1b}[200~", "").replace("\u{1b}[201~", "")
 }
 
 /// Runs one backend command, mapping failure onto a human-readable error.
@@ -269,6 +302,7 @@ impl ZellijBackend {
                 })
             })
             .ok_or_else(|| "no focused zellij pane".to_string())?;
+        check_pane_match(target, pane)?;
         let id = pane
             .get("id")
             .and_then(JsonValue::as_u64)
@@ -291,7 +325,7 @@ impl InputBackend for ZellijBackend {
         }
         argv.push(pane);
         argv.push("--".to_string());
-        argv.push(text.to_string());
+        argv.push(sanitize_text(text));
         run_input(argv)
     }
 

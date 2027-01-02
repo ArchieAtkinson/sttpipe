@@ -51,7 +51,7 @@ local function add_marker_steps(steps, number)
   table.insert(steps, text_step("[M" .. tostring(value) .. "] "))
   table.insert(steps, key_step("Escape"))
   table.insert(steps, key_step("s", { "ctrl" }))
-  table.insert(steps, text_step("i"))
+  table.insert(steps, key_step("i"))
 end
 
 local function add_delete_steps(steps, count)
@@ -64,7 +64,7 @@ end
 local function add_jumplist_steps(steps)
   table.insert(steps, key_step("Escape"))
   table.insert(steps, key_step("s", { "ctrl" }))
-  table.insert(steps, text_step("i"))
+  table.insert(steps, key_step("i"))
 end
 
 -- Sends each step through the `input` service, sleeping `key_delay_ms` between
@@ -149,7 +149,7 @@ local function on_ops(ops)
     return
   end
   local target = resolve_target()
-  local single = target ~= nil
+  local single = target ~= nil and target.backend ~= "wtype"
   local steps = {}
   local pending = { text = nil, segment = nil }
   for _, op in ipairs(ops) do
@@ -203,7 +203,7 @@ end
 
 return {
   commands = { "jumplist", "type_marker" },
-  requires = { "typing" },
+  requires = { "context", "input" },
   on_ops = on_ops,
   on_command = on_command,
 }

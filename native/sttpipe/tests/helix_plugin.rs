@@ -266,7 +266,7 @@ fn marker_steps_order() {
             &["--", "[M1] "],
             &["-k", "Escape"],
             &["-M", "ctrl", "-k", "s", "-m", "ctrl"],
-            &["--", "i"],
+            &["-k", "i"],
         ])
     );
 }
@@ -292,7 +292,7 @@ fn jumplist_and_unknown_command() {
         strs(&[
             &["-k", "Escape"],
             &["-M", "ctrl", "-k", "s", "-m", "ctrl"],
-            &["--", "i"],
+            &["-k", "i"],
         ])
     );
     let logs = logs.lock().unwrap();
@@ -346,7 +346,7 @@ fn helix_on_ops_coalesces_text_only_batches() {
             &["--", "[M1] "],
             &["-k", "Escape"],
             &["-M", "ctrl", "-k", "s", "-m", "ctrl"],
-            &["--", "i"],
+            &["-k", "i"],
             &["--", "c"],
             &["-k", "BackSpace"],
         ])
