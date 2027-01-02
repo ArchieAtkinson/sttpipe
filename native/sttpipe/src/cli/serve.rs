@@ -20,8 +20,8 @@ use sttpipe_toolkit::pipeline::TextPipeline;
 use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use sttpipe_toolkit::plugin::format::LuaFormatter;
 use sttpipe_toolkit::plugin::host::{
-    CommandProvider, ContextProviderRef, KvStore, LogFn, NoneProvider, SessionFn, SpeechFn,
-    StatusFn, TimelineFn, TimerService,
+    CommandProvider, ContextProviderRef, KvStore, LogFn, NiriProvider, NoneProvider, SessionFn,
+    SpeechFn, StatusFn, TimelineFn, TimerService,
 };
 use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use sttpipe_toolkit::plugin::transform::LuaTransformer;
@@ -270,6 +270,16 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
 /// falls back to `none` for now; `command` uses the configured query argv.
 fn build_context_provider(config: &Config) -> ContextProviderRef {
     match config.focus.provider.as_str() {
+        "niri" => {
+            let program = config
+                .focus
+                .query
+                .as_ref()
+                .and_then(|query| query.first())
+                .cloned()
+                .unwrap_or_else(|| "niri".to_string());
+            Arc::new(NiriProvider::new(program))
+        }
         "command" => Arc::new(CommandProvider::new(
             config.focus.query.clone().unwrap_or_default(),
         )),

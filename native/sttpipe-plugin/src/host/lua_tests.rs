@@ -1,5 +1,5 @@
 use super::*;
-use crate::host::{CommandProvider, LogFn, LuaHost, NoneProvider, ROLE_TRANSFORMER};
+use crate::host::{CommandProvider, LogFn, LuaHost, NiriProvider, NoneProvider, ROLE_TRANSFORMER};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -401,4 +401,53 @@ fn command_provider_parses_query_json() {
     assert_eq!(app_id, "foot");
     assert_eq!(title, "hx main.rs");
     assert_eq!(kind, "app");
+}
+
+#[test]
+fn niri_provider_parses_focused_window() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("niri-focus");
+    let script = dir.join("niri.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '{\"id\":7,\"app_id\":\"foot\",\"title\":\"hx main.rs\",\"pid\":9}'\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    host.set_context_provider(Arc::new(NiriProvider::new(
+        script.to_string_lossy().into_owned(),
+    )));
+    let (app_id, title, kind) = host
+        .lua()
+        .load(
+            r#"
+                local c = require("sttpipe").context.snapshot()
+                return c.app_id, c.title, c.kind
+                "#,
+        )
+        .eval::<(String, String, String)>()
+        .unwrap();
+    assert_eq!(app_id, "foot");
+    assert_eq!(title, "hx main.rs");
+    assert_eq!(kind, "terminal");
+}
+
+#[test]
+fn niri_absent_degrades_to_generic() {
+    let dir = temp_dir("niri-absent");
+    let (log, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), log).unwrap();
+    host.set_context_provider(Arc::new(NiriProvider::new(
+        "/definitely/not-a-binary".to_string(),
+    )));
+    let kind: String = host
+        .lua()
+        .load(r#"return require("sttpipe").context.snapshot().kind"#)
+        .eval()
+        .unwrap();
+    assert_eq!(kind, "generic");
 }

@@ -5,7 +5,11 @@
 
 use super::{run_process_cancellable, RunOptions};
 use serde_json::{json, Value as JsonValue};
-use std::sync::Arc;
+use std::io::BufRead;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 /// A source of focus/context information. Implementations must be cheap to
 /// call and must never block for long on the output path.
@@ -69,5 +73,107 @@ fn normalize_context(value: &JsonValue) -> JsonValue {
         "title": value.get("title").cloned().unwrap_or(JsonValue::Null),
         "pid": value.get("pid").cloned().unwrap_or(JsonValue::Null),
         "kind": if has_app { "app" } else { "generic" },
+    })
+}
+
+/// Niri preset: seeds the context from `niri msg --json focused-window` and
+/// refreshes it from a background `event-stream` watcher. Any failure leaves
+/// the context generic.
+pub struct NiriProvider {
+    program: String,
+    cache: Arc<Mutex<JsonValue>>,
+}
+
+impl NiriProvider {
+    pub fn new(program: String) -> Self {
+        let cache = Arc::new(Mutex::new(json!({ "kind": "generic" })));
+        let provider = Self { program, cache };
+        *provider.cache.lock().unwrap_or_else(|e| e.into_inner()) = provider.query_focused();
+        provider.spawn_event_watcher();
+        provider
+    }
+
+    fn focused_argv(&self) -> Vec<String> {
+        vec![
+            self.program.clone(),
+            "msg".to_string(),
+            "--json".to_string(),
+            "focused-window".to_string(),
+        ]
+    }
+
+    fn query_focused(&self) -> JsonValue {
+        let options = RunOptions {
+            stdin: None,
+            timeout_ms: Some(2000),
+            env: None,
+        };
+        let result = run_process_cancellable(&self.focused_argv(), &options, None);
+        match serde_json::from_str::<JsonValue>(&result.stdout) {
+            Ok(value @ JsonValue::Object(_)) => niri_context(&value),
+            _ => json!({ "kind": "generic" }),
+        }
+    }
+
+    fn spawn_event_watcher(&self) {
+        let program = self.program.clone();
+        let cache = Arc::clone(&self.cache);
+        thread::spawn(move || {
+            let provider = NiriProvider { program, cache };
+            loop {
+                provider.watch_once();
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
+
+    fn watch_once(&self) {
+        let argv = vec![
+            self.program.clone(),
+            "msg".to_string(),
+            "--json".to_string(),
+            "event-stream".to_string(),
+        ];
+        let Ok(mut child) = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return;
+        };
+        for line in std::io::BufReader::new(stdout).lines() {
+            if line.is_err() {
+                break;
+            }
+            let snapshot = self.query_focused();
+            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        }
+        let _ = child.wait();
+    }
+}
+
+impl ContextProvider for NiriProvider {
+    fn name(&self) -> &str {
+        "niri"
+    }
+
+    fn snapshot(&self) -> JsonValue {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+fn niri_context(value: &JsonValue) -> JsonValue {
+    let app_id = value.get("app_id").cloned().unwrap_or(JsonValue::Null);
+    let has_app = app_id.as_str().is_some_and(|text| !text.is_empty());
+    json!({
+        "app_id": app_id,
+        "title": value.get("title").cloned().unwrap_or(JsonValue::Null),
+        "pid": value.get("pid").cloned().unwrap_or(JsonValue::Null),
+        "kind": if has_app { "terminal" } else { "generic" },
     })
 }
