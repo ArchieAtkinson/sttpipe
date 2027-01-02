@@ -1,4 +1,4 @@
-use super::jobs::{result_to_lua, Job, JobResult, RunOptions};
+use super::jobs::{result_to_lua, Job, RunOptions};
 use super::process::{command_argv, run_process_cancellable};
 use super::shared::HostShared;
 use super::KvStore;
@@ -338,56 +338,61 @@ pub(super) fn build_module(
     )?;
     module.set("context", context_table)?;
 
-    let wtype_bin = config_table
-        .get::<Option<String>>("wtype_bin")
-        .ok()
-        .flatten()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "wtype".to_string());
-    // Split shell-style so `~` and extra flags in `wtype_bin` work as they do
-    // for `run`/`spawn`.
-    let wtype_argv = command_argv(&wtype_bin).unwrap_or_else(|_| vec![wtype_bin.clone()]);
+    let input_table = lua.create_table()?;
+    let input_text_shared = shared.clone();
+    input_table.set(
+        "text",
+        lua.create_function(
+            move |lua, (target, text): (Option<Value>, String)| -> mlua::Result<Table> {
+                let target = match target {
+                    Some(value) => Some(lua.from_value(value).map_err(|error| {
+                        mlua::Error::RuntimeError(format!("input target: {error}"))
+                    })?),
+                    None => None,
+                };
+                let result = input_text_shared.input_text(target.as_ref(), &text);
+                input_result(lua, result)
+            },
+        )?,
+    )?;
+    let input_key_shared = shared.clone();
+    input_table.set(
+        "key",
+        lua.create_function(
+            move |lua,
+                  (target, name, mods): (Option<Value>, String, Option<Vec<String>>)|
+                  -> mlua::Result<Table> {
+                let target = match target {
+                    Some(value) => Some(lua.from_value(value).map_err(|error| {
+                        mlua::Error::RuntimeError(format!("input target: {error}"))
+                    })?),
+                    None => None,
+                };
+                let mods = mods.unwrap_or_default();
+                let result = input_key_shared.input_key(target.as_ref(), &name, &mods);
+                input_result(lua, result)
+            },
+        )?,
+    )?;
+    module.set("input", input_table)?;
+
     let typing_table = lua.create_table()?;
-    let typing_text_argv = wtype_argv.clone();
     let typing_text_shared = shared.clone();
     typing_table.set(
         "text",
         lua.create_function(move |lua, text: String| -> mlua::Result<Table> {
-            let mut argv = typing_text_argv.clone();
-            argv.push("--".to_string());
-            argv.push(text);
-            let result = run_process_cancellable(
-                &argv,
-                &RunOptions::default(),
-                Some(&typing_text_shared.cancelled),
-            );
-            typing_result(lua, &result)
+            let result = typing_text_shared.input_text(None, &text);
+            input_result(lua, result)
         })?,
     )?;
-    let typing_key_argv = wtype_argv.clone();
     let typing_key_shared = shared.clone();
     typing_table.set(
         "key",
         lua.create_function(
             move |lua, (name, mods): (String, Option<Vec<String>>)| -> mlua::Result<Table> {
                 let mods = mods.unwrap_or_default();
-                let mut argv = typing_key_argv.clone();
-                for modifier in &mods {
-                    argv.push("-M".to_string());
-                    argv.push(modifier.clone());
-                }
-                argv.push("-k".to_string());
-                argv.push(name);
-                for modifier in &mods {
-                    argv.push("-m".to_string());
-                    argv.push(modifier.clone());
-                }
-                let result = run_process_cancellable(
-                    &argv,
-                    &RunOptions::default(),
-                    Some(&typing_key_shared.cancelled),
-                );
-                typing_result(lua, &result)
+                let result = typing_key_shared.input_key(None, &name, &mods);
+                input_result(lua, result)
             },
         )?,
     )?;
@@ -615,23 +620,17 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Value> {
     }
 }
 
-fn typing_result(lua: &Lua, result: &JobResult) -> mlua::Result<Table> {
-    let ok = result.error.is_none() && !result.timed_out && result.code == Some(0);
+fn input_result(lua: &Lua, result: Result<(), String>) -> mlua::Result<Table> {
     let table = lua.create_table()?;
-    table.set("ok", ok)?;
-    if ok {
-        table.set("error", Value::Nil)?;
-    } else if let Some(error) = &result.error {
-        table.set("error", error.as_str())?;
-    } else if result.timed_out {
-        table.set("error", "timed out")?;
-    } else {
-        let detail = if result.stderr.is_empty() {
-            format!("exit status {:?}", result.code)
-        } else {
-            format!("exit status {:?}: {}", result.code, result.stderr)
-        };
-        table.set("error", detail)?;
+    match result {
+        Ok(()) => {
+            table.set("ok", true)?;
+            table.set("error", Value::Nil)?;
+        }
+        Err(error) => {
+            table.set("ok", false)?;
+            table.set("error", error)?;
+        }
     }
     Ok(table)
 }

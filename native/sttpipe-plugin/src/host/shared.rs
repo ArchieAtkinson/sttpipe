@@ -1,6 +1,6 @@
 use super::{
-    ContextProviderRef, DeliverFn, FatalHandlerFn, Job, JobHandlerFn, JobResult, KvStore, LogFn,
-    SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
+    ContextProviderRef, DeliverFn, FatalHandlerFn, InputService, Job, JobHandlerFn, JobResult,
+    KvStore, LogFn, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService,
 };
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, VecDeque};
@@ -162,6 +162,7 @@ pub struct HostShared {
     session_provider: Mutex<Option<SessionFn>>,
     speech_provider: Mutex<Option<SpeechFn>>,
     context_provider: Mutex<Option<ContextProviderRef>>,
+    input_service: Mutex<Option<Arc<InputService>>>,
     callback_session: AtomicU64,
     pending_actions: Mutex<Vec<Action>>,
 }
@@ -189,6 +190,7 @@ impl HostShared {
             session_provider: Mutex::new(None),
             speech_provider: Mutex::new(None),
             context_provider: Mutex::new(None),
+            input_service: Mutex::new(None),
             callback_session: AtomicU64::new(0),
             pending_actions: Mutex::new(Vec::new()),
         }
@@ -368,6 +370,35 @@ impl HostShared {
             .as_ref()
             .map(|provider| provider.name().to_string())
             .unwrap_or_else(|| "none".to_string())
+    }
+
+    pub fn set_input_service(&self, service: Arc<InputService>) {
+        *self.input_service.lock().unwrap_or_else(|e| e.into_inner()) = Some(service);
+    }
+
+    pub(crate) fn input_text(&self, target: Option<&JsonValue>, text: &str) -> Result<(), String> {
+        let service = self
+            .input_service
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "input is not available".to_string())?;
+        service.send_text(target, text)
+    }
+
+    pub(crate) fn input_key(
+        &self,
+        target: Option<&JsonValue>,
+        name: &str,
+        mods: &[String],
+    ) -> Result<(), String> {
+        let service = self
+            .input_service
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "input is not available".to_string())?;
+        service.send_key(target, name, mods)
     }
 
     pub(crate) fn speech(&self) -> Result<JsonValue, String> {

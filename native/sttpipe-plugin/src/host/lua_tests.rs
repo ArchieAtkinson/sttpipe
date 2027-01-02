@@ -1,5 +1,8 @@
 use super::*;
-use crate::host::{CommandProvider, LogFn, LuaHost, NiriProvider, NoneProvider, ROLE_TRANSFORMER};
+use crate::host::{
+    CommandProvider, InputService, LogFn, LuaHost, NiriProvider, NoneProvider, WtypeBackend,
+    ROLE_TRANSFORMER,
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -450,4 +453,60 @@ fn niri_absent_degrades_to_generic() {
         .eval()
         .unwrap();
     assert_eq!(kind, "generic");
+}
+
+fn input_service_with_wtype(script: &std::path::Path) -> Arc<InputService> {
+    let service = InputService::new("wtype");
+    service.register(Arc::new(WtypeBackend::new(vec![script
+        .to_string_lossy()
+        .into_owned()])));
+    Arc::new(service)
+}
+
+#[test]
+fn input_service_wtype_records_argv() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("input-wtype");
+    let script = dir.join("wtype.sh");
+    let log = dir.join("wtype.log");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n", log.display()),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(input_service_with_wtype(&script));
+    let ok: bool = host
+        .lua()
+        .load(r#"return require("sttpipe").input.text(nil, "hi").ok"#)
+        .eval()
+        .unwrap();
+    assert!(ok);
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(recorded.trim(), "-- hi");
+}
+
+#[test]
+fn input_wtype_missing_reports_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("input-wtype-fail");
+    let script = dir.join("wtype.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let (logfn, _) = capture_logs();
+    let host = LuaHost::new(config_for(&dir), logfn).unwrap();
+    host.set_input_service(input_service_with_wtype(&script));
+    let (ok, err): (bool, Option<String>) = host
+        .lua()
+        .load(r#"local r = require("sttpipe").input.text(nil, "x") return r.ok, r.error"#)
+        .eval()
+        .unwrap();
+    assert!(!ok);
+    assert!(err.is_some_and(|e| !e.is_empty()));
 }

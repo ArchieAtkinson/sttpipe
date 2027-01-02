@@ -75,6 +75,8 @@ fn transformer_only_fatal_reaches_action_sink() {
     let timer = TimerService::new();
     let context_provider: sttpipe_toolkit::plugin::host::ContextProviderRef =
         Arc::new(sttpipe_toolkit::plugin::host::NoneProvider);
+    let input_service: Arc<sttpipe_toolkit::plugin::host::InputService> =
+        Arc::new(sttpipe_toolkit::plugin::host::InputService::new("wtype"));
     let (transformers, _formatters, consumers) = build_plugins(
         loaded,
         sink.clone(),
@@ -83,6 +85,7 @@ fn transformer_only_fatal_reaches_action_sink() {
         &timer,
         &queries,
         &context_provider,
+        &input_service,
         log.clone(),
     );
     assert!(consumers.is_empty());
@@ -141,6 +144,8 @@ fn dual_role_plugin_gets_separate_vms_and_both_roles_work() {
     let timer = TimerService::new();
     let context_provider: sttpipe_toolkit::plugin::host::ContextProviderRef =
         Arc::new(sttpipe_toolkit::plugin::host::NoneProvider);
+    let input_service: Arc<sttpipe_toolkit::plugin::host::InputService> =
+        Arc::new(sttpipe_toolkit::plugin::host::InputService::new("wtype"));
     let (transformers, _formatters, consumers) = build_plugins(
         loaded,
         sink.clone(),
@@ -149,6 +154,7 @@ fn dual_role_plugin_gets_separate_vms_and_both_roles_work() {
         &timer,
         &queries,
         &context_provider,
+        &input_service,
         log.clone(),
     );
     assert_eq!(transformers.len(), 1);

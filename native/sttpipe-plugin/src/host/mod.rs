@@ -1,4 +1,5 @@
 mod context;
+mod input;
 mod jobs;
 mod lua;
 mod process;
@@ -7,6 +8,7 @@ mod store;
 mod timer;
 
 pub use context::*;
+pub use input::*;
 pub use jobs::*;
 pub(crate) use lua::json_to_lua;
 pub use process::*;
@@ -47,6 +49,7 @@ pub const CAPABILITIES: &[&str] = &[
     "speech",
     "typing",
     "context",
+    "input",
 ];
 pub const ROLE_FORMATTER: &str = "formatter";
 pub const ROLE_TRANSFORMER: &str = "transformer";
@@ -121,6 +124,19 @@ impl LuaHost {
                 }
             },
         );
+
+        // A standalone host still needs a usable default input service; the
+        // daemon replaces it with the configured one via `set_input_service`.
+        let wtype_bin = view
+            .get("wtype_bin")
+            .and_then(JsonValue::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("wtype")
+            .to_string();
+        let wtype_argv = command_argv(&wtype_bin).unwrap_or_else(|_| vec![wtype_bin.clone()]);
+        let input_service = Arc::new(InputService::new("wtype"));
+        input_service.register(Arc::new(WtypeBackend::new(wtype_argv)));
+        shared.set_input_service(input_service);
 
         let raw_config =
             json_to_lua(&lua, &view).map_err(|e| format!("failed to serialize config: {e}"))?;
@@ -236,6 +252,10 @@ impl LuaHost {
 
     pub fn set_context_provider(&self, provider: ContextProviderRef) {
         self.shared.set_context_provider(provider);
+    }
+
+    pub fn set_input_service(&self, service: Arc<InputService>) {
+        self.shared.set_input_service(service);
     }
 
     pub(crate) fn message_inbox(&self) -> Option<Arc<MessageInbox>> {

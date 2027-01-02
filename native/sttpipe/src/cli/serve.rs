@@ -20,8 +20,8 @@ use sttpipe_toolkit::pipeline::TextPipeline;
 use sttpipe_toolkit::plugin::dispatch::{ActionSink, Dispatcher, LuaConsumer};
 use sttpipe_toolkit::plugin::format::LuaFormatter;
 use sttpipe_toolkit::plugin::host::{
-    CommandProvider, ContextProviderRef, KvStore, LogFn, NiriProvider, NoneProvider, SessionFn,
-    SpeechFn, StatusFn, TimelineFn, TimerService,
+    command_argv, CommandProvider, ContextProviderRef, InputService, KvStore, LogFn, NiriProvider,
+    NoneProvider, SessionFn, SpeechFn, StatusFn, TimelineFn, TimerService, WtypeBackend,
 };
 use sttpipe_toolkit::plugin::loader::{load_plugins, LoadedPlugin};
 use sttpipe_toolkit::plugin::transform::LuaTransformer;
@@ -42,6 +42,7 @@ pub(crate) fn build_plugins(
     timer: &Arc<TimerService>,
     queries: &Arc<DaemonQueries>,
     context_provider: &ContextProviderRef,
+    input_service: &Arc<InputService>,
     log: LogFn,
 ) -> BuiltPlugins {
     let mut transformers: Vec<Box<dyn Transformer>> = Vec::new();
@@ -78,6 +79,7 @@ pub(crate) fn build_plugins(
         plugin
             .host
             .set_context_provider(Arc::clone(context_provider));
+        plugin.host.set_input_service(Arc::clone(input_service));
         if plugin.roles.transformer {
             match LuaTransformer::from_plugin(&plugin) {
                 Ok(transformer) => transformers.push(Box::new(transformer)),
@@ -158,6 +160,7 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
         }
     }));
     let context_provider = build_context_provider(config);
+    let input_service = build_input_service(config);
     let (transformers, formatters, consumers) = build_plugins(
         loaded,
         actions.clone(),
@@ -166,6 +169,7 @@ pub(crate) fn serve(config: &Config, env: &Env, overlay: bool, config_path: Opti
         &timer,
         &queries,
         &context_provider,
+        &input_service,
         log.clone(),
     );
     let dispatcher = Arc::new(Dispatcher::new(consumers, actions.clone(), log.clone()));
@@ -285,4 +289,13 @@ fn build_context_provider(config: &Config) -> ContextProviderRef {
         )),
         _ => Arc::new(NoneProvider),
     }
+}
+
+/// Builds the input service and registers the built-in `wtype` backend.
+fn build_input_service(config: &Config) -> Arc<InputService> {
+    let service = InputService::new(config.input.backend.clone());
+    let wtype_argv =
+        command_argv(&config.wtype_bin).unwrap_or_else(|_| vec![config.wtype_bin.clone()]);
+    service.register(Arc::new(WtypeBackend::new(wtype_argv)));
+    Arc::new(service)
 }

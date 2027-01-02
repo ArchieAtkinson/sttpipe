@@ -1,0 +1,148 @@
+//! Input backends deliver text and key presses to a target. `wtype` is the
+//! default and universal fallback; terminal multiplexers and plugin backends
+//! can be registered alongside it. A target carries the backend name (and any
+//! backend-specific fields such as a session or pane id).
+
+use super::{run_process_cancellable, RunOptions};
+use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+/// A destination for text and key input.
+pub trait InputBackend: Send + Sync {
+    /// Stable backend name (`wtype`, `zellij`, or a plugin name).
+    fn name(&self) -> &str;
+    /// Sends text to `target`. `target` is the resolved target object.
+    fn text(&self, target: &JsonValue, text: &str) -> Result<(), String>;
+    /// Sends one key (with optional modifiers) to `target`.
+    fn key(&self, target: &JsonValue, name: &str, mods: &[String]) -> Result<(), String>;
+}
+
+/// Registry of input backends plus the backend used when a target names none.
+pub struct InputService {
+    default: String,
+    backends: RwLock<BTreeMap<String, Arc<dyn InputBackend>>>,
+}
+
+impl InputService {
+    pub fn new(default: impl Into<String>) -> Self {
+        Self {
+            default: default.into(),
+            backends: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn default_backend(&self) -> &str {
+        &self.default
+    }
+
+    /// Registers a backend. Returns `false` when the name is already taken.
+    pub fn register(&self, backend: Arc<dyn InputBackend>) -> bool {
+        let mut backends = self.backends.write().unwrap_or_else(|e| e.into_inner());
+        if backends.contains_key(backend.name()) {
+            return false;
+        }
+        backends.insert(backend.name().to_string(), backend);
+        true
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.backends
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn backend_for(&self, target: Option<&JsonValue>) -> Result<Arc<dyn InputBackend>, String> {
+        let name = target
+            .and_then(|target| target.get("backend"))
+            .and_then(JsonValue::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.default);
+        self.backends
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown input backend: {name}"))
+    }
+
+    pub fn send_text(&self, target: Option<&JsonValue>, text: &str) -> Result<(), String> {
+        let backend = self.backend_for(target)?;
+        let owned = target.cloned().unwrap_or(JsonValue::Null);
+        backend.text(&owned, text)
+    }
+
+    pub fn send_key(
+        &self,
+        target: Option<&JsonValue>,
+        name: &str,
+        mods: &[String],
+    ) -> Result<(), String> {
+        let backend = self.backend_for(target)?;
+        let owned = target.cloned().unwrap_or(JsonValue::Null);
+        backend.key(&owned, name, mods)
+    }
+}
+
+/// The `wtype`-compatible backend: text and keys are sent with the existing
+/// `wtype_bin` argv, so this preserves the current typing behaviour exactly.
+pub struct WtypeBackend {
+    argv: Vec<String>,
+}
+
+impl WtypeBackend {
+    pub fn new(argv: Vec<String>) -> Self {
+        Self { argv }
+    }
+
+    fn run(&self, extra: Vec<String>) -> Result<(), String> {
+        let mut argv = self.argv.clone();
+        argv.extend(extra);
+        if argv.is_empty() {
+            return Err("wtype command is empty".to_string());
+        }
+        let result = run_process_cancellable(&argv, &RunOptions::default(), None);
+        if result.error.is_none() && !result.timed_out && result.code == Some(0) {
+            return Ok(());
+        }
+        if let Some(error) = result.error {
+            return Err(error);
+        }
+        if result.timed_out {
+            return Err("timed out".to_string());
+        }
+        if result.stderr.is_empty() {
+            Err(format!("exit status {:?}", result.code))
+        } else {
+            Err(format!("exit status {:?}: {}", result.code, result.stderr))
+        }
+    }
+}
+
+impl InputBackend for WtypeBackend {
+    fn name(&self) -> &str {
+        "wtype"
+    }
+
+    fn text(&self, _target: &JsonValue, text: &str) -> Result<(), String> {
+        self.run(vec!["--".to_string(), text.to_string()])
+    }
+
+    fn key(&self, _target: &JsonValue, name: &str, mods: &[String]) -> Result<(), String> {
+        let mut extra = Vec::new();
+        for modifier in mods {
+            extra.push("-M".to_string());
+            extra.push(modifier.clone());
+        }
+        extra.push("-k".to_string());
+        extra.push(name.to_string());
+        for modifier in mods {
+            extra.push("-m".to_string());
+            extra.push(modifier.clone());
+        }
+        self.run(extra)
+    }
+}
